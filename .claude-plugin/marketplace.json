@@ -1,0 +1,13 @@
+{
+  "name": "tidyfold",
+  "description": "Marketplace for the tidyfold plugin.",
+  "owner": {"name": "duathron"},
+  "plugins": [
+    {
+      "name": "tidyfold",
+      "source": "./",
+      "description": "Deterministic, stdlib-only tidy-up pipeline for Claude Code.",
+      "version": "0.1.0"
+    }
+  ]
+}

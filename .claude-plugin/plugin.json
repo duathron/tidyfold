@@ -1,0 +1,8 @@
+{
+  "name": "tidyfold",
+  "version": "0.1.0",
+  "description": "Deterministic, stdlib-only tidy-up pipeline for Claude Code.",
+  "author": {"name": "duathron"},
+  "license": "MIT",
+  "skills": "./skills/"
+}
