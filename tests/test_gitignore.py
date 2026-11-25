@@ -43,3 +43,8 @@ def test_gitkeep_tracked():
 
 def test_null_control_source_not_ignored():
     assert not check_ignore("src/tidyfold/__init__.py")
+
+
+def test_os_and_build_noise_ignored():
+    for rel in (".DS_Store", "sub/.DS_Store", "x.egg-info/PKG-INFO", "build/lib/x", ".env"):
+        assert check_ignore(rel), rel
