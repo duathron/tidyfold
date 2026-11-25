@@ -39,3 +39,24 @@ def test_actions_pinned():
     assert len(uses) >= 2
     for line in uses:
         assert re.search(r"@[0-9a-f]{40}", line), line
+
+
+WORKFLOW = ".github/workflows/ci.yml"
+
+
+def _lines(pattern: str) -> list[str]:
+    return [ln for ln in read(WORKFLOW).splitlines() if re.search(pattern, ln)]
+
+
+def test_runs_on_is_matrix_os_exactly_once():
+    assert len(_lines(r"^\s*runs-on:")) == 1
+    assert len(_lines(r"^\s*runs-on:\s*\$\{\{\s*matrix\.os\s*\}\}\s*$")) == 1
+
+
+def test_no_exclude_include_or_if_keys():
+    assert _lines(r"^\s*(-\s*)?(exclude|include|if):") == []
+
+
+def test_single_run_step_is_ci_local():
+    assert len(_lines(r"^\s*(-\s*)?run:")) == 1
+    assert len(_lines(r"^\s*(-\s*)?run:\s*sh scripts/ci-local\.sh\s*$")) == 1

@@ -1,4 +1,8 @@
-"""Derived guard helpers (AST/tree checks) shared by guard tests."""
+"""Derived guard helpers (AST/tree checks) shared by guard tests.
+
+Known limit: modules held as attributes (``self.os = os; self.os.remove(p)``) are not tracked;
+only plain-name aliases (imports and ``o = os`` assignments, also chained) are resolved.
+"""
 
 from pathlib import Path
 
@@ -51,6 +55,20 @@ def find_violations(source: str, relpath: str) -> list[str]:
         elif isinstance(node, ast.ImportFrom) and node.module in TRACKED:
             for a in node.names:
                 names[a.asname or a.name] = (node.module, a.name)
+
+    changed = True
+    while changed:  # assignment aliases, also via an already-tracked alias
+        changed = False
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Name)
+                and node.value.id in mods
+            ):
+                for t in node.targets:
+                    if isinstance(t, ast.Name) and t.id not in mods:
+                        mods[t.id] = mods[node.value.id]
+                        changed = True
 
     found: dict[tuple[int, int], str] = {}
 

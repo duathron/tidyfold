@@ -170,3 +170,60 @@ def test_dir_missing_at_start(pytester, fake):
         """,
     )
     _assert_red(res)
+
+
+def test_empty_dir_created(pytester, fake):
+    repo, _ = fake
+    (repo / "data").mkdir()
+    res = _run(
+        pytester,
+        f"""
+        import os
+        def test_x():
+            os.mkdir({str(repo / "data" / "empty")!r})
+        """,
+    )
+    _assert_red(res)
+
+
+def test_broken_symlink_created(pytester, fake):
+    repo, _ = fake
+    (repo / "data").mkdir()
+    res = _run(
+        pytester,
+        f"""
+        import os
+        def test_x():
+            os.symlink("/nonexistent-target", {str(repo / "data" / "lnk")!r})
+        """,
+    )
+    _assert_red(res)
+
+
+def test_missing_start_snapshot_fails(pytester, fake):
+    pytester.makeconftest(CONFTEST_TEXT + "\n\ndef pytest_sessionstart(session):\n    pass\n")
+    pytester.makepyfile(test_planted="def test_x():\n    pass\n")
+    res = pytester.runpytest_subprocess(timeout=45)
+    assert res.ret != 0
+    res.stdout.fnmatch_lines(["*isolation: no start snapshot*"])
+
+
+def test_symlink_retarget_same_size_and_mtime(pytester, fake):
+    repo, _ = fake
+    d = repo / "data"
+    d.mkdir()
+    lnk = d / "lnk"
+    os.symlink("/nonexistent-aaa", lnk)
+    os.utime(lnk, ns=(1_000_000_000, 1_000_000_000), follow_symlinks=False)
+    res = _run(
+        pytester,
+        f"""
+        import os
+        def test_x():
+            p = {str(lnk)!r}
+            os.unlink(p)
+            os.symlink("/nonexistent-bbb", p)
+            os.utime(p, ns=(1_000_000_000, 1_000_000_000), follow_symlinks=False)
+        """,
+    )
+    _assert_red(res)

@@ -25,6 +25,11 @@ POSITIVES = [
     "import os as o\no.execv(p, a)",
     "subprocess.getoutput(c)",
     "os.posix_spawn(p, a, e)",
+    "o = os\no.remove(p)",
+    "o = os\no.system(c)",
+    "S = shutil\nS.rmtree(p)",
+    "sp = subprocess\nsp.getoutput(c)",
+    "a = os\nb = a\nb.remove(p)",
 ]
 
 NEGATIVES = [

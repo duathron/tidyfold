@@ -2,6 +2,7 @@
 
 import os
 import pwd
+import stat
 from pathlib import Path
 
 import pytest
@@ -17,16 +18,28 @@ def watched_dirs() -> list[Path]:
     return [repo / "data", repo / "runs", home / "tidyfold-data"]
 
 
-def _snapshot(dirs: list[Path]) -> dict[str, dict[str, tuple[int, int]]]:
-    snap: dict[str, dict[str, tuple[int, int]]] = {}
+Entry = tuple[str, int, int, str | None]
+
+
+def _snapshot(dirs: list[Path]) -> dict[str, dict[str, Entry]]:
+    """Every entry (files, dirs incl. empty, symlinks incl. broken) via walk + lstat."""
+    snap: dict[str, dict[str, Entry]] = {}
     for d in dirs:
-        files: dict[str, tuple[int, int]] = {}
-        if d.exists():
-            for p in d.rglob("*"):
-                if p.is_file() and p.name != ".gitkeep":
-                    st = p.stat()
-                    files[str(p.relative_to(d))] = (st.st_size, st.st_mtime_ns)
-        snap[str(d)] = files
+        entries: dict[str, Entry] = {}
+        if d.is_dir():
+            for root, dirnames, filenames in os.walk(d):
+                for name in dirnames + filenames:
+                    if name == ".gitkeep":
+                        continue
+                    p = os.path.join(root, name)
+                    st = os.lstat(p)
+                    if stat.S_ISLNK(st.st_mode):
+                        kind, link = "link", os.readlink(p)
+                    else:
+                        kind = "dir" if stat.S_ISDIR(st.st_mode) else "file"
+                        link = None
+                    entries[os.path.relpath(p, d)] = (kind, st.st_size, st.st_mtime_ns, link)
+        snap[str(d)] = entries
     return snap
 
 
@@ -39,6 +52,8 @@ def pytest_sessionstart(session):
 def pytest_sessionfinish(session, exitstatus):
     before = _STATE.get("before")
     if before is None:
+        print("isolation: no start snapshot")
+        session.exitstatus = 1
         return
     after = _snapshot(_STATE["dirs"])
     for d, files in before.items():
