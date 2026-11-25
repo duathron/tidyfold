@@ -1,0 +1,79 @@
+"""The only writer primitives for the data directory (D49/D50)."""
+
+import contextlib
+import fcntl
+import os
+import stat
+import tempfile
+import time
+from pathlib import Path, PurePosixPath
+
+
+def durable_fsync(fd: int) -> None:
+    if hasattr(fcntl, "F_FULLFSYNC"):
+        fcntl.fcntl(fd, fcntl.F_FULLFSYNC)
+    else:
+        os.fsync(fd)
+
+
+def _checked(root: Path, rel: PurePosixPath) -> tuple[Path, Path]:
+    """Validate rel; every parent component must be a real directory. Returns (parent, path)."""
+    if rel.is_absolute() or ".." in rel.parts or len(rel.parts) < 2:
+        raise ValueError(f"bad relative path: {rel}")
+    if rel.parts[0] not in ("data", "runs"):
+        raise ValueError(f"path must be under data/ or runs/: {rel}")
+    cur = root
+    for part in rel.parent.parts:
+        cur = cur / part
+        try:
+            st = os.lstat(cur)
+        except OSError as e:
+            raise ValueError(f"cannot stat {cur}: {e}") from e
+        if not stat.S_ISDIR(st.st_mode):
+            raise ValueError(f"not a real directory: {cur}")
+    return cur, cur / rel.name
+
+
+def atomic_write(root: Path, rel: PurePosixPath, data: bytes) -> Path:
+    parent, path = _checked(root, rel)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        pass
+    else:
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+    fd, tmp = tempfile.mkstemp(dir=parent)
+    try:
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as f:
+                f.write(data)
+                f.flush()
+            durable_fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            durable_fsync(dfd)
+        finally:
+            os.close(dfd)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp)
+        raise
+    return path
+
+
+def move_aside(root: Path, rel: PurePosixPath, suffix: str) -> Path:
+    _parent, path = _checked(root, rel)
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise ValueError(f"cannot stat {path}: {e}") from e
+    if not stat.S_ISREG(st.st_mode):
+        raise ValueError(f"not a regular file: {path}")
+    new = path.with_name(f"{path.name}.{suffix}.{time.time_ns()}.{os.getpid()}")
+    os.link(path, new)
+    os.unlink(path)
+    return new

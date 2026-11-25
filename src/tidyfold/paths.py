@@ -1,6 +1,7 @@
 """Location decisions: inside-checks, plugin cache, data directory."""
 
 import os
+import stat
 import tempfile
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -106,3 +107,21 @@ def data_root(
     if not from_env and any(is_within(probe, t) for t in temp_dirs if t.exists()):
         raise UnsafeDataRoot("temp dir")
     return result
+
+
+def ensure_data_root(root: Path) -> Path:
+    """Create root and its data/runs subdirs (0700). Never chmods an existing root."""
+    if not root.exists():
+        os.makedirs(root, mode=0o700, exist_ok=True)
+    for name in ("data", "runs"):
+        sub = root / name
+        try:
+            st = os.lstat(sub)
+        except FileNotFoundError:
+            st = None
+        if st is not None and not stat.S_ISDIR(st.st_mode):
+            raise UnsafeDataRoot("not a directory")
+        if st is None:
+            sub.mkdir(mode=0o700)
+        os.chmod(sub, 0o700)
+    return root
