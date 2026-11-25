@@ -221,10 +221,15 @@ def test_plugin_root_config_dir_and_default(tmp_path, home):
     assert plugin_root(b, home, env) == home / ".claude" / "plugins" / "cache"
 
 
-@pytest.mark.parametrize("val", ["", "rel"])
-def test_plugin_root_config_dir_ignored(tmp_path, home, monkeypatch, val):
+@pytest.mark.parametrize(("val", "sub"), [("", "."), ("rel", "rel")])
+def test_plugin_root_config_dir_ignored(tmp_path, home, monkeypatch, val, sub):
     cwd = tmp_path / "cwd"
-    q = cwd / "plugins" / "cache" / "q"
+    q = cwd / sub / "plugins" / "cache" / "q"
     q.mkdir(parents=True)
     monkeypatch.chdir(cwd)
     assert plugin_root(q, home, {"CLAUDE_CONFIG_DIR": val}) is None
+
+
+def test_data_root_missing_code_root(tmp_path, home):
+    with pytest.raises(UnsafeDataRoot, match="code root does not exist"):
+        data_root({}, tmp_path / "nope", home, temp_dirs=())

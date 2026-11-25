@@ -1,3 +1,4 @@
+import hashlib
 import json
 import os
 
@@ -165,3 +166,11 @@ def test_hash(tmp_path):
     assert effective(a, {}).hash == effective(b, {}).hash
     assert effective(a, {}).hash != effective(c, {}).hash
     assert len(effective(None, {}).hash) == 64
+
+
+def test_hash_formula():
+    e = effective(None, {})
+    want = hashlib.sha256(
+        json.dumps(dict(e.values), sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert e.hash == want

@@ -22,6 +22,7 @@ def mode(p):
 
 @pytest.mark.parametrize("rel", ["../x", "/abs", "other/x", "data/../runs/x", "data"])
 def test_atomic_write_bad_rel(root, rel):
+    (root / "other").mkdir()
     with pytest.raises(ValueError):
         datafs.atomic_write(root, PurePosixPath(rel), b"x")
 
