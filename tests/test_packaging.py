@@ -73,7 +73,9 @@ def test_installed_wheel_version(tmp_path):
         [str(venv / "bin" / "python"), "-m", "tidyfold", "--version"],
         [str(venv / "bin" / "tidyfold"), "--version"],
     ):
-        res = subprocess.run(argv, cwd=tmp_path, capture_output=True, text=True, timeout=60)
+        res = subprocess.run(
+            argv, check=False, cwd=tmp_path, capture_output=True, text=True, timeout=60
+        )
         assert res.returncode == 0, res.stderr
         assert res.stdout.strip() == f"tidyfold {version}"
 
@@ -87,6 +89,7 @@ def test_installed_wheel_version(tmp_path):
     )
     res = subprocess.run(
         [str(empty / "bin" / "python"), "-m", "tidyfold", "--version"],
+        check=False,
         cwd=tmp_path,
         capture_output=True,
         text=True,
