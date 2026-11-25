@@ -1,0 +1,27 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tidyfold"
+version = "0.1.0"
+description = "Deterministic, stdlib-only tidy-up pipeline for a Claude Code plugin."
+requires-python = ">=3.12"
+license = "MIT"
+dependencies = []
+
+[project.scripts]
+tidyfold = "tidyfold.__main__:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-timeout", "ruff"]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tidyfold"]
+
+[tool.pytest.ini_options]
+timeout = 60
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 100
