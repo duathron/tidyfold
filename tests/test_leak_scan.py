@@ -472,10 +472,18 @@ def test_idn_email_domain():
         "bob@" + "россия.рф",
         "user@" + "bücher.中国",
         "b" + "ö@" + "gmail.com",
+        "C:" + "\\" * 3 + "Users" + "\\" * 3 + "bob",
+        "C:" + "\\" * 4 + "Users" + "\\" * 4 + "bob",
+        '"bo' + 'b"@' + "gmail.com",
+        "<bo" + "b>@" + "gmail.com",
     ],
 )
 def test_generic_leak_cells(text):
     assert len(hits(text)) == 1
+
+
+def test_lone_quote_local_part_no_hit():
+    assert hits('"@' + "AGENTS.md") == []
 
 
 def test_find_is_bounded_unicode():

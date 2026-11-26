@@ -3,6 +3,8 @@
 The built-in patterns are a heuristic (generic delimiter deny-lists, not allow-lists).
 Other encodings (UTF-16BE, base64, compressed blobs) are not decoded. The authoritative
 check is owner patterns with ``--require-owner-patterns`` (A22d).
+Known-open: ``user@localhost`` (no dot), fullwidth ``＠`` and URL-encoded ``%40`` are not
+detected by the built-ins; owner patterns are authoritative.
 """
 
 import argparse
@@ -17,10 +19,11 @@ from pathlib import Path
 IDENTITY_KINDS = frozenset({"author", "committer", "tagger"})
 
 _D = r"\s@<>\"'(),;:\[\]"  # e-mail delimiters; everything else (incl. Unicode) is name text
-_SEP = r"(?:/|\\{1,2})"
+_L = r"\s@(),;:\[\]"  # local-part delimiters: quotes and angle brackets are allowed
+_SEP = r"(?:/|\\+)"
 _NAME = r"[^/\\\s\"']"
 BUILTIN: dict[str, re.Pattern[str]] = {
-    "email": re.compile(rf"[^{_D}]{{1,64}}@[^{_D}]{{1,253}}\.[^{_D}.]{{2,63}}"),
+    "email": re.compile(rf"(?![\"'<>]+@)[^{_L}]{{1,64}}@[^{_D}]{{1,253}}\.[^{_D}.]{{2,63}}"),
     "path": re.compile(
         rf"(?:/(?:users|home)/|[a-z]:{_SEP}users{_SEP}){_NAME}{{1,64}}(?!{_NAME})",
         re.IGNORECASE,
@@ -68,7 +71,7 @@ def read_allow_email(path: Path) -> str | None:
 
 
 def email_ok(addr: str, header_kind: str, own: str | None) -> bool:
-    low = addr.lower()
+    low = addr.lstrip("<\"'").lower()  # wrapper left of the address is not part of it
     if low == _WHITELIST_ADDR or low.rpartition("@")[2] in _WHITELIST_DOMAINS:
         return True
     return bool(own) and header_kind in IDENTITY_KINDS and low == own.lower()
