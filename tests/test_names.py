@@ -6,11 +6,12 @@ so formatters and editors cannot turn them into invisible literals.
 
 import os
 import random
+import re
 import unicodedata
 
 import pytest
 
-from tidyfold.names import key, safe_dir, safe_text
+from tidyfold.names import key, labels, safe_dir, safe_text
 
 
 def cp(*points: int | str) -> str:
@@ -165,3 +166,66 @@ def test_safe_dir_matches_oracle_fuzz():
     cases += fuzz_strings(500, pool, seed=1, maxlen=8)
     for s in cases:
         assert safe_dir(s) == _oracle(s), repr(s)
+
+
+# ---- Task 3: labels ----
+
+LABEL_RE = re.compile(r"[a-z][a-z0-9_]{0,23}")
+
+
+def test_labels_slugs():
+    names = [cp("Finanzen & Vertr", A_UML, "ge"), "Medien"]
+    assert labels(names) == {names[0]: "finanzen_vertrage", "Medien": "medien"}
+    assert labels([cp("Stra", SZ, "e")]) == {cp("Stra", SZ, "e"): "strasse"}
+    assert labels(["2024 Steuer"]) == {"2024 Steuer": "c_2024_steuer"}
+    assert labels([cp(EURO) * 3]) == {cp(EURO) * 3: "c"}
+
+
+def test_labels_istanbul_no_underscore():
+    n = cp(0x130, "stanbul")
+    assert labels([n]) == {n: "istanbul"}
+
+
+def test_labels_collisions():
+    assert labels(["Foto-Archiv", "Foto Archiv!"]) == {
+        "Foto-Archiv": "foto_archiv",
+        "Foto Archiv!": "foto_archiv_2",
+    }
+    for names in (["a", "a!", "a_2"], ["a_2", "a", "a!"]):
+        out = labels(names)
+        assert len(set(out.values())) == 3
+    e3 = cp(EURO) * 3
+    assert labels([e3, "$$$"]) == {e3: "c", "$$$": "c_2"}
+
+
+def test_labels_length_and_many_collisions():
+    out = labels(["x" * 60])
+    assert len(out["x" * 60]) <= 24
+    names = ["y" * 30 + "!" * i for i in range(15)]
+    out = labels(names)
+    vals = list(out.values())
+    assert len(set(vals)) == 15
+    assert all(len(v) <= 24 and LABEL_RE.fullmatch(v) for v in vals)
+
+
+def test_labels_fuzz_valid_and_distinct():
+    raw = fuzz_strings(1500, FUZZ_POOL + cp(EMOJI), seed=0, maxlen=15)
+    seen: dict[str, str] = {}
+    for s in raw:
+        seen.setdefault(key(s), s)
+    names = list(seen.values())[:500]
+    assert len(names) == 500
+    out = labels(names)
+    assert list(out) == names
+    vals = list(out.values())
+    assert len(set(vals)) == len(vals)
+    for v in vals:
+        assert LABEL_RE.fullmatch(v), v
+
+
+def test_labels_errors():
+    with pytest.raises(ValueError):
+        labels([])
+    with pytest.raises(ValueError) as ei:
+        labels(["Medien", "medien"])
+    assert "Medien" in str(ei.value) and "medien" in str(ei.value)
