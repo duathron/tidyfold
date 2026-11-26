@@ -1,6 +1,7 @@
 """The only writer primitives for the data directory (D49/D50)."""
 
 import contextlib
+import errno
 import fcntl
 import os
 import stat
@@ -16,8 +17,10 @@ def durable_fsync(fd: int) -> None:
         os.fsync(fd)
 
 
-def _checked(root: Path, rel: PurePosixPath) -> tuple[Path, Path]:
-    """Validate rel; every parent component must be a real directory. Returns (parent, path)."""
+def _walk(root: Path, rel: PurePosixPath, missing_ok: bool) -> tuple[Path, Path] | None:
+    """Validate rel; every parent component must be a real directory.
+
+    Returns (parent, path); with missing_ok a missing parent component yields None."""
     if rel.is_absolute() or ".." in rel.parts or len(rel.parts) < 2:
         raise ValueError(f"bad relative path: {rel}")
     if rel.parts[0] not in ("data", "runs"):
@@ -27,11 +30,21 @@ def _checked(root: Path, rel: PurePosixPath) -> tuple[Path, Path]:
         cur = cur / part
         try:
             st = os.lstat(cur)
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise ValueError(f"cannot stat {cur}: not found") from None
         except OSError as e:
             raise ValueError(f"cannot stat {cur}: {e}") from e
         if not stat.S_ISDIR(st.st_mode):
             raise ValueError(f"not a real directory: {cur}")
     return cur, cur / rel.name
+
+
+def _checked(root: Path, rel: PurePosixPath) -> tuple[Path, Path]:
+    walked = _walk(root, rel, missing_ok=False)
+    assert walked is not None
+    return walked
 
 
 def atomic_write(root: Path, rel: PurePosixPath, data: bytes) -> Path:
@@ -77,3 +90,56 @@ def move_aside(root: Path, rel: PurePosixPath, suffix: str) -> Path:
     os.link(path, new)
     os.unlink(path)
     return new
+
+
+def _open_regular(path: Path, flags: int) -> tuple[int, os.stat_result]:
+    try:
+        fd = os.open(path, flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+            raise ValueError(f"not a regular file: {path}") from e
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd, st
+
+
+def append(
+    root: Path, rel: PurePosixPath, data: bytes, expect: tuple[int, int] | None = None
+) -> tuple[int, int]:
+    _parent, path = _checked(root, rel)
+    fd, st = _open_regular(path, os.O_WRONLY | os.O_APPEND)
+    try:
+        ident = (st.st_dev, st.st_ino)
+        if expect is not None and ident != expect:
+            raise ValueError("identity changed")
+        view = memoryview(data)
+        while view:
+            n = os.write(fd, view)
+            view = view[n:]
+        durable_fsync(fd)
+    finally:
+        os.close(fd)
+    return ident
+
+
+def read(root: Path, rel: PurePosixPath) -> tuple[bytes, tuple[int, int]] | None:
+    walked = _walk(root, rel, missing_ok=True)
+    if walked is None:
+        return None
+    _parent, path = walked
+    try:
+        fd, st = _open_regular(path, os.O_RDONLY)
+    except FileNotFoundError:
+        return None
+    try:
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            data = f.read()
+    finally:
+        os.close(fd)
+    return data, (st.st_dev, st.st_ino)

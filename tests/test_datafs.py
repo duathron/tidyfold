@@ -164,3 +164,115 @@ def test_ensure_data_root_tightens(tmp_path):
     assert mode(r / "data") == 0o700
     assert mode(r / "runs") == 0o700
     assert mode(r) == 0o755
+
+
+# ---- append / read ----
+
+
+def _mk(root, name="data/f", data=b"old"):
+    return datafs.atomic_write(root, PurePosixPath(name), data)
+
+
+def test_append_ok(root):
+    p = _mk(root)
+    ident = datafs.append(root, PurePosixPath("data/f"), b"new")
+    assert p.read_bytes() == b"oldnew"
+    st = os.stat(p)
+    assert ident == (st.st_dev, st.st_ino)
+
+
+def test_append_missing(root):
+    with pytest.raises(FileNotFoundError):
+        datafs.append(root, PurePosixPath("data/f"), b"x")
+    assert not (root / "data" / "f").exists()
+
+
+def test_append_symlink_path(root, tmp_path):
+    (tmp_path / "t").write_text("t")
+    (root / "data" / "f").symlink_to(tmp_path / "t")
+    with pytest.raises(ValueError):
+        datafs.append(root, PurePosixPath("data/f"), b"x")
+    assert (tmp_path / "t").read_text() == "t"
+
+
+def test_symlinked_parent(root, tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    (real / "f").write_bytes(b"a")
+    (root / "runs" / "x").symlink_to(real)
+    with pytest.raises(ValueError):
+        datafs.append(root, PurePosixPath("runs/x/f"), b"b")
+    with pytest.raises(ValueError):
+        datafs.read(root, PurePosixPath("runs/x/f"))
+    assert (real / "f").read_bytes() == b"a"
+
+
+@pytest.mark.timeout(5)
+def test_fifo_append_read(root):
+    fifo = root / "data" / "p"
+    os.mkfifo(fifo)
+    with pytest.raises(ValueError):
+        datafs.append(root, PurePosixPath("data/p"), b"x")
+    with pytest.raises(ValueError):
+        datafs.read(root, PurePosixPath("data/p"))
+
+
+@pytest.mark.timeout(5)
+def test_fifo_append_with_reader(root):
+    fifo = root / "data" / "p"
+    os.mkfifo(fifo)
+    rfd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    try:
+        with pytest.raises(ValueError):
+            datafs.append(root, PurePosixPath("data/p"), b"x")
+    finally:
+        os.close(rfd)
+
+
+def test_directory_at_path(root):
+    (root / "data" / "d").mkdir()
+    with pytest.raises(ValueError):
+        datafs.append(root, PurePosixPath("data/d"), b"x")
+    with pytest.raises(ValueError):
+        datafs.read(root, PurePosixPath("data/d"))
+
+
+@pytest.mark.parametrize("rel", ["../x", "/abs", "other/x", "data/../runs/x", "data"])
+def test_append_read_bad_rel(root, rel):
+    with pytest.raises(ValueError):
+        datafs.append(root, PurePosixPath(rel), b"x")
+    with pytest.raises(ValueError):
+        datafs.read(root, PurePosixPath(rel))
+
+
+def test_append_fsync_after_write(root, monkeypatch):
+    p = _mk(root)
+    seen = []
+    monkeypatch.setattr(datafs, "durable_fsync", lambda fd: seen.append(p.read_bytes()))
+    datafs.append(root, PurePosixPath("data/f"), b"new")
+    assert seen == [b"oldnew"]
+
+
+def test_append_short_write(root, monkeypatch):
+    p = _mk(root)
+    real = os.write
+    monkeypatch.setattr(datafs.os, "write", lambda fd, b: real(fd, bytes(b[:3])))
+    datafs.append(root, PurePosixPath("data/f"), b"0123456789")
+    assert p.read_bytes() == b"old0123456789"
+
+
+def test_append_expect(root):
+    p = _mk(root)
+    st = os.stat(p)
+    datafs.append(root, PurePosixPath("data/f"), b"1", expect=(st.st_dev, st.st_ino))
+    with pytest.raises(ValueError):
+        datafs.append(root, PurePosixPath("data/f"), b"2", expect=(0, 0))
+    assert p.read_bytes() == b"old1"
+
+
+def test_read_cases(root):
+    assert datafs.read(root, PurePosixPath("data/f")) is None
+    assert datafs.read(root, PurePosixPath("runs/never/x.jsonl")) is None
+    p = _mk(root)
+    st = os.stat(p)
+    assert datafs.read(root, PurePosixPath("data/f")) == (b"old", (st.st_dev, st.st_ino))
