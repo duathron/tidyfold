@@ -284,3 +284,17 @@ def test_body_gets_resolved_target(env, tmp_path, flags):
         assert lk.key == (st.st_dev, st.st_ino)
     else:
         assert lk is None
+
+
+def test_body_target_is_folder_the_lock_resolved(env, tmp_path, monkeypatch):
+    folder, build = env
+    pkg, mod = build()
+    other = tmp_path / "other"
+    other.mkdir()
+    real_acquire = lock.acquire
+    monkeypatch.setattr(cli.lock, "acquire", lambda root, _target: real_acquire(root, other))
+    seen = []
+    mod.HOOK[0] = lambda args: seen.append((args.target, args.lock.target))
+    assert main(["alpha", str(folder), "--confirm"], package=pkg) == 0
+    expected = os.path.realpath(other)
+    assert seen == [(Path(expected), expected)]

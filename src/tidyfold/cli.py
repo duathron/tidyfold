@@ -100,6 +100,7 @@ def mutating(
         return
     assert root is not None
     with lock.acquire(root, args.target) as held:
+        args.target = Path(held.target)
         token = MUTATING.set(True)
         try:
             yield held
