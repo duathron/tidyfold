@@ -1,16 +1,23 @@
 """CLI with derived subcommand registration and runtime `mutating` enforcement."""
 
 import argparse
+import contextlib
 import contextvars
 import importlib
+import os
 import pkgutil
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass
+from pathlib import Path
 from types import ModuleType
 
 import tidyfold
+from tidyfold import lock, paths
 
 _SKIP = {"__main__", "cli"}
+
+CODE_ROOT = Path(__file__).resolve().parents[2]
 
 MUTATING: contextvars.ContextVar[bool] = contextvars.ContextVar("tidyfold_mutating", default=False)
 
@@ -42,6 +49,13 @@ class Registry:
         self.commands.append(command)
         parser = self._sub.add_parser(name, help=help)
         parser.set_defaults(_command=command)
+        if mutating:
+            parser.add_argument("target", type=Path, help="folder to change")
+            parser.add_argument(
+                "--confirm",
+                action="store_true",
+                help="apply the changes; without it the command only shows what it would do",
+            )
         return parser
 
 
@@ -73,10 +87,48 @@ def build_parser(package: ModuleType | None = None) -> argparse.ArgumentParser:
     return parser
 
 
+def data_dir() -> Path:
+    return paths.ensure_data_root(paths.data_root(os.environ, CODE_ROOT, Path.home()))
+
+
+@contextlib.contextmanager
+def mutating(command: Command, args: argparse.Namespace, root: Path | None) -> Iterator[None]:
+    if not command.mutating or not args.confirm:
+        yield
+        return
+    assert root is not None
+    with lock.acquire(root, args.target):
+        token = MUTATING.set(True)
+        try:
+            yield
+        finally:
+            MUTATING.reset(token)
+
+
+def _fail(message: str, code: int) -> int:
+    print(f"tidyfold: {message}", file=sys.stderr)
+    return code
+
+
 def main(argv: list[str] | None = None, package: ModuleType | None = None) -> int:
     args = build_parser(package).parse_args(sys.argv[1:] if argv is None else argv)
-    token = MUTATING.set(args._command.mutating)
-    try:
+    command = args._command
+    if command.mutating:
+        try:
+            lock.resolve(args.target)
+        except lock.BadTarget as e:
+            return _fail(str(e), 2)
+    root = None
+    if command.mutating and args.confirm:
+        try:
+            root = data_dir()
+        except paths.UnsafeDataRoot as e:
+            return _fail(f"data directory unusable: {e}", 2)
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(mutating(command, args, root))
+        except lock.LockBusy as e:
+            return _fail(f"folder is in use by another run: {e.other}", 3)
+        except lock.LockError as e:
+            return _fail(str(e), 2)
         return args.func(args)
-    finally:
-        MUTATING.reset(token)
