@@ -1,4 +1,9 @@
-"""Scan everything a public push of this repo would publish for personal data (dev tool)."""
+"""Scan everything a public push of this repo would publish for personal data (dev tool).
+
+The built-in patterns are a heuristic (generic delimiter deny-lists, not allow-lists).
+Other encodings (UTF-16BE, base64, compressed blobs) are not decoded. The authoritative
+check is owner patterns with ``--require-owner-patterns`` (A22d).
+"""
 
 import argparse
 import os
@@ -11,10 +16,14 @@ from pathlib import Path
 
 IDENTITY_KINDS = frozenset({"author", "committer", "tagger"})
 
+_D = r"\s@<>\"'(),;:\[\]"  # e-mail delimiters; everything else (incl. Unicode) is name text
+_SEP = r"(?:/|\\{1,2})"
+_NAME = r"[^/\\\s\"']"
 BUILTIN: dict[str, re.Pattern[str]] = {
-    "email": re.compile(r"[A-Za-z0-9._%+-]{1,64}@([\w.-]{1,253}\.[A-Za-z]{2,24})"),
+    "email": re.compile(rf"[^{_D}]{{1,64}}@[^{_D}]{{1,253}}\.[^{_D}.]{{2,63}}"),
     "path": re.compile(
-        r"(?:/(?:Users|home)/|[A-Za-z]:\\Users\\)[A-Za-z0-9._-]{1,64}(?![A-Za-z0-9._-])"
+        rf"(?:/(?:users|home)/|[a-z]:{_SEP}users{_SEP}){_NAME}{{1,64}}(?!{_NAME})",
+        re.IGNORECASE,
     ),
     "privkey": re.compile(r"-----BEGIN [A-Z ]{0,20}PRIVATE KEY-----"),
     "sk-ant": re.compile(r"sk-ant-[A-Za-z0-9_-]{10,200}"),

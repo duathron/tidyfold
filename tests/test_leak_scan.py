@@ -463,6 +463,28 @@ def test_idn_email_domain():
     assert hits("bob@" + "users.noreply.github.com") == []
 
 
+@pytest.mark.parametrize(
+    "text",
+    [
+        "C:\\\\" + "Users\\\\" + "bob\\\\x",
+        "/" + "users/" + "bob/x",
+        "c:\\\\" + "users\\\\" + "bob",
+        "bob@" + "россия.рф",
+        "user@" + "bücher.中国",
+        "b" + "ö@" + "gmail.com",
+    ],
+)
+def test_generic_leak_cells(text):
+    assert len(hits(text)) == 1
+
+
+def test_find_is_bounded_unicode():
+    t0 = time.process_time()
+    ls.find("ö" * 4352, ls.BUILTIN, "data", None)
+    ls.find("a@" * 2176, ls.BUILTIN, "data", None)
+    assert time.process_time() - t0 < 0.05
+
+
 def _straddle_repo(tmp_path):
     repo = init(tmp_path)
     commit(repo, {"a.txt": "a" * 4090 + " " + LEAK + " " + "b" * 3000})
