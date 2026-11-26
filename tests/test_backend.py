@@ -154,6 +154,22 @@ def test_version_not_ollama(body):
 
 
 @pytest.mark.timeout(10)
+def test_connect_timeout_bound_to_deadline(monkeypatch):
+    seen = []
+    real = socket.create_connection
+
+    def spy(address, *args, **kwargs):
+        seen.append(kwargs["timeout"] if "timeout" in kwargs else args[0])
+        return real(address, *args, **kwargs)
+
+    monkeypatch.setattr(backend.socket, "create_connection", spy)
+    with Srv(fixed(ver_body())) as s:
+        assert backend.version(spec_for(s.port), timeout=1.0) == Probe("ok", "0.40.18")
+    assert len(seen) == 1
+    assert 0 < seen[0] <= 1.0
+
+
+@pytest.mark.timeout(10)
 def test_version_unreachable():
     assert backend.version(spec_for(free_port())) == Probe("unreachable", None)
 
