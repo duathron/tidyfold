@@ -8,25 +8,9 @@ import re
 import unicodedata
 from collections.abc import Sequence
 
-_BAD_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Zl", "Zp"})
-
-# Unicode Default_Ignorable_Code_Point / invisible fillers outside the categories above
-# (source: Unicode DerivedCoreProperties.txt, Default_Ignorable_Code_Point), plus U+2800.
-_INVISIBLE_RANGES = (
-    (0x034F, 0x034F),
-    (0x115F, 0x1160),
-    (0x17B4, 0x17B5),
-    (0x180B, 0x180F),
-    (0x2800, 0x2800),  # braille blank, not Default_Ignorable but renders empty
-    (0x3164, 0x3164),
-    (0xFE00, 0xFE0F),
-    (0xFFA0, 0xFFA0),
-    (0xE0100, 0xE01EF),
-)
-
-
-def _invisible(c: str) -> bool:
-    return any(lo <= ord(c) <= hi for lo, hi in _INVISIBLE_RANGES)
+# Invisible letters/symbols the L/N/P/S allow-list would otherwise admit:
+# Hangul fillers (Lo) U+115F, U+1160, U+3164, U+FFA0 and braille blank (So) U+2800.
+_INVISIBLE = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800})
 
 
 def key(name: str) -> str:
@@ -36,12 +20,18 @@ def key(name: str) -> str:
 
 
 def safe_text(s: str) -> bool:
-    """True iff no control/format/private/surrogate/line-sep char and no space but U+0020."""
-    for c in s:
-        cat = unicodedata.category(c)
-        if cat in _BAD_CATEGORIES or (cat == "Zs" and c != " ") or _invisible(c):
-            return False
-    return True
+    """True iff every char is U+0020 or a visible letter, number, punctuation or symbol.
+
+    Allow-list on `unicodedata.category`: L*, N*, P*, S* plus U+0020, minus five invisible
+    fillers. Everything else (M*, C*, Z* but U+0020, unassigned Cn) is refused.
+    Conservative by design: names that need combining marks (Devanagari, Thai, decomposed
+    accents) are refused as tidyfold-created category folder names; NFC-composed Latin
+    accents (a-umlaut, e-acute) are single L* chars and stay allowed. `safe_dir` only
+    governs folders tidyfold creates.
+    """
+    return all(
+        c == " " or (unicodedata.category(c)[0] in "LNPS" and ord(c) not in _INVISIBLE) for c in s
+    )
 
 
 def safe_dir(name: str) -> bool:

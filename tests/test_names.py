@@ -160,19 +160,63 @@ def test_safe_dir_rejects(name):
     assert safe_dir(name) is False
 
 
-def _oracle(name: str) -> bool:
-    import re
+_INVISIBLE_LS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}
 
+
+def _char_ok(c: str) -> bool:
+    if c == " ":
+        return True
+    return unicodedata.category(c)[0] in "LNPS" and ord(c) not in _INVISIBLE_LS
+
+
+def test_safe_text_exhaustive_matches_allow_list():
+    for c in range(0x110000):
+        if 0xD800 <= c <= 0xDFFF:
+            continue
+        assert safe_text(chr(c)) == _char_ok(chr(c)), hex(c)
+
+
+@pytest.mark.parametrize(
+    "s",
+    [
+        cp(0x16FE4),
+        cp(0x0378),
+        cp(0x0301),
+        cp("e", 0x301),
+        cp(0xE0001),
+        cp(0xFE0F),
+        cp(0x3164),
+        cp(0x2800),
+    ],
+)
+def test_safe_text_allow_list_rejects(s):
+    assert safe_text(s) is False
+
+
+@pytest.mark.parametrize(
+    "s",
+    [
+        cp("Caf", 0xE9),
+        cp("M", 0xFC, "ller"),
+        cp("Finanzen & Vertr", 0xE4, "ge"),
+        "2024 Steuer",
+        "C++ / Notizen",
+    ],
+)
+def test_safe_text_allow_list_accepts(s):
+    assert safe_text(s) is True
+
+
+def test_safe_dir_rejects_slash_text():
+    assert safe_text("C++ / Notizen") is True
+    assert safe_dir("C++ / Notizen") is False
+
+
+def _oracle(name: str) -> bool:
     if not name:
         return False
-    if re.search(r"[\x00-\x1f\x7f-\x9f]", name):
+    if not all(_char_ok(c) for c in name):
         return False
-    for c in name:
-        cat = unicodedata.category(c)
-        if cat[0] == "C" and cat != "Cn":
-            return False
-        if cat in ("Zl", "Zp") or (cat == "Zs" and c != " "):
-            return False
     if re.search(r"[/\\:]", name):
         return False
     if name in (".", ".."):
