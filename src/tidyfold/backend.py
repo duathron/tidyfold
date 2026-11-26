@@ -1,0 +1,175 @@
+"""Local Ollama decision-model backend: probes, the "model is local" check and validated calls."""
+
+import json
+import re
+import socket
+import time
+from dataclasses import dataclass
+
+from . import config
+
+_MAX_BODY = 1024 * 1024
+_MAX_RECV = _MAX_BODY + 16 * 1024
+_NAME = r"[a-z0-9][a-z0-9._-]{0,127}(:[a-z0-9._-]{1,64})?"
+_VERSION = r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-[0-9A-Za-z.]{1,32})?"
+_TOKEN = object()
+
+
+@dataclass(frozen=True)
+class BackendSpec:
+    model: str
+    port: int
+    keepalive: str
+
+
+def spec_from(effective: config.Effective) -> BackendSpec:
+    v = effective.values
+    return BackendSpec(v["model"], v["ollama_port"], v["keepalive"])
+
+
+@dataclass(frozen=True)
+class ModelInfo:
+    name: str
+    size: int
+    capabilities: tuple[str, ...]
+    remote: bool
+
+
+@dataclass(frozen=True)
+class Probe:
+    status: str
+    value: object
+
+
+def _get(spec: BackendSpec, path: str, timeout: float) -> tuple[str, object]:
+    deadline = time.monotonic() + timeout
+
+    def left() -> float:
+        return max(deadline - time.monotonic(), 0.001)
+
+    def expired() -> bool:
+        return deadline - time.monotonic() <= 0
+
+    if expired():
+        return ("not_ollama", None)
+    sock = None
+    try:
+        try:
+            sock = socket.create_connection(("127.0.0.1", spec.port), timeout=left())
+        except ConnectionRefusedError:
+            return ("unreachable", None)
+        sock.settimeout(left())
+        request = f"GET {path} HTTP/1.0\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+        sock.sendall(request.encode("ascii"))
+        data = b""
+        while True:
+            if expired():
+                return ("not_ollama", None)
+            sock.settimeout(left())
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+            if len(data) > _MAX_RECV:
+                return ("not_ollama", None)
+        head, sep, body = data.partition(b"\r\n\r\n")
+        if not sep:
+            return ("not_ollama", None)
+        lines = head.decode("ascii").split("\r\n")
+        if not re.fullmatch(r"HTTP/1\.[01] 200 [^\r\n]*", lines[0], re.ASCII):
+            return ("not_ollama", None)
+        lengths = []
+        for line in lines[1:]:
+            name, _, value = line.partition(":")
+            name = name.strip().lower()
+            if name == "transfer-encoding":
+                return ("not_ollama", None)
+            if name == "content-length":
+                lengths.append(value.strip())
+        if len(lengths) > 1:
+            return ("not_ollama", None)
+        if lengths and (
+            not re.fullmatch(r"[0-9]{1,10}", lengths[0], re.ASCII) or int(lengths[0]) != len(body)
+        ):
+            return ("not_ollama", None)
+        if len(body) > _MAX_BODY:
+            return ("not_ollama", None)
+        return ("ok", json.loads(body.decode("utf-8")))
+    except (OSError, ValueError, RecursionError):
+        return ("not_ollama", None)
+    finally:
+        if sock is not None:
+            sock.close()
+
+
+def version(spec: BackendSpec, *, timeout: float = 3.0) -> Probe:
+    status, obj = _get(spec, "/api/version", timeout)
+    if status != "ok":
+        return Probe(status, None)
+    if isinstance(obj, dict):
+        v = obj.get("version")
+        if isinstance(v, str) and re.fullmatch(_VERSION, v, re.ASCII):
+            return Probe("ok", v)
+    return Probe("not_ollama", None)
+
+
+def models(spec: BackendSpec, *, timeout: float = 3.0) -> Probe:
+    status, obj = _get(spec, "/api/tags", timeout)
+    if status != "ok":
+        return Probe(status, None)
+    if not isinstance(obj, dict) or not isinstance(obj.get("models"), list):
+        return Probe("not_ollama", None)
+    out = []
+    for e in obj["models"]:
+        if not isinstance(e, dict) or not isinstance(e.get("name"), str):
+            continue
+        size = e.get("size")
+        caps = e.get("capabilities")
+        out.append(
+            ModelInfo(
+                e["name"],
+                size if type(size) is int else 0,
+                tuple(c for c in caps if isinstance(c, str)) if isinstance(caps, list) else (),
+                any(isinstance(k, str) and k.startswith("remote") for k in e),
+            )
+        )
+    return Probe("ok", out)
+
+
+def spec_ok(spec: BackendSpec, models_probe: Probe) -> list[str]:
+    if models_probe.status != "ok":
+        return [models_probe.status]
+    if not re.fullmatch(_NAME, spec.model, re.ASCII):
+        return ["bad_name"]
+    wanted = {spec.model} | ({spec.model + ":latest"} if ":" not in spec.model else set())
+    hits = [m for m in models_probe.value if m.name in wanted]
+    if not hits:
+        return ["absent"]
+    problems = []
+    if any(m.remote for m in hits):
+        problems.append("remote")
+    if any(m.size <= 0 for m in hits):
+        problems.append("not_local")
+    if any("decision" not in m.capabilities for m in hits):
+        problems.append("no_decision")
+    return problems
+
+
+@dataclass(frozen=True)
+class Verified:
+    spec: BackendSpec
+    _token: object
+
+    def __post_init__(self) -> None:
+        if self._token is not _TOKEN:
+            raise TypeError("Verified can only be built by verify()")
+
+
+def verify(
+    spec: BackendSpec, *, timeout: float = 3.0, probe: Probe | None = None
+) -> Verified | list[str]:
+    p = probe if probe is not None else models(spec, timeout=timeout)
+    problems = spec_ok(spec, p)
+    if problems:
+        return problems
+    return Verified(spec, _TOKEN)
