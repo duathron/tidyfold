@@ -10,7 +10,7 @@ from typing import Self
 
 from tidyfold import datafs, paths
 
-_NAME = re.compile(r"^lock-(\d+)-(\d+)$")
+_NAME = re.compile(r"lock-([0-9]+)-([0-9]+)")
 _MAX_RECORD = 65536
 
 
@@ -77,7 +77,7 @@ def _record_path(fd: int, hkey: tuple[int, int]) -> str | None:
         if (st.st_dev, st.st_ino) != hkey:
             return None
         return path
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
 
 
@@ -96,7 +96,7 @@ def _inside_holder(real: str, hkey: tuple[int, int]) -> bool:
 def _scan(root: Path, real: str, own_name: str) -> str | None:
     """Return the conflicting holder's description, or None."""
     for name in os.listdir(root / "runs"):
-        m = _NAME.match(name)
+        m = _NAME.fullmatch(name)
         if m is None or name == own_name:
             continue
         unknown = f"unknown ({name})"
@@ -104,7 +104,7 @@ def _scan(root: Path, real: str, own_name: str) -> str | None:
             fd = datafs.open_fd(root, PurePosixPath("runs") / name, create=False)
         except FileNotFoundError:
             continue
-        except ValueError:
+        except (ValueError, OSError):
             return unknown
         try:
             try:
@@ -137,7 +137,7 @@ def acquire(root: Path, target: Path) -> Lock:
     rel = lock_name(key)
     try:
         fd = datafs.open_fd(root, rel, create=True)
-    except (ValueError, FileNotFoundError) as e:
+    except (ValueError, OSError) as e:
         raise LockError(f"lock file unusable: {root / rel}: {e}") from e
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)

@@ -163,7 +163,7 @@ def _valid_big(path):
     return json.dumps({"path": str(path), "pad": "a" * (70000 - len(base) + 0)}).encode()
 
 
-KINDS = [b"", b"garbage", b"[]", b"null", b'{"path": 5}', b"\xff\xfe", "BIG"]
+KINDS = [b"", b"garbage", b"[]", b"null", b'{"path": 5}', b"\xff\xfe", "BIG", b"[" * 60000]
 
 
 @pytest.mark.parametrize("content", KINDS, ids=range(len(KINDS)))
@@ -186,6 +186,55 @@ def test_unheld_content_ignored(root, tmp_path, content):
     lf = lock_file(root, child)
     lf.write_bytes(content)
     lock.acquire(root, p).release()
+
+
+def test_own_busy_with_deeply_nested_record(root, tmp_path, held):
+    x = mk(tmp_path, "x")
+    held(x, b"[" * 60000)
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, x)
+    assert e.value.other.startswith("unknown")
+
+
+def _deny(monkeypatch, name, create):
+    real = lock.datafs.open_fd
+
+    def fake(r, rel, *, create):
+        if rel.name == name:
+            raise PermissionError("denied")
+        return real(r, rel, create=create)
+
+    monkeypatch.setattr(lock.datafs, "open_fd", fake)
+
+
+def test_foreign_open_oserror_is_unknown(root, tmp_path, monkeypatch):
+    p, child = mk(tmp_path, "p", "p/child")
+    lock_file(root, child).write_bytes(b"")
+    _deny(monkeypatch, lock_file(root, child).name, False)
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other == f"unknown ({lock_file(root, child).name})"
+    assert is_free(lock_file(root, p))
+
+
+def test_own_open_oserror_is_lock_error(root, tmp_path, monkeypatch):
+    x = mk(tmp_path, "x")
+    _deny(monkeypatch, lock_file(root, x).name, True)
+    with pytest.raises(lock.LockError) as e:
+        lock.acquire(root, x)
+    assert lock_file(root, x).name in str(e.value)
+    assert not lock_file(root, x).exists()
+
+
+@pytest.mark.parametrize("fname", ["lock-1-2\n", "lock-\u0661-\u0662"])
+def test_odd_names_ignored_by_scan(root, tmp_path, fname):
+    x = mk(tmp_path, "x")
+    fd = os.open(root / "runs" / fname, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        lock.acquire(root, x).release()
+    finally:
+        os.close(fd)
 
 
 def test_foreign_symlink(root, tmp_path):
