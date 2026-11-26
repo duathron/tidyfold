@@ -34,11 +34,29 @@ def safe_text(s: str) -> bool:
     )
 
 
+_DIR_PUNCT = frozenset("-_&+.,()'")
+
+
+def _dir_char_ok(c: str) -> bool:
+    if c == " " or c in "0123456789" or c in _DIR_PUNCT:
+        return True
+    return unicodedata.category(c).startswith("L") and unicodedata.name(c, "").startswith("LATIN ")
+
+
 def safe_dir(name: str) -> bool:
-    """True iff `name` is exactly one safe path component (<= 255 UTF-8 bytes)."""
+    """True iff `name` is exactly one safe path component (<= 255 UTF-8 bytes).
+
+    Owner decision 2026-11-26: folder names tidyfold creates use a strict Latin allow-list.
+    Every char must be a Latin letter (category L*, Unicode name starts with "LATIN "),
+    an ASCII digit, U+0020 or one of `- _ & + . , ( ) '`; the name must already be NFC.
+    Non-Latin category names (Cyrillic, CJK, ...) are refused by design. `safe_text` stays
+    the looser display check and is still applied first.
+    """
     return (
         bool(name)
+        and unicodedata.normalize("NFC", name) == name
         and safe_text(name)
+        and all(_dir_char_ok(c) for c in name)
         and not any(c in "/\\:" for c in name)
         and name not in (".", "..")
         and name[0] not in "-. "

@@ -212,10 +212,65 @@ def test_safe_dir_rejects_slash_text():
     assert safe_dir("C++ / Notizen") is False
 
 
+_DIR_PUNCT = "-_&+.,()'"
+
+
+def _dir_char_ok(c: str) -> bool:
+    if c == " " or c in "0123456789" or c in _DIR_PUNCT:
+        return True
+    return unicodedata.category(c).startswith("L") and unicodedata.name(c, "").startswith("LATIN ")
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        cp(0x2422),
+        cp(0xFFFC),
+        cp("a", 0xFF0F),
+        cp("a", 0xFF1A),
+        cp("a", 0x2024),
+        cp(0x424),
+        cp(0x4E2D),
+        cp("e", 0x301),
+        "a/b",
+    ],
+)
+def test_safe_dir_strict_latin_rejects(name):
+    assert safe_dir(name) is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        cp("Caf", 0xE9),
+        cp("M", 0xFC, "ller"),
+        cp("Stra", 0xDF, "e"),
+        cp("Finanzen & Vertr", 0xE4, "ge"),
+        "C++ (Notizen)",
+        "2024 Steuer",
+        "Bob's Docs",
+    ],
+)
+def test_safe_dir_strict_latin_accepts(name):
+    assert safe_dir(name) is True
+
+
+def test_safe_dir_exhaustive_allow_list():
+    for c in range(0x110000):
+        ch = chr(c)
+        got = safe_dir("x" + ch)
+        if not _dir_char_ok(ch):
+            assert got is False, hex(c)
+        elif ch not in ". ":
+            assert got is True, hex(c)
+
+
 def _oracle(name: str) -> bool:
     if not name:
         return False
-    if not all(_char_ok(c) for c in name):
+    if unicodedata.normalize("NFC", name) != name:
+        return False
+    if not all(_dir_char_ok(c) for c in name):
         return False
     if re.search(r"[/\\:]", name):
         return False
