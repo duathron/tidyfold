@@ -267,3 +267,20 @@ def test_own_lock_symlink_returns_2(env, tmp_path, capsys):
     assert name.name in capsys.readouterr().err
     assert mod.RECORDS == []
     assert target.read_text() == "t"
+
+
+@pytest.mark.parametrize("flags", [[], ["--confirm"]])
+def test_body_gets_resolved_target(env, tmp_path, flags):
+    folder, build = env
+    pkg, mod = build()
+    (tmp_path / "ln").symlink_to(folder)
+    seen = []
+    mod.HOOK[0] = lambda args: seen.append((args.target, args.lock))
+    assert main(["alpha", str(tmp_path / "ln"), *flags], package=pkg) == 0
+    ((target, lk),) = seen
+    assert target == Path(os.path.realpath(folder))
+    if flags:
+        st = os.stat(folder)
+        assert lk.key == (st.st_dev, st.st_ino)
+    else:
+        assert lk is None

@@ -92,15 +92,17 @@ def data_dir() -> Path:
 
 
 @contextlib.contextmanager
-def mutating(command: Command, args: argparse.Namespace, root: Path | None) -> Iterator[None]:
+def mutating(
+    command: Command, args: argparse.Namespace, root: Path | None
+) -> Iterator[lock.Lock | None]:
     if not command.mutating or not args.confirm:
-        yield
+        yield None
         return
     assert root is not None
-    with lock.acquire(root, args.target):
+    with lock.acquire(root, args.target) as held:
         token = MUTATING.set(True)
         try:
-            yield
+            yield held
         finally:
             MUTATING.reset(token)
 
@@ -115,9 +117,10 @@ def main(argv: list[str] | None = None, package: ModuleType | None = None) -> in
     command = args._command
     if command.mutating:
         try:
-            lock.resolve(args.target)
+            real, _key = lock.resolve(args.target)
         except lock.BadTarget as e:
             return _fail(str(e), 2)
+        args.target = Path(real)
     root = None
     if command.mutating and args.confirm:
         try:
@@ -126,7 +129,7 @@ def main(argv: list[str] | None = None, package: ModuleType | None = None) -> in
             return _fail(f"data directory unusable: {e}", 2)
     with contextlib.ExitStack() as stack:
         try:
-            stack.enter_context(mutating(command, args, root))
+            args.lock = stack.enter_context(mutating(command, args, root))
         except lock.LockBusy as e:
             return _fail(f"folder is in use by another run: {e.other}", 3)
         except lock.LockError as e:
