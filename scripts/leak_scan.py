@@ -1,7 +1,12 @@
 """Scan everything a public push of this repo would publish for personal data (dev tool)."""
 
+import argparse
+import os
 import re
-from collections.abc import Mapping
+import subprocess
+import sys
+import tempfile
+from collections.abc import Iterator, Mapping
 from pathlib import Path
 
 IDENTITY_KINDS = frozenset({"author", "committer", "tagger"})
@@ -69,3 +74,202 @@ def find(
         elif pat.search(window):
             ids.append(pid)
     return ids
+
+
+WINDOW = 4096
+OVERLAP = 320
+_PATH_KINDS = frozenset({"M", "D", "C", "R"})
+_REF_KINDS = frozenset({"commit", "reset", "tag"})
+_ESCAPES = {ord("n"): 10, ord("t"): 9, ord("\\"): 92, ord('"'): 34}
+
+
+class ScanError(Exception):
+    """The scan could not be completed."""
+
+
+def unquote_c(raw: bytes) -> bytes:
+    """Resolve git C-quoting (``"..."`` with octal and simple escapes)."""
+    if len(raw) < 2 or raw[:1] != b'"' or raw[-1:] != b'"':
+        return raw
+    body, out, i = raw[1:-1], bytearray(), 0
+    while i < len(body):
+        c = body[i]
+        if c != 92 or i + 1 >= len(body):
+            out.append(c)
+            i += 1
+        elif 48 <= body[i + 1] <= 55:
+            j = i + 1
+            while j < len(body) and j < i + 4 and 48 <= body[j] <= 55:
+                j += 1
+            out.append(int(body[i + 1 : j], 8) & 0xFF)
+            i = j
+        else:
+            out.append(_ESCAPES.get(body[i + 1], body[i + 1]))
+            i += 2
+    return bytes(out)
+
+
+def _split_quoted(rest: bytes) -> list[bytes]:
+    """Split ``C``/``R`` operands: each is a quoted string or runs to the next space."""
+    parts, i = [], 0
+    while i < len(rest):
+        if rest[i : i + 1] == b'"':
+            j = i + 1
+            while j < len(rest) and rest[j : j + 1] != b'"':
+                j += 2 if rest[j : j + 1] == b"\\" else 1
+            parts.append(rest[i : j + 1])
+            i = j + 2
+        else:
+            j = rest.find(b" ", i)
+            j = len(rest) if j < 0 else j
+            parts.append(rest[i:j])
+            i = j + 1
+    return parts
+
+
+def header_text(line: bytes) -> tuple[str, str]:
+    """Return (kind, text) for a header line; C-quoted operands are unquoted first."""
+    kind_b, _, rest = line.partition(b" ")
+    kind = kind_b.decode("utf-8", "replace")
+    if kind == "M":
+        parts = rest.split(b" ", 2)
+        rest = b" ".join(parts[:2] + [unquote_c(parts[2])]) if len(parts) == 3 else rest
+    elif kind == "D":
+        rest = unquote_c(rest)
+    elif kind in ("C", "R"):
+        rest = b" ".join(unquote_c(p) for p in _split_quoted(rest))
+    elif kind in _REF_KINDS:
+        rest = unquote_c(rest)
+    return kind, (kind_b + b" " + rest).rstrip(b" ").decode("utf-8", "replace")
+
+
+def windows(line: bytes) -> Iterator[str]:
+    if len(line) <= WINDOW:
+        yield line.decode("utf-8", "replace")
+        return
+    step = WINDOW - OVERLAP
+    i = 0
+    while True:
+        yield line[i : i + WINDOW].decode("utf-8", "replace")
+        if i + WINDOW >= len(line):
+            return
+        i += step
+
+
+def stream(repo: Path) -> Iterator[tuple[int, str, str, str]]:
+    """Yield (line_no, context, header_kind, window) over ``git fast-export --all``."""
+    argv = ["git", "-C", str(repo), "fast-export", "--all", "--signed-tags=strip"]
+    with tempfile.TemporaryFile() as err:
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err)
+        try:
+            assert proc.stdout is not None
+            line_no, context = 0, ""
+            while True:
+                raw = proc.stdout.readline()
+                if not raw:
+                    break
+                line = raw.rstrip(b"\n")
+                line_no += 1
+                head, _, num = line.partition(b" ")
+                if head == b"data" and num.isdigit():
+                    for piece in proc.stdout.read(int(num)).split(b"\n"):
+                        for w in windows(piece):
+                            yield line_no, context, "data", w
+                        line_no += 1
+                    line_no -= 1
+                    continue
+                kind, text = header_text(line)
+                if kind in ("blob", "commit", "tag", "reset"):
+                    context = text
+                elif kind == "mark" and context == "blob":
+                    context = "blob " + text.partition(" ")[2]
+                for w in windows(text.encode("utf-8", "replace")):
+                    yield line_no, context, kind, w
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+        if proc.returncode != 0:
+            raise ScanError(f"git fast-export failed (rc {proc.returncode})")
+
+
+def resolve_patterns(argv_path: str | None, env: Mapping[str, str], repo: Path) -> Path:
+    if argv_path:
+        return Path(argv_path)
+    data_dir = env.get("TIDYFOLD_DATA_DIR")
+    return (Path(data_dir) if data_dir else repo / "data") / "leak-patterns.txt"
+
+
+def _git_user_email(repo: Path) -> str | None:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "config", "user.email"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    return proc.stdout.strip() or None if proc.returncode == 0 else None
+
+
+def _safe_context(ctx: str, patterns: Mapping[str, re.Pattern[str]], own: str | None) -> str:
+    """Refs/paths in a label may themselves be the leak: never print those."""
+    if find(ctx, patterns, "data", own):
+        return ctx.partition(" ")[0] + " <redacted>"
+    return ctx
+
+
+def main(argv: list[str] | None = None) -> int:
+    ap = argparse.ArgumentParser(prog="leak_scan")
+    ap.add_argument("--repo", default=".")
+    ap.add_argument("--patterns")
+    ap.add_argument("--require-owner-patterns", action="store_true")
+    ap.add_argument("--kinds", choices=("all", "data"), default="all")
+    args = ap.parse_args(argv)
+    repo = Path(args.repo)
+    try:
+        pfile = resolve_patterns(args.patterns, os.environ, repo)
+        owner: dict[str, re.Pattern[str]] = {}
+        own = None
+        if pfile.is_file():
+            owner = load_patterns(pfile)
+            own = read_allow_email(pfile)
+        elif args.patterns:
+            print("leak-scan: patterns file missing", file=sys.stderr)
+            return 2
+        if args.require_owner_patterns and not owner:
+            print("leak-scan: owner patterns required but none loaded", file=sys.stderr)
+            return 2
+        if own is None:
+            own = _git_user_email(repo)
+        print(f"owner patterns: {len(owner) or 'none'}")
+        patterns = {**BUILTIN, **owner}
+        seen: set[tuple[int, str]] = set()
+        counts = {"blob": 0, "commit": 0, "tag": 0}
+        hit_lines = 0
+        for line_no, context, kind, window in stream(repo):
+            if kind in counts:
+                counts[kind] += 1
+            if args.kinds == "data" and kind != "data":
+                continue
+            for pid in find(window, patterns, kind, own):
+                if (line_no, pid) in seen:
+                    continue
+                seen.add((line_no, pid))
+                label = _safe_context(context, patterns, own)
+                print(f"HIT stream:{line_no} {label} {pid}")
+                hit_lines += 1
+        if counts["commit"] == 0:
+            print("leak-scan: no commits scanned", file=sys.stderr)
+            return 2
+    except (OSError, ScanError, PatternError, UnicodeDecodeError) as exc:
+        print(f"leak-scan: incomplete: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    print(
+        f"leak-scan: {hit_lines} hit(s), {counts['blob']} blob(s), "
+        f"{counts['commit']} commit(s), {counts['tag']} tag(s)"
+    )
+    return 1 if hit_lines else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

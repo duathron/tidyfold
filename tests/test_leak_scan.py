@@ -1,6 +1,7 @@
 """Tests for scripts/leak_scan.py (positives are built at runtime to avoid self-match)."""
 
 import importlib.util
+import subprocess
 import time
 from pathlib import Path
 
@@ -102,3 +103,298 @@ def test_find_is_bounded():
     t0 = time.process_time()
     ls.find("a" * 4352, ls.BUILTIN, "data", None)
     assert time.process_time() - t0 < 0.015
+
+
+# ---------------------------------------------------------------- Task 2: stream + main
+
+LEAK = "leak@" + "evil.org"
+KEY = "sk-" + "ant-abcdefghij12"
+
+
+@pytest.fixture(autouse=True)
+def _git_env(monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+    monkeypatch.delenv("TIDYFOLD_DATA_DIR", raising=False)
+
+
+def git(repo, *args, email="t@example.invalid", check=True):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", f"user.email={email}", "-C", str(repo), *args],
+        check=check,
+        capture_output=True,
+        timeout=30,
+    )
+
+
+def init(tmp_path, name="r"):
+    repo = tmp_path / name
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    return repo
+
+
+def commit(repo, files, msg="m", email="t@example.invalid"):
+    for name, content in files.items():
+        data = content if isinstance(content, bytes) else content.encode()
+        (repo / name).write_bytes(data)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", msg, email=email)
+
+
+def scan(capsys, repo, *args):
+    rc = ls.main(["--repo", str(repo), *args])
+    cap = capsys.readouterr()
+    return rc, cap.out, cap.err
+
+
+def empty_patterns(tmp_path):
+    p = tmp_path / "empty-patterns.txt"
+    p.write_text("")
+    return str(p)
+
+
+def test_clean_repo_exit_0_with_counts(tmp_path, capsys):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "hello"})
+    git(repo, "tag", "-a", "v1", "-m", "release")
+    rc, out, _ = scan(capsys, repo)
+    assert rc == 0
+    assert out.strip().splitlines()[-1] == "leak-scan: 0 hit(s), 1 blob(s), 1 commit(s), 1 tag(s)"
+    assert "owner patterns: none" in out
+
+
+def _old_version(repo):
+    commit(repo, {"a.txt": "x " + LEAK})
+    commit(repo, {"a.txt": "clean"})
+
+
+def _binary(repo):
+    commit(repo, {"b.bin": b"\x00\x01" + LEAK.encode() + b"\x00"})
+
+
+def _merge(repo):
+    commit(repo, {"a.txt": "base"})
+    git(repo, "checkout", "-q", "-b", "side")
+    commit(repo, {"a.txt": "side"})
+    git(repo, "checkout", "-q", "main")
+    commit(repo, {"a.txt": "main"})
+    git(repo, "merge", "side", check=False)
+    commit(repo, {"a.txt": "res " + LEAK}, msg="merge")
+
+
+def _filename(repo):
+    commit(repo, {LEAK + ".txt": "clean"})
+
+
+def _branch(repo):
+    commit(repo, {"a.txt": "clean"})
+    git(repo, "branch", "leak-" + LEAK)
+
+
+def _tag_message(repo):
+    commit(repo, {"a.txt": "clean"})
+    git(repo, "tag", "-a", "v1", "-m", "see " + LEAK)
+
+
+def _tagger(repo):
+    commit(repo, {"a.txt": "clean"})
+    git(repo, "tag", "-a", "v1", "-m", "r", email=LEAK)
+
+
+def _mailmap(repo):
+    commit(repo, {"a.txt": "clean"}, email=LEAK)
+    (repo / ".mailmap").write_text("Clean <t@example.invalid> <" + LEAK + ">\n")
+
+
+def _invalid_utf8(repo):
+    commit(repo, {"a.txt": b"\xff" + LEAK.encode() + b"\n"})
+
+
+def _stash(repo):
+    commit(repo, {"a.txt": "clean"})
+    (repo / "a.txt").write_text("dirty " + LEAK)
+    git(repo, "stash", "-q")
+
+
+BUILDERS = [
+    _old_version,
+    _binary,
+    _merge,
+    _filename,
+    _branch,
+    _tag_message,
+    _tagger,
+    _mailmap,
+    _invalid_utf8,
+    _stash,
+]
+
+
+@pytest.mark.parametrize("build", BUILDERS, ids=lambda f: f.__name__)
+def test_leak_found(build, tmp_path, capsys):
+    repo = init(tmp_path)
+    build(repo)
+    rc, out, err = scan(capsys, repo)
+    assert rc == 1, out + err
+    assert LEAK not in out + err
+
+
+def test_owner_address_rules(tmp_path, capsys):
+    own = "owner@" + "example.org"
+    repo = init(tmp_path)
+    git(repo, "config", "user.email", own)
+    commit(repo, {"a.txt": "clean"}, email=own)
+    assert scan(capsys, repo)[0] == 0
+    commit(repo, {"a.txt": "x " + own})
+    assert scan(capsys, repo)[0] == 1
+    commit(repo, {"a.txt": "author " + own})
+    assert scan(capsys, repo)[0] == 1
+    commit(repo, {"a.txt": "clean"}, msg="committer " + own)
+    assert scan(capsys, repo)[0] == 1
+
+
+def test_allow_email_from_patterns_file(tmp_path, capsys):
+    own = "owner@" + "example.org"
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "clean"}, email=own)
+    pat = tmp_path / "p.txt"
+    pat.write_text("allow-email: " + own + "\n")
+    assert scan(capsys, repo, "--patterns", str(pat))[0] == 0
+    # null control: no file line, no git config
+    assert scan(capsys, repo, "--patterns", empty_patterns(tmp_path))[0] == 1
+
+
+@pytest.mark.timeout(20)
+def test_one_mb_line_does_not_stall(tmp_path, capsys):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "a" * 1_000_000})
+    assert scan(capsys, repo)[0] == 0
+
+
+def test_output_redaction(tmp_path, capsys):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "mail " + LEAK + " key " + KEY + " Musterfirma"})
+    pat = tmp_path / "p.txt"
+    pat.write_text("Musterfirma\n")
+    rc, out, err = scan(capsys, repo, "--patterns", str(pat))
+    assert rc == 1
+    assert "P1" in out
+    for secret in (LEAK, KEY, "Musterfirma"):
+        assert secret.lower() not in (out + err).lower()
+    assert "email" in out and "sk-ant" in out
+
+
+def test_branch_name_leak_not_printed(tmp_path, capsys):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "clean"})
+    git(repo, "branch", "leak-" + LEAK)
+    rc, out, err = scan(capsys, repo)
+    assert rc == 1 and LEAK not in out + err
+
+
+def test_non_ascii_names(tmp_path, capsys):
+    pat = tmp_path / "p.txt"
+    pat.write_text("müller\n", encoding="utf-8")
+    r1 = init(tmp_path, "r1")
+    commit(r1, {"Müller.txt": "x"})
+    assert scan(capsys, r1, "--patterns", str(pat))[0] == 1
+    r2 = init(tmp_path, "r2")
+    commit(r2, {"a.txt": "x"})
+    git(r2, "branch", "müller-notes")
+    assert scan(capsys, r2, "--patterns", str(pat))[0] == 1
+
+
+def test_resolve_patterns(tmp_path):
+    repo = tmp_path / "r"
+    assert ls.resolve_patterns("x.txt", {}, repo) == Path("x.txt")
+    env = {"TIDYFOLD_DATA_DIR": str(tmp_path / "d")}
+    assert ls.resolve_patterns(None, env, repo) == tmp_path / "d" / "leak-patterns.txt"
+    assert ls.resolve_patterns(None, {}, repo) == repo / "data" / "leak-patterns.txt"
+
+
+def test_patterns_path_cells(tmp_path, capsys, monkeypatch):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "Musterfirma"})
+    # missing default -> none, exit by hits
+    rc, out, _ = scan(capsys, repo)
+    assert rc == 0 and "owner patterns: none" in out
+    # env set -> env file used
+    d = tmp_path / "d"
+    d.mkdir()
+    (d / "leak-patterns.txt").write_text("Musterfirma\n")
+    monkeypatch.setenv("TIDYFOLD_DATA_DIR", str(d))
+    rc, out, _ = scan(capsys, repo)
+    assert rc == 1 and "P1" in out
+    monkeypatch.delenv("TIDYFOLD_DATA_DIR")
+    # repo data/ file used when env unset
+    (repo / "data").mkdir()
+    (repo / "data" / "leak-patterns.txt").write_text("Musterfirma\n")
+    rc, out, _ = scan(capsys, repo)
+    assert rc == 1 and "P1" in out
+
+
+def test_exit_2_cases(tmp_path, capsys, monkeypatch):
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    assert scan(capsys, plain)[0] == 2
+    empty = init(tmp_path, "empty")
+    assert scan(capsys, empty)[0] == 2
+    repo = init(tmp_path, "ok")
+    commit(repo, {"a.txt": "clean"})
+    assert scan(capsys, repo, "--patterns", str(tmp_path / "missing.txt"))[0] == 2
+    bad = tmp_path / "bad.txt"
+    bad.write_text("(unclosed" + "SECRETWORD\n")
+    rc, out, err = scan(capsys, repo, "--patterns", str(bad))
+    assert rc == 2 and "SECRETWORD" not in out + err
+    assert scan(capsys, repo, "--require-owner-patterns")[0] == 2
+    monkeypatch.setenv("PATH", "")
+    assert scan(capsys, repo)[0] == 2
+
+
+def test_default_patterns_ignored():
+    def ignored(rel):
+        return subprocess.run(
+            ["git", "check-ignore", "-q", "--no-index", rel], check=False, cwd=ROOT, timeout=30
+        ).returncode
+
+    assert ignored("data/leak-patterns.txt") == 0
+    assert ignored("src/leak-patterns.txt") == 1  # null control
+
+
+def test_kinds_data_only(tmp_path, capsys):
+    pdata = tmp_path / "pd"
+    pdata.mkdir()
+    blob = init(pdata)
+    commit(blob, {"a.txt": LEAK})
+    assert scan(capsys, blob, "--kinds", "data")[0] == 1
+    other = tmp_path / "po"
+    other.mkdir()
+    for name, build in (
+        ("author", lambda r: commit(r, {"a.txt": "c"}, email=LEAK)),
+        ("path", lambda r: commit(r, {LEAK + ".txt": "c"})),
+        (
+            "branch",
+            lambda r: (commit(r, {"a.txt": "c"}), git(r, "branch", "leak-" + LEAK)),
+        ),
+    ):
+        repo = init(other, name)
+        build(repo)
+        assert scan(capsys, repo, "--kinds", "data")[0] == 0, name
+        assert scan(capsys, repo, "--kinds", "all")[0] == 1, name
+
+
+def test_real_repo_clean(tmp_path, capsys):
+    if not (ROOT / ".git").exists():
+        pytest.skip("no .git in ROOT")
+    shallow = subprocess.run(
+        ["git", "-C", str(ROOT), "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    ).stdout.strip()
+    if shallow == "true":
+        pytest.skip("shallow clone")
+    rc, out, err = scan(capsys, ROOT, "--kinds", "data", "--patterns", empty_patterns(tmp_path))
+    assert rc == 0, out + err
