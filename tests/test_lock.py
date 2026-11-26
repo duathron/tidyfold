@@ -1,0 +1,318 @@
+import fcntl
+import json
+import os
+import signal
+import subprocess
+import sys
+from pathlib import Path, PurePosixPath
+
+import pytest
+
+from tidyfold import cli, datafs, lock
+from tidyfold.paths import ensure_data_root
+
+
+@pytest.fixture
+def root(tmp_path):
+    r = tmp_path / "root"
+    ensure_data_root(r)
+    return r
+
+
+@pytest.fixture
+def held(root):
+    """Hold foreign lock files with LOCK_EX; closed at teardown."""
+    fds = []
+
+    def hold(folder: Path, content: bytes) -> Path:
+        st = os.stat(folder)
+        rel = lock.lock_name((st.st_dev, st.st_ino))
+        fd = datafs.open_fd(root, rel, create=True)
+        fds.append(fd)
+        os.pwrite(fd, content, 0)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return root / rel
+
+    yield hold
+    for fd in fds:
+        os.close(fd)
+
+
+def mk(tmp_path, *names):
+    out = []
+    for n in names:
+        p = tmp_path / n
+        p.mkdir(parents=True, exist_ok=True)
+        out.append(p)
+    return out if len(out) > 1 else out[0]
+
+
+def lock_file(root, folder):
+    st = os.stat(folder)
+    return root / lock.lock_name((st.st_dev, st.st_ino))
+
+
+def is_free(path):
+    fd = os.open(path, os.O_RDWR)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        return True
+    except BlockingIOError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def test_acquire_record_busy_release(root, tmp_path):
+    x = mk(tmp_path, "x")
+    lk = lock.acquire(root, x)
+    lf = lock_file(root, x)
+    rec = json.loads(lf.read_text())
+    assert rec == {"path": os.path.realpath(x), "pid": os.getpid()}
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, x)
+    assert e.value.other == os.path.realpath(x)
+    lk.release()
+    lk.release()
+    assert lf.exists()
+    lock.acquire(root, x).release()
+
+
+def test_context_manager_releases(root, tmp_path):
+    x = mk(tmp_path, "x")
+    with lock.acquire(root, x) as lk:
+        assert lk.target == os.path.realpath(x)
+        assert not is_free(lock_file(root, x))
+    assert is_free(lock_file(root, x))
+
+
+def test_symlink_alias_is_same_folder(root, tmp_path):
+    x = mk(tmp_path, "x")
+    (tmp_path / "alias").symlink_to(x)
+    with lock.acquire(root, x), pytest.raises(lock.LockBusy):
+        lock.acquire(root, tmp_path / "alias")
+
+
+def test_descendant_blocked_by_ancestor(root, tmp_path):
+    x, y = mk(tmp_path, "x", "x/y")
+    with lock.acquire(root, x), pytest.raises(lock.LockBusy):
+        lock.acquire(root, y)
+
+
+def test_ancestor_blocked_by_descendant_then_free(root, tmp_path):
+    x, y = mk(tmp_path, "x", "x/y")
+    holder = lock.acquire(root, y)
+    with pytest.raises(lock.LockBusy):
+        lock.acquire(root, x)
+    holder.release()
+    lock.acquire(root, x).release()
+
+
+def test_sibling_not_blocked(root, tmp_path):
+    y, z = mk(tmp_path, "x/y", "x/z")
+    with lock.acquire(root, y):
+        lock.acquire(root, z).release()
+
+
+def test_renamed_holder(root, tmp_path):
+    (x,) = [mk(tmp_path, "x")]
+    mk(tmp_path, "x/y", "u")
+    with lock.acquire(root, x):
+        os.rename(tmp_path / "x", tmp_path / "x2")
+        with pytest.raises(lock.LockBusy):
+            lock.acquire(root, tmp_path / "x2" / "y")
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, tmp_path / "u")
+        assert e.value.other.startswith("unknown")
+
+
+CHILD = """
+import sys, time
+from pathlib import Path
+from tidyfold import lock
+lock.acquire(Path(sys.argv[1]), Path(sys.argv[2]))
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+
+@pytest.mark.timeout(10)
+def test_crashed_holder_does_not_block(root, tmp_path):
+    x = mk(tmp_path, "x")
+    p = subprocess.Popen(
+        [sys.executable, "-c", CHILD, str(root), str(x)],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert p.stdout.readline().strip() == b"ready"
+        with pytest.raises(lock.LockBusy):
+            lock.acquire(root, x)
+        os.kill(p.pid, signal.SIGKILL)
+        p.wait()
+        lock.acquire(root, x).release()
+    finally:
+        if p.poll() is None:
+            os.killpg(p.pid, signal.SIGKILL)
+            p.wait()
+        p.stdout.close()
+
+
+def _valid_big(path):
+    base = json.dumps({"path": str(path), "pad": ""}).encode()
+    return json.dumps({"path": str(path), "pad": "a" * (70000 - len(base) + 0)}).encode()
+
+
+KINDS = [b"", b"garbage", b"[]", b"null", b'{"path": 5}', b"\xff\xfe", "BIG"]
+
+
+@pytest.mark.parametrize("content", KINDS, ids=range(len(KINDS)))
+def test_held_hostile_content_is_unknown(root, tmp_path, held, content):
+    p, child = mk(tmp_path, "p", "p/child")
+    if content == "BIG":
+        content = _valid_big(child)
+        assert len(content) > 65536
+    held(child, content)
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other.startswith("unknown")
+
+
+@pytest.mark.parametrize("content", KINDS, ids=range(len(KINDS)))
+def test_unheld_content_ignored(root, tmp_path, content):
+    p, child = mk(tmp_path, "p", "p/child")
+    if content == "BIG":
+        content = _valid_big(child)
+    lf = lock_file(root, child)
+    lf.write_bytes(content)
+    lock.acquire(root, p).release()
+
+
+def test_foreign_symlink(root, tmp_path):
+    p, child = mk(tmp_path, "p", "p/child")
+    target = tmp_path / "tgt"
+    target.write_text("t")
+    lock_file(root, child).symlink_to(target)
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other.startswith("unknown")
+    assert target.read_text() == "t"
+
+
+@pytest.mark.timeout(10)
+def test_foreign_fifo(root, tmp_path):
+    p, child = mk(tmp_path, "p", "p/child")
+    os.mkfifo(lock_file(root, child))
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other.startswith("unknown")
+
+
+def test_foreign_hard_link(root, tmp_path):
+    p, child = mk(tmp_path, "p", "p/child")
+    other = tmp_path / "other"
+    other.write_text("o")
+    os.link(other, lock_file(root, child))
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other.startswith("unknown")
+
+
+def test_own_symlink(root, tmp_path):
+    x = mk(tmp_path, "x")
+    target = tmp_path / "tgt"
+    target.write_text("t")
+    lock_file(root, x).symlink_to(target)
+    with pytest.raises(lock.LockError):
+        lock.acquire(root, x)
+    assert target.read_text() == "t"
+
+
+def test_own_hard_link(root, tmp_path):
+    x = mk(tmp_path, "x")
+    other = tmp_path / "other"
+    other.write_text("o")
+    os.link(other, lock_file(root, x))
+    with pytest.raises(lock.LockError):
+        lock.acquire(root, x)
+    assert other.read_text() == "o"
+
+
+def test_order_and_race(root, tmp_path, monkeypatch):
+    x, y = mk(tmp_path, "x", "x/y")
+    runs = str(root / "runs")
+    real = os.listdir
+    state = {"calls": 0, "first": True, "nested": None}
+
+    def wrapper(path="."):
+        if str(path) != runs:
+            return real(path)
+        state["calls"] += 1
+        assert not is_free(lock_file(root, x))
+        if state["first"]:
+            state["first"] = False
+            try:
+                lock.acquire(root, y)
+            except lock.LockBusy:
+                state["nested"] = "busy"
+        return real(path)
+
+    monkeypatch.setattr(lock.os, "listdir", wrapper)
+    lk = lock.acquire(root, x)
+    lk.release()
+    assert state["calls"] >= 1
+    assert state["nested"] == "busy"
+
+
+def test_unexpected_exception_releases(root, tmp_path, monkeypatch):
+    p, child = mk(tmp_path, "p", "p/child")
+    holder = lock.acquire(root, child)
+
+    def boom(inner, outer):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(lock.paths, "is_within", boom)
+    with pytest.raises(RuntimeError):
+        lock.acquire(root, p)
+    assert is_free(lock_file(root, p))
+    holder.release()
+
+
+def test_is_within_oserror_is_unknown(root, tmp_path, monkeypatch):
+    p, child = mk(tmp_path, "p", "p/child")
+    holder = lock.acquire(root, child)
+
+    def bad(inner, outer):
+        raise OSError("x")
+
+    monkeypatch.setattr(lock.paths, "is_within", bad)
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other.startswith("unknown")
+    holder.release()
+
+
+def test_resolve(root, tmp_path):
+    f = tmp_path / "f"
+    f.write_text("x")
+    d = mk(tmp_path, "d")
+    (tmp_path / "ln").symlink_to(d)
+    with pytest.raises(lock.BadTarget):
+        lock.resolve(tmp_path / "missing")
+    with pytest.raises(lock.BadTarget):
+        lock.resolve(f)
+    real, key = lock.resolve(tmp_path / "ln")
+    st = os.stat(d)
+    assert real == os.path.realpath(d)
+    assert key == (st.st_dev, st.st_ino)
+    with pytest.raises(lock.BadTarget):
+        lock.acquire(root, tmp_path / "missing")
+    assert os.listdir(root / "runs") == []
+
+
+def test_lock_name():
+    assert lock.lock_name((3, 4)) == PurePosixPath("runs/lock-3-4")
+
+
+def test_mutating_unset():
+    assert cli.MUTATING.get() is False
