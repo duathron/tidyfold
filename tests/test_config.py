@@ -23,6 +23,7 @@ LITERAL = {
     "calibration_set_size": 20,
     "calibration_max_wrong": 1,
     "protect_extra": [],
+    "ollama_port": 11434,
 }
 
 INT_BOUNDS = {
@@ -37,6 +38,7 @@ INT_BOUNDS = {
     "young_seconds": (0, 86400),
     "calibration_set_size": (5, 1000),
     "calibration_max_wrong": (0, 1000),
+    "ollama_port": (1, 65535),
 }
 
 
@@ -73,7 +75,7 @@ def test_int_bounds(key, bounds):
 
 
 @pytest.mark.parametrize("key", list(INT_BOUNDS))
-@pytest.mark.parametrize("bad", [True, 70.0, "70"])
+@pytest.mark.parametrize("bad", [True, 70.0, "70", "11434"])
 def test_int_wrong_type(key, bad):
     assert key in err(lambda o: effective(None, o), {key: bad})
 

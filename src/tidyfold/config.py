@@ -42,6 +42,7 @@ DEFAULTS: Mapping[str, Spec] = MappingProxyType(
         "calibration_set_size": Spec(20, "int", 5, 1000),
         "calibration_max_wrong": Spec(1, "int", 0, 1000),
         "protect_extra": Spec((), "list", item_kind="str"),
+        "ollama_port": Spec(11434, "int", 1, 65535),
     }
 )
 
