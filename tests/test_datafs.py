@@ -379,3 +379,86 @@ def test_append_truncates_only_own_bytes(root, monkeypatch):
     with pytest.raises(OSError):
         datafs.append(root, PurePosixPath("data/f"), b"abcdefghij")
     assert p.read_bytes() == b"0123456789"
+
+
+# --- open_fd ---------------------------------------------------------------
+
+LOCK = PurePosixPath("runs/lock-1-2")
+
+
+def test_open_fd_create(root):
+    fd = datafs.open_fd(root, LOCK, create=True)
+    try:
+        st = os.fstat(fd)
+        assert stat.S_ISREG(st.st_mode)
+        assert stat.S_IMODE(st.st_mode) == 0o600
+    finally:
+        os.close(fd)
+
+
+def test_open_fd_existing_same_inode(root):
+    fd1 = datafs.open_fd(root, LOCK, create=True)
+    fd2 = datafs.open_fd(root, LOCK, create=False)
+    try:
+        a, b = os.fstat(fd1), os.fstat(fd2)
+        assert (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+    finally:
+        os.close(fd1)
+        os.close(fd2)
+
+
+def test_open_fd_missing_no_create(root):
+    with pytest.raises(FileNotFoundError):
+        datafs.open_fd(root, LOCK, create=False)
+    assert not (root / LOCK).exists()
+
+
+def test_open_fd_symlink(root, tmp_path):
+    target = tmp_path / "t"
+    target.write_text("t")
+    (root / LOCK).symlink_to(target)
+    with pytest.raises(ValueError):
+        datafs.open_fd(root, LOCK, create=True)
+    assert target.read_text() == "t"
+
+
+@pytest.mark.timeout(5)
+def test_open_fd_fifo(root):
+    os.mkfifo(root / LOCK)
+    with pytest.raises(ValueError):
+        datafs.open_fd(root, LOCK, create=False)
+
+
+def test_open_fd_directory(root):
+    (root / LOCK).mkdir()
+    with pytest.raises(ValueError):
+        datafs.open_fd(root, LOCK, create=False)
+
+
+def test_open_fd_hard_link(root, tmp_path):
+    other = tmp_path / "other"
+    other.write_text("x")
+    os.link(other, root / LOCK)
+    with pytest.raises(datafs.HardLinked):
+        datafs.open_fd(root, LOCK, create=True)
+
+
+@pytest.mark.parametrize("rel", ["../x", "/abs", "other/x", "data"])
+def test_open_fd_bad_rel(root, rel):
+    with pytest.raises(ValueError):
+        datafs.open_fd(root, PurePosixPath(rel), create=True)
+
+
+def test_open_fd_fsyncs_dir_on_create_only(root, monkeypatch):
+    seen = []
+    real = datafs.durable_fsync
+
+    def spy(fd):
+        seen.append(stat.S_ISDIR(os.fstat(fd).st_mode))
+        real(fd)
+
+    monkeypatch.setattr(datafs, "durable_fsync", spy)
+    os.close(datafs.open_fd(root, LOCK, create=True))
+    assert seen == [True]
+    os.close(datafs.open_fd(root, LOCK, create=True))
+    assert seen == [True]

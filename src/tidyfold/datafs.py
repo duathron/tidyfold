@@ -167,3 +167,40 @@ def read(root: Path, rel: PurePosixPath) -> tuple[bytes, tuple[int, int]] | None
     finally:
         os.close(fd)
     return data, (st.st_dev, st.st_ino)
+
+
+def open_fd(root: Path, rel: PurePosixPath, *, create: bool) -> int:
+    """Open a regular, singly linked file read-write; the caller owns the fd."""
+    parent, path = _checked(root, rel)
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK
+    created = False
+    fd = -1
+    try:
+        if create:
+            try:
+                fd = os.open(path, flags | os.O_CREAT | os.O_EXCL, 0o600)
+                created = True
+            except FileExistsError:
+                pass
+        if fd < 0:
+            fd = os.open(path, flags)
+    except OSError as e:
+        if e.errno in (errno.ELOOP, errno.ENXIO, errno.EISDIR):
+            raise ValueError(f"not a regular file: {path}") from e
+        raise
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"not a regular file: {path}")
+        if st.st_nlink != 1:
+            raise HardLinked(f"file has {st.st_nlink} hard links: {path}")
+        if created:
+            dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                durable_fsync(dfd)
+            finally:
+                os.close(dfd)
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
