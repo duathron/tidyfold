@@ -44,6 +44,8 @@ def test_single_bit_sweep():
 def test_missing_flags_is_unknown():
     assert of_stat(SimpleNamespace(), platform=DARWIN) is Status.UNKNOWN
     assert of_stat(SimpleNamespace(st_flags=None), platform=DARWIN) is Status.UNKNOWN
+    assert of_stat(SimpleNamespace(st_flags="0x40000000"), platform=DARWIN) is Status.UNKNOWN
+    assert of_stat(SimpleNamespace(st_flags=1.5), platform=DARWIN) is Status.UNKNOWN
 
 
 def test_not_macos_wins():
@@ -124,6 +126,13 @@ def test_default_platform_read_at_call(monkeypatch):
 def test_cloud_property():
     assert [s.cloud for s in Status] == [False, True, False, True]
     assert list(Status) == [Status.LOCAL, Status.CLOUD, Status.NOT_MACOS, Status.UNKNOWN]
+    assert [s.value for s in Status] == ["local", "cloud", "not_macos", "unknown"]
+
+
+def test_empty_platform_is_not_macos(monkeypatch):
+    monkeypatch.setattr(icloud, "os", SimpleNamespace(lstat=_raiser(AssertionError)))
+    assert status("/x", platform="") is Status.NOT_MACOS
+    assert of_stat(SimpleNamespace(st_flags=SF_DATALESS), platform="") is Status.NOT_MACOS
 
 
 def test_type_error_propagates():
