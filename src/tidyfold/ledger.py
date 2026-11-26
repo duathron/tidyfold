@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from tidyfold import config, datafs
@@ -32,7 +32,7 @@ def code_hash(pkg_dir: Path | None = None) -> str:
     files = sorted(
         (p.relative_to(base).as_posix(), p)
         for p in base.rglob("*.py")
-        if "__pycache__" not in p.relative_to(base).parts
+        if p.is_file() and "__pycache__" not in p.relative_to(base).parts
     )
     h = hashlib.sha256()
     for rel, p in files:
@@ -101,16 +101,22 @@ class Ledger:
     entries: list[dict]
     quarantined: Path | None
     identity: tuple[int, int]
+    _broken: bool = field(default=False, init=False, repr=False, compare=False)
 
     def append(self, record: dict) -> None:
         if not isinstance(record, dict):
             raise TypeError("ledger record must be a dict")
         line = _encode(record)
+        if self._broken:
+            raise LedgerError("ledger needs reopen")
         try:
             datafs.append(self.root, self.rel, line, expect=self.identity)
-        except ValueError as e:
-            if str(e) == "identity changed":
-                raise LedgerError("ledger was replaced") from e
+        except datafs.IdentityChanged as e:
+            raise LedgerError("ledger was replaced") from e
+        except datafs.HardLinked as e:
+            raise LedgerError("ledger file has extra hard links") from e
+        except BaseException:
+            self._broken = True
             raise
         self.entries.append(json.loads(line))
 
@@ -121,17 +127,11 @@ class LedgerView:
     entries: list[dict]
 
 
-def _identity(root: Path, rel: PurePosixPath) -> tuple[int, int]:
-    got = datafs.read(root, rel)
-    if got is None:
-        raise LedgerError(f"{rel}: vanished while opening")
-    return got[1]
-
-
 def open(root: Path, rel: PurePosixPath, binding: str) -> Ledger:
     got = datafs.read(root, rel)
     quarantined: Path | None = None
     entries: list[dict] = []
+    written: datafs.Written | None = None
     if got is not None:
         data = got[0]
         try:
@@ -146,10 +146,15 @@ def open(root: Path, rel: PurePosixPath, binding: str) -> Ledger:
             got = None
             entries = []
         elif good_len < len(data):
-            datafs.atomic_write(root, rel, data[:good_len])
+            written = datafs.atomic_write(root, rel, data[:good_len])
     if got is None:
-        datafs.atomic_write(root, rel, _header(binding))
-    return Ledger(root, rel, binding, entries, quarantined, _identity(root, rel))
+        written = datafs.atomic_write(root, rel, _header(binding))
+    if written is not None:
+        identity = written.identity
+    else:
+        assert got is not None
+        identity = got[1]
+    return Ledger(root, rel, binding, entries, quarantined, identity)
 
 
 def _header_only(rel: PurePosixPath, data: bytes) -> dict | None:

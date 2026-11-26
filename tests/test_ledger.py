@@ -1,6 +1,12 @@
-from pathlib import Path
+import errno
+import json
+import os
+from pathlib import Path, PurePosixPath
 
-from tidyfold import config, ledger
+import pytest
+
+from tidyfold import cli, config, datafs, ledger
+from tidyfold.paths import ensure_data_root
 
 
 def _tree(tmp_path):
@@ -35,6 +41,14 @@ def test_code_hash_ignores_pycache_and_non_py(tmp_path):
     assert ledger.code_hash(d) == h
 
 
+def test_code_hash_ignores_directories_named_py(tmp_path):
+    d = _tree(tmp_path)
+    h = ledger.code_hash(d)
+    (d / "pkg.py").mkdir()
+    (d / "pkg.py" / "inner.txt").write_text("zzz")
+    assert ledger.code_hash(d) == h
+
+
 def test_code_hash_default_is_hex64():
     h = ledger.code_hash()
     assert len(h) == 64 and int(h, 16) >= 0
@@ -50,15 +64,6 @@ def test_binding():
 
 
 # ---- open / append / read ----
-
-import json
-import os
-from pathlib import PurePosixPath
-
-import pytest
-
-from tidyfold import cli, datafs
-from tidyfold.paths import ensure_data_root
 
 REL = PurePosixPath("runs/x/journal.jsonl")
 
@@ -114,7 +119,7 @@ def test_open_missing(root, monkeypatch):
     lg = ledger.open(root, REL, "B")
     assert (root / REL).read_bytes() == hdr()
     assert lg.entries == [] and lg.quarantined is None
-    assert calls
+    assert calls == [1]
 
 
 def test_append_reopen(root):
@@ -281,3 +286,132 @@ def test_reader_missing(root):
 def test_bookkeeping_not_mutating(root):
     assert cli.MUTATING.get() is False
     ledger.open(root, REL, "B").append({"a": 1})
+
+
+def _partial_write(monkeypatch):
+    real = os.write
+    state = {"n": 0}
+
+    def w(fd, b):
+        state["n"] += 1
+        if state["n"] == 1:
+            return real(fd, bytes(b[:5]))
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(datafs.os, "write", w)
+
+
+def test_partial_write_does_not_poison(root, monkeypatch):
+    lg = ledger.open(root, REL, "B")
+    lg.append({"i": 0})
+    before = (root / REL).read_bytes()
+    with monkeypatch.context() as m:
+        _partial_write(m)
+        with pytest.raises(OSError):
+            lg.append({"i": 1})
+    assert (root / REL).read_bytes() == before
+    assert lg.entries == [{"i": 0}]
+    with pytest.raises(ledger.LedgerError, match="needs reopen"):
+        lg.append({"i": 2})
+    assert (root / REL).read_bytes() == before
+    again = ledger.open(root, REL, "B")
+    assert again.entries == [{"i": 0}]
+    again.append({"i": 3})
+    assert ledger.open(root, REL, "B").entries == [{"i": 0}, {"i": 3}]
+
+
+def test_partial_write_truncate_failure_still_broken(root, monkeypatch):
+    lg = ledger.open(root, REL, "B")
+
+    def bad(fd, n):
+        raise OSError(errno.EIO, "trunc")
+
+    _partial_write(monkeypatch)
+    monkeypatch.setattr(datafs.os, "ftruncate", bad)
+    with pytest.raises(OSError) as ei:
+        lg.append({"i": 1})
+    assert ei.value.errno == errno.ENOSPC
+    with pytest.raises(ledger.LedgerError, match="needs reopen"):
+        lg.append({"i": 2})
+
+
+def test_refusals_do_not_break_and_bad_records_do_not_break(root):
+    lg = ledger.open(root, REL, "B")
+    with pytest.raises(TypeError):
+        lg.append([1])
+    with pytest.raises(ValueError):
+        lg.append({"x": float("nan")})
+    lg.append({"ok": 1})
+    assert ledger.open(root, REL, "B").entries == [{"ok": 1}]
+
+
+def test_hard_linked_ledger_refused(root, tmp_path):
+    foreign = tmp_path / "foreign"
+    foreign.write_bytes(hdr())
+    os.link(foreign, root / REL)
+    lg = ledger.open(root, REL, "B")
+    with pytest.raises(ledger.LedgerError):
+        lg.append({"a": 1})
+    assert foreign.read_bytes() == hdr()
+    assert lg.entries == []
+
+
+def test_other_value_error_not_mapped(root, monkeypatch):
+    lg = ledger.open(root, REL, "B")
+
+    def boom(*a, **k):
+        raise ValueError("identity changed")
+
+    monkeypatch.setattr(datafs, "append", boom)
+    with pytest.raises(ValueError) as ei:
+        lg.append({"a": 1})
+    assert not isinstance(ei.value, ledger.LedgerError)
+    with pytest.raises(ledger.LedgerError, match="needs reopen"):
+        lg.append({"a": 2})
+
+
+def _spy_read(monkeypatch):
+    real = datafs.read
+    calls = []
+
+    def spy(r, rel):
+        calls.append(1)
+        got = real(r, rel)
+        if len(calls) > 1 and got is not None:
+            return got[0], (0, 0)
+        return got
+
+    monkeypatch.setattr(datafs, "read", spy)
+    return calls
+
+
+@pytest.mark.parametrize("case", ["missing", "tail", "stale", "clean"])
+def test_identity_from_single_read(root, monkeypatch, case):
+    if case == "tail":
+        put(root, hdr() + b'{"a":1}\n{"a":')
+    elif case == "stale":
+        put(root, hdr("OTHER"))
+    elif case == "clean":
+        put(root, hdr())
+    calls = _spy_read(monkeypatch)
+    lg = ledger.open(root, REL, "B")
+    st = os.stat(root / REL)
+    assert lg.identity == (st.st_dev, st.st_ino)
+    assert calls == [1]
+
+
+def test_symlinked_parent_rejected(root, tmp_path):
+    os.rename(root / "runs" / "x", root / "runs" / "real")
+    os.symlink(root / "runs" / "real", root / "runs" / "x")
+    snap = snapshot(root)
+    with pytest.raises(ValueError):
+        ledger.open(root, REL, "B")
+    with pytest.raises(ValueError):
+        ledger.read(root, REL)
+    assert snapshot(root) == snap
+
+
+def test_reader_header_without_newline(root):
+    put(root, b'{"binding":"B","format":1}')
+    with pytest.raises(ledger.LedgerError):
+        ledger.read(root, REL)
