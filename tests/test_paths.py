@@ -78,7 +78,7 @@ def test_existing_parent_rejects(tmp_path):
 
 @pytest.fixture
 def home(tmp_path):
-    h = tmp_path / "home"
+    h = tmp_path / "fakehome"
     h.mkdir()
     return h
 
