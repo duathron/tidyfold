@@ -92,6 +92,20 @@ def test_safe_text_ok(s):
         cp("a", LRM, "b"),
         cp("a", RLI, "b"),
         cp("a", LONE_SURR, "b"),
+        cp("a", 0x3164, "b"),
+        cp("a", 0x2800, "b"),
+        cp("a", 0x034F, "b"),
+        cp("a", 0xFE0F, "b"),
+        cp("a", 0xFFA0, "b"),
+        cp("a", 0x115F, "b"),
+        cp("a", 0x1160, "b"),
+        cp("a", 0x17B4, "b"),
+        cp("a", 0x17B5, "b"),
+        cp("a", 0x180B, "b"),
+        cp("a", 0x180F, "b"),
+        cp("a", 0xFE00, "b"),
+        cp("a", 0xE0100, "b"),
+        cp("a", 0xE01EF, "b"),
         os.fsdecode(b"\xff"),
         b"a\xffb".decode("utf-8", "surrogateescape"),
     ],
@@ -111,6 +125,7 @@ def test_safe_text_rejects(s):
         "Cyber Security",
         cp(A_UML) * 127,
         cp(A_UML) * 127 + "a",
+        "a b",
     ],
 )
 def test_safe_dir_accepts(name):
@@ -132,6 +147,13 @@ def test_safe_dir_accepts(name):
         "a" * 256,
         cp("x", RLO),
         cp("x", LONE_SURR),
+        " ",
+        "  x",
+        " x",
+        "x ",
+        "a  b",
+        "x.",
+        "x..",
     ],
 )
 def test_safe_dir_rejects(name):
@@ -155,7 +177,7 @@ def _oracle(name: str) -> bool:
         return False
     if name in (".", ".."):
         return False
-    if name[0] in "-.":
+    if name[0] in "-." or name[-1] in ". " or name[0] == " " or "  " in name:
         return False
     return len(name.encode("utf-8", "surrogatepass")) <= 255
 
@@ -229,3 +251,23 @@ def test_labels_errors():
     with pytest.raises(ValueError) as ei:
         labels(["Medien", "medien"])
     assert "Medien" in str(ei.value) and "medien" in str(ei.value)
+
+
+def test_labels_many_same_base_linear():
+    import time
+
+    names = ["a" + chr(0x4E00 + i) for i in range(5000)]
+    t = time.process_time()
+    out = labels(names)
+    assert time.process_time() - t < 1.0
+    assert len(set(out.values())) == 5000
+
+
+def test_labels_truncation_trailing_underscore_stripped():
+    name = "a" * 23 + "_b"
+    out = labels([name, name + "!"])
+    for v in out.values():
+        assert not v.endswith("_")
+        assert "__" not in v
+    assert out[name] == "a" * 23
+    assert out[name + "!"] == "a" * 22 + "_2"

@@ -1,10 +1,32 @@
-"""Pure name decisions (D4-D7): equality key, safe chars, safe dir, model labels."""
+"""Pure name decisions (D4-D7): equality key, safe chars, safe dir, model labels.
+
+Known open (accepted): Windows-reserved names (CON, a*b, ...) are allowed; targets are
+macOS/Linux only. Reserved decision-model words as labels are checked in A8.
+"""
 
 import re
 import unicodedata
 from collections.abc import Sequence
 
 _BAD_CATEGORIES = frozenset({"Cc", "Cf", "Co", "Cs", "Zl", "Zp"})
+
+# Unicode Default_Ignorable_Code_Point / invisible fillers outside the categories above
+# (source: Unicode DerivedCoreProperties.txt, Default_Ignorable_Code_Point), plus U+2800.
+_INVISIBLE_RANGES = (
+    (0x034F, 0x034F),
+    (0x115F, 0x1160),
+    (0x17B4, 0x17B5),
+    (0x180B, 0x180F),
+    (0x2800, 0x2800),  # braille blank, not Default_Ignorable but renders empty
+    (0x3164, 0x3164),
+    (0xFE00, 0xFE0F),
+    (0xFFA0, 0xFFA0),
+    (0xE0100, 0xE01EF),
+)
+
+
+def _invisible(c: str) -> bool:
+    return any(lo <= ord(c) <= hi for lo, hi in _INVISIBLE_RANGES)
 
 
 def key(name: str) -> str:
@@ -17,7 +39,7 @@ def safe_text(s: str) -> bool:
     """True iff no control/format/private/surrogate/line-sep char and no space but U+0020."""
     for c in s:
         cat = unicodedata.category(c)
-        if cat in _BAD_CATEGORIES or (cat == "Zs" and c != " "):
+        if cat in _BAD_CATEGORIES or (cat == "Zs" and c != " ") or _invisible(c):
             return False
     return True
 
@@ -29,7 +51,9 @@ def safe_dir(name: str) -> bool:
         and safe_text(name)
         and not any(c in "/\\:" for c in name)
         and name not in (".", "..")
-        and name[0] not in "-."
+        and name[0] not in "-. "
+        and name[-1] not in ". "
+        and "  " not in name
         and len(name.encode("utf-8", "surrogatepass")) <= 255
     )
 
@@ -63,15 +87,17 @@ def labels(names: Sequence[str]) -> dict[str, str]:
             raise ValueError(f"labels: names with equal key: {by_key[k]!r} and {name!r}")
         by_key[k] = name
     used: set[str] = set()
+    next_n: dict[str, int] = {}
     out: dict[str, str] = {}
     for name in names:
         base = _slug(name)[:_MAX_LABEL].rstrip("_")
         candidate = base
-        n = 1
+        n = next_n.get(base, 1)
         while candidate in used:
             n += 1
             suffix = f"_{n}"
             candidate = base[: _MAX_LABEL - len(suffix)].rstrip("_") + suffix
+        next_n[base] = n
         used.add(candidate)
         out[name] = candidate
     return out
