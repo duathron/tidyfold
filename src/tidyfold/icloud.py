@@ -23,12 +23,12 @@ class Status(enum.StrEnum):
         return self in (Status.CLOUD, Status.UNKNOWN)
 
 
-def _darwin(platform: str | None) -> bool:
-    return (platform if platform is not None else sys.platform) == "darwin"
+def _darwin() -> bool:
+    return sys.platform == "darwin"
 
 
-def of_stat(st: os.stat_result, *, platform: str | None = None) -> Status:
-    if not _darwin(platform):
+def of_stat(st: os.stat_result) -> Status:
+    if not _darwin():
         return Status.NOT_MACOS
     flags = getattr(st, "st_flags", None)
     if not isinstance(flags, int):
@@ -36,11 +36,11 @@ def of_stat(st: os.stat_result, *, platform: str | None = None) -> Status:
     return Status.CLOUD if flags & SF_DATALESS else Status.LOCAL
 
 
-def status(path: str | os.PathLike[str], *, platform: str | None = None) -> Status:
-    if not _darwin(platform):
+def status(path: str | os.PathLike[str]) -> Status:
+    if not _darwin():
         return Status.NOT_MACOS
     try:
         st = os.lstat(path)
     except OSError:
         return Status.UNKNOWN
-    return of_stat(st, platform="darwin")
+    return of_stat(st)
