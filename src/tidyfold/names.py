@@ -18,3 +18,15 @@ def safe_text(s: str) -> bool:
         if cat in _BAD_CATEGORIES or (cat == "Zs" and c != " "):
             return False
     return True
+
+
+def safe_dir(name: str) -> bool:
+    """True iff `name` is exactly one safe path component (<= 255 UTF-8 bytes)."""
+    return (
+        bool(name)
+        and safe_text(name)
+        and not any(c in "/\\:" for c in name)
+        and name not in (".", "..")
+        and name[0] not in "-."
+        and len(name.encode("utf-8", "surrogatepass")) <= 255
+    )

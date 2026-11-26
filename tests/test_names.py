@@ -10,7 +10,7 @@ import unicodedata
 
 import pytest
 
-from tidyfold.names import key, safe_text
+from tidyfold.names import key, safe_dir, safe_text
 
 
 def cp(*points: int | str) -> str:
@@ -97,3 +97,71 @@ def test_safe_text_ok(s):
 )
 def test_safe_text_rejects(s):
     assert safe_text(s) is False
+
+
+# ---- Task 2: safe_dir ----
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "Finanzen",
+        cp("Finanzen & Vertr", A_UML, "ge"),
+        "Cyber Security",
+        cp(A_UML) * 127,
+        cp(A_UML) * 127 + "a",
+    ],
+)
+def test_safe_dir_accepts(name):
+    assert safe_dir(name) is True
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "a/b",
+        "a\\b",
+        "a:b",
+        ".",
+        "..",
+        "",
+        "-x",
+        ".hidden",
+        cp(A_UML) * 128,
+        "a" * 256,
+        cp("x", RLO),
+        cp("x", LONE_SURR),
+    ],
+)
+def test_safe_dir_rejects(name):
+    assert safe_dir(name) is False
+
+
+def _oracle(name: str) -> bool:
+    import re
+
+    if not name:
+        return False
+    if re.search(r"[\x00-\x1f\x7f-\x9f]", name):
+        return False
+    for c in name:
+        cat = unicodedata.category(c)
+        if cat[0] == "C" and cat != "Cn":
+            return False
+        if cat in ("Zl", "Zp") or (cat == "Zs" and c != " "):
+            return False
+    if re.search(r"[/\\:]", name):
+        return False
+    if name in (".", ".."):
+        return False
+    if name[0] in "-.":
+        return False
+    return len(name.encode("utf-8", "surrogatepass")) <= 255
+
+
+def test_safe_dir_matches_oracle_fuzz():
+    pool = FUZZ_POOL + ASTRAL
+    cases = fuzz_strings(2000, pool, maxlen=300)
+    cases += fuzz_strings(500, pool, seed=1, maxlen=8)
+    for s in cases:
+        assert safe_dir(s) == _oracle(s), repr(s)
