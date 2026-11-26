@@ -1,9 +1,12 @@
 """Local Ollama decision-model backend: probes, the "model is local" check and validated calls."""
 
 import json
+import os
 import re
 import socket
+import subprocess
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass
 
 from . import config
@@ -13,6 +16,8 @@ _MAX_RECV = _MAX_BODY + 16 * 1024
 _NAME = r"[a-z0-9][a-z0-9._-]{0,127}(:[a-z0-9._-]{1,64})?"
 _VERSION = r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-[0-9A-Za-z.]{1,32})?"
 _TOKEN = object()
+_LABEL = r"[a-z][a-z0-9_]{0,23}"
+_ANSWER = r"(\S+) +([0-9]{1,3})%\n?"
 
 
 @dataclass(frozen=True)
@@ -173,3 +178,86 @@ def verify(
     if problems:
         return problems
     return Verified(spec, _TOKEN)
+
+
+@dataclass(frozen=True)
+class Answer:
+    label: str
+    pct: int
+    p_yes: int | None
+
+
+def _line(value: object, what: str) -> str:
+    if not isinstance(value, str) or not value or any(c in value for c in "\x00\n\r"):
+        raise ValueError(f"{what}: must be a non-empty single-line string")
+    return value
+
+
+def ask(
+    verified: Verified,
+    kind: str,
+    question: str,
+    text: str,
+    choices: Mapping[str, str] | None = None,
+    *,
+    timeout: float = 300.0,
+    runner=subprocess.run,
+) -> Answer | None:
+    if type(verified) is not Verified:
+        raise TypeError("ask needs a Verified handle from verify()")
+    if kind not in ("choice", "yesno"):
+        raise ValueError("kind must be 'choice' or 'yesno'")
+    if kind == "yesno":
+        if choices is not None:
+            raise ValueError("yesno takes no choices")
+    elif choices is None or not 2 <= len(choices) <= 26:
+        raise ValueError("choice needs 2 to 26 choices")
+    _line(question, "question")
+    pairs = []
+    for label, desc in (choices or {}).items():
+        if not isinstance(label, str) or not re.fullmatch(_LABEL, label, re.ASCII):
+            raise ValueError("bad choice label")
+        pairs.append(f"--choice={label}={_line(desc, 'description')}")
+    if not isinstance(text, str) or not text.strip():
+        raise ValueError("text must be non-empty")
+    spec = verified.spec
+    argv = [
+        "ollama",
+        "run",
+        spec.model,
+        "--nowordwrap",
+        f"--keepalive={spec.keepalive}",
+        f"--ask={question}",
+        *pairs,
+    ]
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+        "HOME": os.environ.get("HOME", "/"),
+        "OLLAMA_HOST": f"127.0.0.1:{spec.port}",
+    }
+    try:
+        done = runner(
+            argv,
+            input=text.encode("utf-8", "replace"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env=env,
+            timeout=timeout,
+        )
+    except (subprocess.SubprocessError, OSError, ValueError):
+        return None
+    if done.returncode != 0 or not isinstance(done.stdout, bytes):
+        return None
+    try:
+        out = done.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    m = re.fullmatch(_ANSWER, out, re.ASCII)
+    if m is None or int(m.group(2)) > 100:
+        return None
+    label, pct = m.group(1), int(m.group(2))
+    offered = {"yes", "no"} if kind == "yesno" else set(choices)
+    if label not in offered:
+        return None
+    p_yes = (pct if label == "yes" else 100 - pct) if kind == "yesno" else None
+    return Answer(label, pct, p_yes)

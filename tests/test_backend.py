@@ -1,6 +1,8 @@
 import http.server
 import json
+import os
 import socket
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -72,6 +74,7 @@ class RawSrv:
         self.sock = socket.socket()
         self.sock.bind(("127.0.0.1", 0))
         self.sock.listen(5)
+        self.sock.settimeout(0.2)
         self.port = self.sock.getsockname()[1]
         self.stop = False
         self.t = threading.Thread(target=self.loop, daemon=True)
@@ -80,6 +83,8 @@ class RawSrv:
         while not self.stop:
             try:
                 c, _ = self.sock.accept()
+            except TimeoutError:
+                continue
             except OSError:
                 return
             threading.Thread(target=self.handle, args=(c,), daemon=True).start()
@@ -492,7 +497,6 @@ while time.perf_counter() < end:
 
 @pytest.mark.timeout(15)
 def test_fast_drip_bounded():
-    import subprocess
     import sys
 
     p = subprocess.Popen([sys.executable, "-c", DRIP], stdout=subprocess.PIPE, text=True)
@@ -623,3 +627,259 @@ def test_socket_closed(monkeypatch):
 def test_no_time_left_is_not_ollama(t):
     with Srv(fixed(ver_body())) as s:
         assert backend.version(spec_for(s.port), timeout=t) == Probe("not_ollama", None)
+
+
+# ---- ask -------------------------------------------------------------------
+
+V = backend.verify(SPEC, probe=mp(GOOD))
+CHOICES = {"finanzen": "Steuern, Rechnungen", "medien": "Fotos, Videos"}
+Q = "Welche Gruppe?"
+SECRET = b"SECRET-STDERR"
+
+
+class Fake:
+    def __init__(self, stdout=b"yes  100%\n", rc=0, exc=None):
+        self.stdout, self.rc, self.exc, self.calls = stdout, rc, exc, []
+
+    def __call__(self, argv, **kw):
+        self.calls.append((argv, kw))
+        if self.exc is not None:
+            raise self.exc
+        return subprocess.CompletedProcess(argv, self.rc, stdout=self.stdout, stderr=SECRET)
+
+
+def test_ask_unverified_handle():
+    f = Fake()
+    with pytest.raises(TypeError):
+        backend.ask(SPEC, "yesno", Q, "t", runner=f)
+    assert f.calls == []
+
+
+def test_ask_argv_env_stdin_shape(monkeypatch):
+    monkeypatch.setenv("OLLAMA_HOST", "10.0.0.5:11434")
+    f = Fake(b"finanzen  100%\n")
+    r = backend.ask(V, "choice", Q, "Steuerbescheid", CHOICES, timeout=7.5, runner=f)
+    assert r == backend.Answer("finanzen", 100, None)
+    ((argv, kw),) = f.calls
+    assert argv == [
+        "ollama",
+        "run",
+        "pplx-decider",
+        "--nowordwrap",
+        "--keepalive=30m",
+        "--ask=" + Q,
+        "--choice=finanzen=Steuern, Rechnungen",
+        "--choice=medien=Fotos, Videos",
+    ]
+    assert kw["input"] == b"Steuerbescheid"
+    assert "Steuerbescheid" not in " ".join(argv)
+    assert set(kw["env"]) == {"PATH", "HOME", "OLLAMA_HOST"}
+    assert kw["env"]["OLLAMA_HOST"] == "127.0.0.1:11434"
+    assert kw["stderr"] is subprocess.DEVNULL
+    assert kw["stdout"] is subprocess.PIPE
+    assert kw["timeout"] == 7.5
+    assert "shell" not in kw or kw["shell"] is False
+
+
+def test_ask_env_values_from_environment(monkeypatch):
+    monkeypatch.setenv("PATH", "/x/bin")
+    monkeypatch.setenv("HOME", "/h")
+    f = Fake()
+    backend.ask(V, "yesno", Q, "t", runner=f)
+    env = f.calls[0][1]["env"]
+    assert env["PATH"] == "/x/bin" and env["HOME"] == "/h"
+
+
+def test_ask_env_defaults(monkeypatch):
+    monkeypatch.delenv("PATH", raising=False)
+    monkeypatch.delenv("HOME", raising=False)
+    f = Fake()
+    backend.ask(V, "yesno", Q, "t", runner=f)
+    env = f.calls[0][1]["env"]
+    assert env["PATH"] == "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
+    assert env["HOME"] == "/"
+
+
+def test_ask_yesno_argv_has_no_choice():
+    f = Fake()
+    backend.ask(V, "yesno", Q, "t", runner=f)
+    assert f.calls[0][0] == [
+        "ollama",
+        "run",
+        "pplx-decider",
+        "--nowordwrap",
+        "--keepalive=30m",
+        "--ask=" + Q,
+    ]
+
+
+def test_ask_port_in_env():
+    v = backend.verify(BackendSpec("pplx-decider", 4242, "5m"), probe=mp(GOOD))
+    f = Fake()
+    backend.ask(v, "yesno", Q, "t", runner=f)
+    assert f.calls[0][1]["env"]["OLLAMA_HOST"] == "127.0.0.1:4242"
+    assert "--keepalive=5m" in f.calls[0][0]
+
+
+@pytest.mark.parametrize("text", ["-rf --verbose " + chr(0) + chr(0xDC80), "x" * 1_000_000, "-x"])
+def test_ask_odd_text_only_on_stdin(text):
+    f = Fake()
+    backend.ask(V, "yesno", Q, text, runner=f)
+    argv, kw = f.calls[0]
+    assert kw["input"] == text.encode("utf-8", "replace")
+    assert all(len(a) < 200 and "rf --verbose" not in a for a in argv)
+
+
+def test_ask_description_with_dash():
+    f = Fake(b"a  100%\n")
+    backend.ask(V, "choice", Q, "t", {"a": "-desc", "b": "x"}, runner=f)
+    assert "--choice=a=-desc" in f.calls[0][0]
+
+
+@pytest.mark.parametrize(
+    "kind, out, want",
+    [
+        ("yesno", b"yes  100%\n", backend.Answer("yes", 100, 100)),
+        ("yesno", b"no  72%\n", backend.Answer("no", 72, 28)),
+        ("yesno", b"yes  0%\n", backend.Answer("yes", 0, 0)),
+        ("yesno", b"no  0%\n", backend.Answer("no", 0, 100)),
+        ("yesno", b"yes  100%", backend.Answer("yes", 100, 100)),
+        ("choice", b"finanzen  100%\n", backend.Answer("finanzen", 100, None)),
+        ("choice", b"medien 5%\n", backend.Answer("medien", 5, None)),
+    ],
+)
+def test_ask_parse_ok(kind, out, want):
+    ch = CHOICES if kind == "choice" else None
+    assert backend.ask(V, kind, Q, "t", ch, runner=Fake(out)) == want
+
+
+BAD_OUT = [
+    (b"maybe  50%\n", "yesno"),
+    (b"other  90%\n", "choice"),
+    (b"yes  100%\n", "choice"),
+    (b"finanzen  100%\n", "yesno"),
+    (b"yes  100%\nno  50%\n", "yesno"),
+    (b"\x1b[2Kyes  100%\n", "yesno"),
+    (b"yes  101%\n", "yesno"),
+    (b"yes  -5%\n", "yesno"),
+    (b"yes 1000%\n", "yesno"),
+    (b"\xff  10%\n", "yesno"),
+    (b"", "yesno"),
+    (b"yes\n", "yesno"),
+    (b"yes  100%\n\n", "yesno"),
+    (b" yes  100%\n", "yesno"),
+    (b"yes  100% \n", "yesno"),
+    (b"yes  100%x\n", "yesno"),
+    ("yes  100%\n", "yesno"),
+    (None, "yesno"),
+]
+
+
+@pytest.mark.parametrize("out, kind", BAD_OUT)
+def test_ask_parse_rejects(out, kind, capsys):
+    ch = CHOICES if kind == "choice" else None
+    assert backend.ask(V, kind, Q, "t", ch, runner=Fake(out)) is None
+    cap = capsys.readouterr()
+    assert "SECRET-STDERR" not in cap.out + cap.err
+
+
+def test_ask_nonzero_rc():
+    assert backend.ask(V, "yesno", Q, "t", runner=Fake(b"yes  100%\n", rc=1)) is None
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        subprocess.TimeoutExpired(["ollama"], 1),
+        FileNotFoundError("ollama"),
+        PermissionError("x"),
+        ValueError("x"),
+        subprocess.SubprocessError("x"),
+    ],
+)
+def test_ask_runner_errors(exc):
+    assert backend.ask(V, "yesno", Q, "t", runner=Fake(exc=exc)) is None
+
+
+def test_ask_text_encoding_replace_does_not_raise():
+    # a lone surrogate must not blow up before the call
+    f = Fake()
+    assert backend.ask(V, "yesno", Q, chr(0xDC80) + "a", runner=f) is not None
+
+
+@pytest.mark.parametrize(
+    "kind, choices, q, text",
+    [
+        ("other", None, Q, "t"),
+        ("yesno", CHOICES, Q, "t"),
+        ("choice", None, Q, "t"),
+        ("choice", {"a": "x"}, Q, "t"),
+        ("choice", {f"l{i}": "x" for i in range(27)}, Q, "t"),
+        ("choice", {"Finanzen": "x", "b": "y"}, Q, "t"),
+        ("choice", {"a=b": "x", "b": "y"}, Q, "t"),
+        ("choice", {"--x": "x", "b": "y"}, Q, "t"),
+        ("choice", {"": "x", "b": "y"}, Q, "t"),
+        ("choice", {"a" * 25: "x", "b": "y"}, Q, "t"),
+        ("choice", {"a": "x\ny", "b": "y"}, Q, "t"),
+        ("choice", {"a": "x\ry", "b": "y"}, Q, "t"),
+        ("choice", {"a": "x" + chr(0), "b": "y"}, Q, "t"),
+        ("choice", {"a": "", "b": "y"}, Q, "t"),
+        ("choice", {"a": 5, "b": "y"}, Q, "t"),
+        ("yesno", None, "a\nb", "t"),
+        ("yesno", None, "a\rb", "t"),
+        ("yesno", None, "a" + chr(0), "t"),
+        ("yesno", None, "", "t"),
+        ("yesno", None, 5, "t"),
+        ("yesno", None, Q, "   "),
+        ("yesno", None, Q, ""),
+        ("yesno", None, Q, 5),
+    ],
+)
+def test_ask_bad_arguments(kind, choices, q, text):
+    f = Fake()
+    with pytest.raises(ValueError):
+        backend.ask(V, kind, q, text, choices, runner=f)
+    assert f.calls == []
+
+
+def test_ask_choice_bounds_ok():
+    f = Fake(b"l0  50%\n")
+    two = {"a": "x", "b": "y"}
+    assert backend.ask(V, "choice", Q, "t", two, runner=Fake(b"a  50%\n")) is not None
+    many = {f"l{i}": "x" for i in range(26)}
+    assert backend.ask(V, "choice", Q, "t", many, runner=f) is not None
+    assert backend.ask(V, "choice", Q, "t", {"a" * 24: "x", "b": "y"}, runner=Fake(b"b  1%\n"))
+
+
+def test_ask_secret_not_in_result_or_output(capsys):
+    f = Fake()
+    r = backend.ask(V, "yesno", Q, "t", runner=f)
+    cap = capsys.readouterr()
+    assert "SECRET-STDERR" not in repr(r) + cap.out + cap.err
+
+
+def test_ollama_host_once_in_source():
+    assert SRC.count("OLLAMA_HOST") == 1
+
+
+def test_ask_default_runner_is_subprocess_run_without_shell():
+    import inspect
+
+    sig = inspect.signature(backend.ask)
+    assert sig.parameters["runner"].default is subprocess.run
+    assert sig.parameters["timeout"].default == 300.0
+
+
+@pytest.mark.skipif(
+    os.environ.get("TIDYFOLD_OLLAMA_IT") != "1", reason="needs local Ollama (TIDYFOLD_OLLAMA_IT=1)"
+)
+@pytest.mark.timeout(600)
+def test_integration_real_model():
+    v = backend.verify(backend.spec_from(config.effective(None, {})))
+    assert isinstance(v, backend.Verified), v
+    text = "Dateiname: Steuerbescheid_2024.pdf\n"
+    r = backend.ask(v, "yesno", "Gehört diese Datei zu Finanzen?", text)
+    assert r is not None and r.label == "yes" and r.p_yes >= 70
+    c = {"finanzen": "Steuern, Rechnungen, Bank", "medien": "Fotos, Videos, Musik"}
+    r2 = backend.ask(v, "choice", "In welche Gruppe gehört die Datei?", text, c)
+    assert r2 is not None and r2.label == "finanzen"
