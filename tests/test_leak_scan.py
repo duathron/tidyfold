@@ -398,3 +398,96 @@ def test_real_repo_clean(tmp_path, capsys):
         pytest.skip("shallow clone")
     rc, out, err = scan(capsys, ROOT, "--kinds", "data", "--patterns", empty_patterns(tmp_path))
     assert rc == 0, out + err
+
+
+# ---------------------------------------------------------------- FIX round 1 cells
+
+
+def test_shallow_repo_exit_2(tmp_path, capsys):
+    src = init(tmp_path, "src")
+    commit(src, {"a.txt": "one"})
+    commit(src, {"a.txt": "two"})
+    dst = tmp_path / "shallow"
+    subprocess.run(
+        ["git", "clone", "-q", "--depth", "1", "file://" + str(src), str(dst)],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+    rc, _, err = scan(capsys, dst)
+    assert rc == 2 and "shallow" in err
+
+
+def test_replace_refs_do_not_hide_leak(tmp_path, capsys):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "base"})
+    git(repo, "checkout", "-q", "-b", "side")
+    commit(repo, {"a.txt": "x " + LEAK})
+    leaky = git(repo, "rev-parse", "HEAD").stdout.decode().strip()
+    commit(repo, {"a.txt": "clean"})
+    commit(repo, {"a.txt": "clean2"})
+    clean = git(repo, "rev-parse", "main").stdout.decode().strip()
+    git(repo, "replace", leaky, clean)
+    rc, out, err = scan(capsys, repo)
+    assert rc == 1, out + err
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "dir=/" + "Users/someone",
+        "dir=/" + "home/someone",
+        "C:\\" + "Users\\someone",
+        "c:\\" + "Users\\someone\\x",
+        "/" + "Users/someone.",
+    ],
+)
+def test_home_path_variants(text):
+    assert hits(text) == ["path"]
+
+
+def test_home_path_overlong_and_plain_no_hit():
+    assert hits("/" + "Users/" + "a" * 70) == []
+    assert hits("/Users and /home only") == []
+
+
+def test_utf16le_email_found(tmp_path, capsys):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": ("see " + LEAK + " end").encode("utf-16-le")})
+    rc, out, err = scan(capsys, repo)
+    assert rc == 1, out + err
+
+
+def test_idn_email_domain():
+    assert hits("bob@" + "müller.de") == ["email"]
+    assert hits("bob@" + "users.noreply.github.com") == []
+
+
+def _straddle_repo(tmp_path):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "a" * 4090 + " " + LEAK + " " + "b" * 3000})
+    return repo
+
+
+def test_leak_straddles_window_boundary(tmp_path, capsys):
+    rc, out, err = scan(capsys, _straddle_repo(tmp_path))
+    assert rc == 1, out + err
+
+
+def test_overlap_zero_mutant_is_red(tmp_path, monkeypatch):
+    monkeypatch.setattr(ls, "OVERLAP", 0)
+    line = b"a" * 4090 + (" " + LEAK + " ").encode() + b"b" * 10
+    assert not any(ls.find(w, ls.BUILTIN, "data", None) for w in ls.windows(line))
+    monkeypatch.setattr(ls, "OVERLAP", 320)
+    assert any(ls.find(w, ls.BUILTIN, "data", None) for w in ls.windows(line))
+
+
+def test_timeout_exit_2(tmp_path, capsys, monkeypatch):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "clean"})
+
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired("git", 30)
+
+    monkeypatch.setattr(ls.subprocess, "run", boom)
+    assert scan(capsys, repo)[0] == 2

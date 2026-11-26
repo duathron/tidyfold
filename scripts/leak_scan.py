@@ -12,8 +12,10 @@ from pathlib import Path
 IDENTITY_KINDS = frozenset({"author", "committer", "tagger"})
 
 BUILTIN: dict[str, re.Pattern[str]] = {
-    "email": re.compile(r"[A-Za-z0-9._%+-]{1,64}@([A-Za-z0-9.-]{1,253}\.[A-Za-z]{2,24})"),
-    "path": re.compile(r"/(?:Users|home)/[A-Za-z0-9._-]{1,64}/"),
+    "email": re.compile(r"[A-Za-z0-9._%+-]{1,64}@([\w.-]{1,253}\.[A-Za-z]{2,24})"),
+    "path": re.compile(
+        r"(?:/(?:Users|home)/|[A-Za-z]:\\Users\\)[A-Za-z0-9._-]{1,64}(?![A-Za-z0-9._-])"
+    ),
     "privkey": re.compile(r"-----BEGIN [A-Z ]{0,20}PRIVATE KEY-----"),
     "sk-ant": re.compile(r"sk-ant-[A-Za-z0-9_-]{10,200}"),
 }
@@ -160,7 +162,7 @@ def stream(repo: Path) -> Iterator[tuple[int, str, str, str]]:
     """Yield (line_no, context, header_kind, window) over ``git fast-export --all``."""
     argv = ["git", "-C", str(repo), "fast-export", "--all", "--signed-tags=strip"]
     with tempfile.TemporaryFile() as err:
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err)
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=err, env=_git_env())
         try:
             assert proc.stdout is not None
             line_no, context = 0, ""
@@ -173,8 +175,12 @@ def stream(repo: Path) -> Iterator[tuple[int, str, str, str]]:
                 head, _, num = line.partition(b" ")
                 if head == b"data" and num.isdigit():
                     for piece in proc.stdout.read(int(num)).split(b"\n"):
-                        for w in windows(piece):
-                            yield line_no, context, "data", w
+                        variants = [piece]
+                        if b"\x00" in piece:
+                            variants.append(piece.replace(b"\x00", b""))
+                        for v in variants:
+                            for w in windows(v):
+                                yield line_no, context, "data", w
                         line_no += 1
                     line_no -= 1
                     continue
@@ -200,6 +206,22 @@ def resolve_patterns(argv_path: str | None, env: Mapping[str, str], repo: Path) 
     return (Path(data_dir) if data_dir else repo / "data") / "leak-patterns.txt"
 
 
+def _git_env() -> dict[str, str]:
+    return {**os.environ, "GIT_NO_REPLACE_OBJECTS": "1"}
+
+
+def _is_shallow(repo: Path) -> bool:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), "rev-parse", "--is-shallow-repository"],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+        env=_git_env(),
+    )
+    return proc.stdout.strip() == "true"
+
+
 def _git_user_email(repo: Path) -> str | None:
     proc = subprocess.run(
         ["git", "-C", str(repo), "config", "user.email"],
@@ -207,6 +229,7 @@ def _git_user_email(repo: Path) -> str | None:
         text=True,
         check=False,
         timeout=30,
+        env=_git_env(),
     )
     return proc.stdout.strip() or None if proc.returncode == 0 else None
 
@@ -241,6 +264,9 @@ def main(argv: list[str] | None = None) -> int:
             return 2
         if own is None:
             own = _git_user_email(repo)
+        if _is_shallow(repo):
+            print("leak-scan: shallow repository, history incomplete", file=sys.stderr)
+            return 2
         print(f"owner patterns: {len(owner) or 'none'}")
         patterns = {**BUILTIN, **owner}
         seen: set[tuple[int, str]] = set()
@@ -261,7 +287,7 @@ def main(argv: list[str] | None = None) -> int:
         if counts["commit"] == 0:
             print("leak-scan: no commits scanned", file=sys.stderr)
             return 2
-    except (OSError, ScanError, PatternError, UnicodeDecodeError) as exc:
+    except (OSError, subprocess.TimeoutExpired, ScanError, PatternError, UnicodeDecodeError) as exc:
         print(f"leak-scan: incomplete: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
     print(
