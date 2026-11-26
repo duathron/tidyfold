@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 import time
@@ -54,7 +55,8 @@ def test_atomic_write_final_symlink(root, tmp_path):
 
 
 def test_atomic_write_ok(root):
-    p = datafs.atomic_write(root, PurePosixPath("data/f"), b"hello")
+    w = datafs.atomic_write(root, PurePosixPath("data/f"), b"hello")
+    p = w.path
     assert p == root / "data" / "f"
     assert p.read_bytes() == b"hello"
     assert mode(p) == 0o600
@@ -65,7 +67,7 @@ def test_atomic_write_ok(root):
 
 
 def test_atomic_write_failure_keeps_original(root, monkeypatch):
-    p = datafs.atomic_write(root, PurePosixPath("runs/f"), b"orig")
+    p = datafs.atomic_write(root, PurePosixPath("runs/f"), b"orig").path
 
     def boom(*a, **k):
         raise OSError("boom")
@@ -89,6 +91,31 @@ def test_fsync_order(root, monkeypatch):
     monkeypatch.setattr(datafs, "durable_fsync", spy)
     datafs.atomic_write(root, PurePosixPath("data/f"), b"x")
     assert calls == ["file", "dir"]
+
+
+def test_atomic_write_identity(root):
+    w = datafs.atomic_write(root, PurePosixPath("data/f"), b"hello")
+    st = os.stat(w.path)
+    assert w.identity == (st.st_dev, st.st_ino)
+    w2 = datafs.atomic_write(root, PurePosixPath("data/f"), b"again")
+    st2 = os.stat(w2.path)
+    assert w2.identity == (st2.st_dev, st2.st_ino)
+
+
+def test_atomic_write_identity_from_temp_fd(root, monkeypatch):
+    """Identity is taken from the temp file before replace, not by a later path lookup."""
+    rel = PurePosixPath("data/f")
+    real_replace = os.replace
+    seen = {}
+
+    def swap(src, dst):
+        st = os.stat(src)
+        seen["id"] = (st.st_dev, st.st_ino)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(datafs.os, "replace", swap)
+    w = datafs.atomic_write(root, rel, b"x")
+    assert w.identity == seen["id"]
 
 
 def test_move_aside_rejects(root, tmp_path):
@@ -170,7 +197,7 @@ def test_ensure_data_root_tightens(tmp_path):
 
 
 def _mk(root, name="data/f", data=b"old"):
-    return datafs.atomic_write(root, PurePosixPath(name), data)
+    return datafs.atomic_write(root, PurePosixPath(name), data).path
 
 
 def test_append_ok(root):
@@ -276,3 +303,79 @@ def test_read_cases(root):
     p = _mk(root)
     st = os.stat(p)
     assert datafs.read(root, PurePosixPath("data/f")) == (b"old", (st.st_dev, st.st_ino))
+
+
+def test_append_identity_changed_class(root):
+    _mk(root)
+    with pytest.raises(datafs.IdentityChanged):
+        datafs.append(root, PurePosixPath("data/f"), b"2", expect=(0, 0))
+    assert issubclass(datafs.IdentityChanged, ValueError)
+
+
+def test_append_hard_linked_refused(root, tmp_path):
+    p = _mk(root)
+    os.link(p, tmp_path / "other")
+    with pytest.raises(datafs.HardLinked):
+        datafs.append(root, PurePosixPath("data/f"), b"x")
+    assert p.read_bytes() == b"old"
+    assert issubclass(datafs.HardLinked, ValueError)
+
+
+def _partial_write(monkeypatch):
+    real = os.write
+    state = {"n": 0}
+
+    def w(fd, b):
+        state["n"] += 1
+        if state["n"] == 1:
+            return real(fd, bytes(b[:5]))
+        raise OSError(errno.ENOSPC, "no space")
+
+    monkeypatch.setattr(datafs.os, "write", w)
+
+
+def test_append_partial_write_truncated(root, monkeypatch):
+    p = _mk(root)
+    _partial_write(monkeypatch)
+    with pytest.raises(OSError) as ei:
+        datafs.append(root, PurePosixPath("data/f"), b"0123456789")
+    assert ei.value.errno == errno.ENOSPC
+    assert p.read_bytes() == b"old"
+
+
+def test_append_fsync_failure_truncated(root, monkeypatch):
+    p = _mk(root)
+    calls = []
+
+    def boom(fd):
+        calls.append(1)
+        if len(calls) == 1:
+            raise OSError(errno.EIO, "fsync")
+
+    monkeypatch.setattr(datafs, "durable_fsync", boom)
+    with pytest.raises(OSError) as ei:
+        datafs.append(root, PurePosixPath("data/f"), b"new")
+    assert ei.value.errno == errno.EIO
+    assert p.read_bytes() == b"old"
+    assert len(calls) == 2  # truncate is made durable
+
+
+def test_append_truncate_failure_keeps_original_error(root, monkeypatch):
+    _mk(root)
+    _partial_write(monkeypatch)
+
+    def bad(fd, n):
+        raise OSError(errno.EIO, "trunc")
+
+    monkeypatch.setattr(datafs.os, "ftruncate", bad)
+    with pytest.raises(OSError) as ei:
+        datafs.append(root, PurePosixPath("data/f"), b"0123456789")
+    assert ei.value.errno == errno.ENOSPC
+
+
+def test_append_truncates_only_own_bytes(root, monkeypatch):
+    p = _mk(root, data=b"0123456789")
+    _partial_write(monkeypatch)
+    with pytest.raises(OSError):
+        datafs.append(root, PurePosixPath("data/f"), b"abcdefghij")
+    assert p.read_bytes() == b"0123456789"

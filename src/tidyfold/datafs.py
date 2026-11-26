@@ -8,6 +8,20 @@ import stat
 import tempfile
 import time
 from pathlib import Path, PurePosixPath
+from typing import NamedTuple
+
+
+class IdentityChanged(ValueError):
+    pass
+
+
+class HardLinked(ValueError):
+    pass
+
+
+class Written(NamedTuple):
+    path: Path
+    identity: tuple[int, int]
 
 
 def durable_fsync(fd: int) -> None:
@@ -47,7 +61,7 @@ def _checked(root: Path, rel: PurePosixPath) -> tuple[Path, Path]:
     return walked
 
 
-def atomic_write(root: Path, rel: PurePosixPath, data: bytes) -> Path:
+def atomic_write(root: Path, rel: PurePosixPath, data: bytes) -> Written:
     parent, path = _checked(root, rel)
     try:
         st = os.lstat(path)
@@ -63,6 +77,7 @@ def atomic_write(root: Path, rel: PurePosixPath, data: bytes) -> Path:
                 f.write(data)
                 f.flush()
             durable_fsync(fd)
+            tst = os.fstat(fd)
         finally:
             os.close(fd)
         os.replace(tmp, path)
@@ -75,7 +90,7 @@ def atomic_write(root: Path, rel: PurePosixPath, data: bytes) -> Path:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(tmp)
         raise
-    return path
+    return Written(path, (tst.st_dev, tst.st_ino))
 
 
 def move_aside(root: Path, rel: PurePosixPath, suffix: str) -> Path:
@@ -117,12 +132,21 @@ def append(
     try:
         ident = (st.st_dev, st.st_ino)
         if expect is not None and ident != expect:
-            raise ValueError("identity changed")
-        view = memoryview(data)
-        while view:
-            n = os.write(fd, view)
-            view = view[n:]
-        durable_fsync(fd)
+            raise IdentityChanged("identity changed")
+        if st.st_nlink != 1:
+            raise HardLinked(f"ledger file has {st.st_nlink} hard links: {path}")
+        size_before = st.st_size
+        try:
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            durable_fsync(fd)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.ftruncate(fd, size_before)
+                durable_fsync(fd)
+            raise
     finally:
         os.close(fd)
     return ident
