@@ -3,6 +3,7 @@
 import ast
 import importlib
 import os
+import re
 import shutil
 import signal
 import textwrap
@@ -395,24 +396,75 @@ def test_witness_failing_command_leaks_nothing(tmp_path, monkeypatch, case):
 
 OWNERS = {"view.py", "apply.py", "undo.py", "report.py"}  # top-level files only
 
+FORMAT_PRIVATE = re.compile(r"\{[^}]*\._")
+
+GUARD_LIMITS = (
+    "names built at runtime from non-constant parts",
+    "operator.attrgetter or methodcaller with such names",
+    "aliases of getattr (g = getattr, builtins.getattr)",
+    "vars-like access through gc, inspect or sys.modules",
+    "rebinding self outside a method",
+)
+
+
+def _dunder(attr: str) -> bool:
+    return attr.startswith("__") and attr.endswith("__")
+
 
 def _private_name(attr: str) -> bool:
-    return attr.startswith("_") and not (attr.startswith("__") and attr.endswith("__"))
+    return attr.startswith("_") and not _dunder(attr)
 
 
 def _bare(node: ast.expr, *names: str) -> bool:
     return isinstance(node, ast.Name) and node.id in names
 
 
+def _super_init(func: ast.Attribute) -> bool:
+    inner = func.value
+    return func.attr == "__init__" and isinstance(inner, ast.Call) and _bare(inner.func, "super")
+
+
+def _fold(node: ast.expr) -> str | None:
+    """The str value of a constant, `+` of foldable parts, or f-string of foldable parts."""
+    if isinstance(node, ast.Constant):
+        return node.value if isinstance(node.value, str) else None
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+        left, right = _fold(node.left), _fold(node.right)
+        return None if left is None or right is None else left + right
+    if isinstance(node, ast.FormattedValue):
+        plain = node.conversion == -1 and node.format_spec is None
+        return _fold(node.value) if plain else None
+    if isinstance(node, ast.JoinedStr):
+        parts = [_fold(p) for p in node.values]
+        return None if None in parts else "".join(parts)
+    return None
+
+
+def _string_hit(v: str) -> bool:
+    return v == "reveal" or "names.json" in v or "view-key" in v or bool(FORMAT_PRIVATE.search(v))
+
+
 def reveal_violations(source: str, rel: str) -> list[str]:
     """Flag reveal-style access outside the owners; `rel` is the POSIX path below the package.
 
+    Scope: a tripwire against ACCIDENTAL reach by in-repo code written in good faith. In one
+    Python process nothing can be sealed against reflection, so deliberate reflection is out of
+    scope; the gates of later parts review for it. NOT detected:
+    - names built at runtime from non-constant parts
+    - operator.attrgetter or methodcaller with such names
+    - aliases of getattr (g = getattr, builtins.getattr)
+    - vars-like access through gc, inspect or sys.modules
+    - rebinding self outside a method
+
     Rules: the attributes `reveal` and `__dict__`; any attribute starting with `_` (other dunders
-    excepted) unless its receiver is the bare name `self` or `cls`; calls to `vars`; `getattr`/`setattr` whose attribute
-    argument is not a str constant, or is a private-name str constant; str or bytes constants
-    equal to `reveal` or containing `names.json` or `view-key`; imports of `reveal`, `*` or
-    private names from the view module. Docstrings are skipped. One violation per source
-    line at most. Known limit: names assembled at runtime out of non-constant parts.
+    excepted) unless its receiver is the bare name `self` or `cls`; any call of a dunder attribute
+    except `super().__init__(...)`; calls to `vars`; `getattr`/`setattr` whose attribute argument
+    is not a str constant (after folding), or is a private-name str constant; str or bytes
+    constants equal to `reveal` or containing `names.json` or `view-key`; str constants holding a
+    format field that reaches a private attribute; imports of `reveal`, `*` or private names from
+    the view module. Before the str rules run, `+` of str constants and f-strings made only of
+    constants are folded into one string. Docstrings are skipped. One violation per source line
+    at most.
     """
     if rel in OWNERS:
         return []
@@ -432,13 +484,15 @@ def reveal_violations(source: str, rel: str) -> list[str]:
             ):
                 what = f"attribute {node.attr}"
         elif isinstance(node, ast.Call):
-            if _bare(node.func, "vars"):
+            func = node.func
+            if isinstance(func, ast.Attribute) and _dunder(func.attr) and not _super_init(func):
+                what = f"call {func.attr}"
+            elif _bare(func, "vars"):
                 what = "call vars"
-            elif _bare(node.func, "getattr", "setattr") and len(node.args) >= 2:
-                arg = node.args[1]
-                const = isinstance(arg, ast.Constant) and isinstance(arg.value, str)
-                if not const or _private_name(arg.value):
-                    what = f"call {node.func.id} with computed or private attribute"
+            elif _bare(func, "getattr", "setattr") and len(node.args) >= 2:
+                folded = _fold(node.args[1])
+                if folded is None or _private_name(folded):
+                    what = f"call {func.id} with computed or private attribute"
         elif isinstance(node, ast.ImportFrom):
             from_view = node.module == "tidyfold.view" or (
                 node.level >= 1 and node.module == "view"
@@ -447,14 +501,14 @@ def reveal_violations(source: str, rel: str) -> list[str]:
                 for a in node.names:
                     if a.name in {"reveal", "*"} or a.name.startswith("_"):
                         what = f"import {a.name}"
-        elif isinstance(node, ast.Constant) and id(node) not in doc_ids:
-            v = node.value
-            if isinstance(v, str) and (v == "reveal" or "names.json" in v or "view-key" in v):
+        elif isinstance(node, ast.Constant | ast.BinOp | ast.JoinedStr) and id(node) not in doc_ids:
+            v = _fold(node)
+            if v is not None and _string_hit(v):
                 what = f"string {v!r}"
-            elif isinstance(v, bytes) and (
-                v == b"reveal" or b"names.json" in v or b"view-key" in v
-            ):
-                what = f"bytes {v!r}"
+            elif isinstance(node, ast.Constant) and isinstance(node.value, bytes):
+                b = node.value
+                if b == b"reveal" or b"names.json" in b or b"view-key" in b:
+                    what = f"bytes {b!r}"
         if what is not None:
             found.setdefault(node.lineno, f"{rel}:{node.lineno}: {what}")
     return [found[k] for k in sorted(found)]
@@ -499,6 +553,22 @@ CONTROLS = {
     "dunder-prefix-only": "def f(v):\n    return v.__secret\n",
     "dunder-suffix-only": "def f(v):\n    return v._secret__\n",
     "non-self-private": "def f(other):\n    return other._x\n",
+    "dunder-call": "def f(v):\n    return v.__getstate__()\n",
+    "dunder-call-object": 'def f(v):\n    return object.__getattribute__(v, "rev" + "eal")\n',
+    "dunder-init-call": "def f(v, x):\n    return v.__init__(x)\n",
+    "dunder-new-via-super": "class A:\n    def f(self):\n        return super().__new__(A)\n",
+    "folded-getattr": 'def f(v):\n    return getattr(v, "rev" + "eal")\n',
+    "folded-reveal": 'K = "rev" + "eal"\n',
+    "folded-three-parts": 'K = "re" + "v" + "eal"\n',
+    "folded-names-json": 'P = "names" + ".json"\n',
+    "folded-view-key": 'P = "view" + "-key"\n',
+    "folded-private-getattr": 'def f(v):\n    return getattr(v, "_m" + "ap")\n',
+    "fstring-const-field": "K = f\"view-{'key'}\"\n",
+    "fstring-const-parts": "K = f\"names.{'json'}\"\n",
+    "fstring-folded-field": "K = f\"{'view-' + 'key'}\"\n",
+    "implicit-concat": 'P = "names" ".json"\n',
+    "format-field-private": 'def f(v):\n    return "{0._map}".format(v)\n',
+    "format-field-nested": 'def f(v):\n    return "ab{x.y._z}".format(x=v)\n',
 }
 
 
@@ -524,8 +594,29 @@ def test_reveal_guard_planted_controls(tmp_path, case):
         "class A:\n    @classmethod\n    def f(cls):\n        return cls._x\n",
         "def f(x):\n    return x.__class__\n",
         'def f(v):\n    return getattr(v, "name")\n',
+        "class A(B):\n    def __init__(self, x):\n        super().__init__(x)\n",
+        "class A(B):\n    def __init__(self, x):\n        super(A, self).__init__(x)\n",
+        'K = "a" + "b"\n',
+        "K = f\"a-{'b'}\"\n",
+        'def f(v):\n    return getattr(v, "na" + "me")\n',
+        'def f(v):\n    return "{0.name}".format(v)\n',
+        'K = "{a}._b"\n',
+        'K = "x._y"\n',
     ],
-    ids=["self", "cls", "other-dunder", "plain-getattr"],
+    ids=[
+        "self",
+        "cls",
+        "other-dunder",
+        "plain-getattr",
+        "super-init",
+        "super-init-args",
+        "folded-harmless",
+        "fstring-harmless",
+        "folded-public-getattr",
+        "format-public-field",
+        "brace-closed-before-dot",
+        "no-brace",
+    ],
 )
 def test_reveal_guard_allows(tmp_path, source):
     assert planted(tmp_path, source) == []
@@ -550,3 +641,14 @@ def test_reveal_guard_owner_exempt(tmp_path, owner):
 def test_reveal_guard_skips_docstrings():
     src = '"""Mentions reveal and names.json."""\n\n\ndef f():\n    """view-key"""\n'
     assert reveal_violations(src, "x.py") == []
+
+
+def test_reveal_guard_skips_docstring_format_field():
+    src = '"""Shows {0._map} and names.json."""\n\n\ndef f():\n    """{0._map}"""\n'
+    assert reveal_violations(src, "x.py") == []
+
+
+def test_reveal_guard_limits_are_in_the_docstring():
+    assert GUARD_LIMITS
+    for line in GUARD_LIMITS:
+        assert line in reveal_violations.__doc__
