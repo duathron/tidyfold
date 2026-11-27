@@ -11,7 +11,7 @@ license = "MIT"
 dependencies = []
 
 [project.scripts]
-tidyfold = "tidyfold.__main__:main"
+tidyfold = "tidyfold.cli:run"
 
 [dependency-groups]
 dev = ["pytest", "pytest-timeout", "ruff"]

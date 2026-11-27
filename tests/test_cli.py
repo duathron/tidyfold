@@ -4,13 +4,15 @@ import fcntl
 import importlib
 import os
 import textwrap
+import warnings
 from pathlib import Path
 from uuid import uuid4
 
 import pytest
 from guards import subpackage_dirs
+from subproc import child_env, run_python
 
-from tidyfold import __version__, cli, lock
+from tidyfold import __version__, cli, lock, view
 from tidyfold.cli import MUTATING, Command, NotMutating, iter_commands, main, require_mutating
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -32,8 +34,12 @@ def reg(mutating: bool, body: str = "return 0") -> str:
     return f"""
     from tidyfold.cli import require_mutating
 
+    MARK = []
+
     def register(sub):
-        p = sub.add("alpha", mutating={mutating}, help="x")
+        p = sub.add(
+            "alpha", mutating={mutating}, help="x", sample=lambda d: [["alpha"]], shows_names=False
+        )
         def func(args):
             {body}
         p.set_defaults(func=func)
@@ -89,10 +95,12 @@ def test_require_mutating_outside_command():
         require_mutating()
 
 
-def test_require_mutating_in_non_mutating_command(tmp_path, monkeypatch):
-    pkg = make_package(tmp_path, monkeypatch, {"alpha": reg(False, "require_mutating(); return 0")})
-    with pytest.raises(NotMutating):
-        main(["alpha"], package=pkg)
+def test_require_mutating_in_non_mutating_command(tmp_path, monkeypatch, capsys):
+    body = "require_mutating(); MARK.append(1); return 0"
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": reg(False, body)})
+    assert main(["alpha"], package=pkg) == 1
+    assert capsys.readouterr().err == "tidyfold: internal error (NotMutating)\n"
+    assert importlib.import_module(f"{pkg.__name__}.alpha").MARK == []
     assert MUTATING.get() is False
 
 
@@ -112,7 +120,9 @@ HOOK = [None]
 
 
 def register(sub):
-    p = sub.add("alpha", mutating={mutating}, help="x")
+    p = sub.add(
+        "alpha", mutating={mutating}, help="x", sample=lambda d: [["alpha"]], shows_names=False
+    )
 
     def func(args):
         RECORDS.append((cli.MUTATING.get(), getattr(args, "confirm", None)))
@@ -179,7 +189,7 @@ def test_confirm_locks_and_sets_mutating(env):
 
 
 @pytest.mark.parametrize("exc", [FileNotFoundError("x"), RuntimeError("x"), lock.LockBusy("x")])
-def test_body_exception_propagates(env, exc):
+def test_body_exception_reported(env, exc, capsys):
     folder, build = env
     pkg, mod = build()
 
@@ -187,8 +197,8 @@ def test_body_exception_propagates(env, exc):
         raise exc
 
     mod.HOOK[0] = hook
-    with pytest.raises(type(exc)):
-        main(["alpha", str(folder), "--confirm"], package=pkg)
+    assert main(["alpha", str(folder), "--confirm"], package=pkg) == 1
+    assert capsys.readouterr().err == f"tidyfold: internal error ({type(exc).__name__})\n"
     assert MUTATING.get() is False
     assert probe_free(folder)
 
@@ -210,12 +220,14 @@ def test_dry_run_while_locked_runs(env):
     assert mod.RECORDS == [(False, False)]
 
 
-def test_require_mutating_dry_run_raises(env):
+def test_require_mutating_dry_run_raises(env, capsys):
     folder, build = env
     pkg, mod = build()
     mod.HOOK[0] = lambda args: cli.require_mutating()
-    with pytest.raises(NotMutating):
-        main(["alpha", str(folder)], package=pkg)
+    assert main(["alpha", str(folder)], package=pkg) == 1
+    assert capsys.readouterr().err == "tidyfold: internal error (NotMutating)\n"
+    assert MUTATING.get() is False
+    mod.HOOK[0] = None
     assert main(["alpha", str(folder), "--confirm"], package=pkg) == 0
 
 
@@ -298,3 +310,260 @@ def test_body_target_is_folder_the_lock_resolved(env, tmp_path, monkeypatch):
     assert main(["alpha", str(folder), "--confirm"], package=pkg) == 0
     expected = os.path.realpath(other)
     assert seen == [(Path(expected), expected)]
+
+
+# ------------------------------------------------------------------ view, output, hooks
+
+KANARIE = "zq" + "kanarie"
+
+
+def hook_raising(env, exc_factory):
+    folder, build = env
+    pkg, mod = build()
+
+    def hook(args):
+        raise exc_factory()
+
+    mod.HOOK[0] = hook
+    return folder, pkg
+
+
+def test_sample_required(tmp_path, monkeypatch):
+    src = """
+    def register(sub):
+        sub.add("alpha", mutating=False, help="x", shows_names=False)
+    """
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": src})
+    with pytest.raises(TypeError):
+        cli.build_parser(pkg)
+
+
+def test_view_on_args(env):
+    folder, build = env
+    pkg, mod = build()
+    seen = []
+    mod.HOOK[0] = lambda args: seen.append(args.view.private)
+    assert main(["alpha", str(folder)], package=pkg) == 0
+    assert main(["--private-names", "alpha", str(folder)], package=pkg) == 0
+    assert seen == [False, True]
+
+
+@pytest.mark.parametrize("flags", [[], ["--private-names"]])
+def test_exception_hides_message(env, capsys, flags):
+    name = "/t/" + KANARIE + "vogel.pdf"
+    folder, pkg = hook_raising(env, lambda: FileNotFoundError(2, "x", name))
+    assert main([*flags, "alpha", str(folder)], package=pkg) == 1
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert cap.err == "tidyfold: internal error (FileNotFoundError)\n"
+
+
+def test_handler_failure_is_contained(tmp_path, monkeypatch):
+    body = 'raise ValueError("zq" + "kanarie")'
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": reg(False, body)})
+    code = (
+        "import sys, importlib\n"
+        "from tidyfold import cli\n"
+        "pkg = importlib.import_module(sys.argv[1])\n"
+        "orig = cli._stderr\n"
+        "state = []\n"
+        "def bad(text):\n"
+        "    if not state:\n"
+        "        state.append(1)\n"
+        "        raise OSError('boom')\n"
+        "    orig(text)\n"
+        "cli._stderr = bad\n"
+        "sys.exit(cli.main(['alpha'], pkg))\n"
+    )
+    rc, _out, err = run_python(code, pkg.__name__, env=child_env(tmp_path))
+    assert rc == 1
+    assert err == "tidyfold: internal error\n"
+    assert "kanarie" not in err
+    assert "Traceback" not in err
+
+
+def test_system_exit_str_hidden(env, capsys):
+    folder, pkg = hook_raising(env, lambda: SystemExit(KANARIE))
+    assert main(["alpha", str(folder)], package=pkg) == 1
+    err = capsys.readouterr().err
+    assert err == "tidyfold: internal error (SystemExit)\n"
+    assert "kanarie" not in err
+
+
+def test_system_exit_int_passes(env):
+    folder, pkg = hook_raising(env, lambda: SystemExit(4))
+    with pytest.raises(SystemExit) as e:
+        main(["alpha", str(folder)], package=pkg)
+    assert e.value.code == 4
+
+
+def test_keyboard_interrupt(env, capsys):
+    folder, pkg = hook_raising(env, KeyboardInterrupt)
+    assert main(["alpha", str(folder)], package=pkg) == 130
+    assert capsys.readouterr().err == "tidyfold: interrupted\n"
+
+
+def test_warning_hides_message(env, capsys):
+    folder, build = env
+    pkg, mod = build()
+    mod.HOOK[0] = lambda args: warnings.warn(KANARIE)
+    assert main(["alpha", str(folder)], package=pkg) == 0
+    assert capsys.readouterr().err == "tidyfold: warning (UserWarning)\n"
+
+
+@pytest.fixture
+def save_spy(monkeypatch):
+    calls = []
+
+    def spy(self):
+        calls.append(1)
+
+    monkeypatch.setattr(view.View, "save", spy)
+    return calls
+
+
+def test_save_called_once(env, save_spy):
+    folder, build = env
+    pkg, mod = build()
+    assert main(["alpha", str(folder)], package=pkg) == 0
+    assert len(save_spy) == 1
+    mod.HOOK[0] = lambda args: 1 / 0
+    assert main(["alpha", str(folder)], package=pkg) == 1
+    assert len(save_spy) == 2
+
+    def exit4(args):
+        raise SystemExit(4)
+
+    mod.HOOK[0] = exit4
+    with pytest.raises(SystemExit):
+        main(["alpha", str(folder)], package=pkg)
+    assert len(save_spy) == 3
+
+
+def test_save_failure_rc1(env, monkeypatch, capsys):
+    folder, build = env
+    pkg, mod = build()
+
+    def bad(self):
+        raise OSError("boom " + KANARIE)
+
+    monkeypatch.setattr(view.View, "save", bad)
+    assert main(["alpha", str(folder)], package=pkg) == 1
+    assert capsys.readouterr().err == "tidyfold: could not save placeholders (OSError)\n"
+
+    def exit4(args):
+        raise SystemExit(4)
+
+    mod.HOOK[0] = exit4
+    with pytest.raises(SystemExit) as e:
+        main(["alpha", str(folder)], package=pkg)
+    assert e.value.code == 4
+
+
+def test_busy_private_hides_path(env, capsys):
+    folder, build = env
+    pkg, mod = build()
+    sub = folder / (KANARIE + "-dir")
+    sub.mkdir()
+    with lock.acquire(cli.data_dir(), sub):
+        assert main(["--private-names", "alpha", str(folder), "--confirm"], package=pkg) == 3
+    assert capsys.readouterr().err == "tidyfold: folder is in use by another run\n"
+    assert mod.RECORDS == []
+
+
+def test_fail_escapes_control_chars(env, tmp_path, capsys):
+    _folder, build = env
+    pkg, _mod = build()
+    missing = tmp_path / ("m" + chr(7) + "x")
+    assert main(["alpha", str(missing)], package=pkg) == 2
+    err = capsys.readouterr().err
+    assert "\\u{0007}" in err
+    assert chr(7) not in err
+
+
+def test_user_error(env, capsys):
+    folder, pkg = hook_raising(env, lambda: view.UserError("bad setting" + chr(7)))
+    assert main(["alpha", str(folder)], package=pkg) == 2
+    assert capsys.readouterr().err == "tidyfold: bad setting\\u{0007}\n"
+
+
+UNRAISABLE = """
+def register(sub):
+    p = sub.add("alpha", mutating=False, help="x", sample=lambda d: [["alpha"]], shows_names=False)
+
+    def func(args):
+        class Boom:
+            def __del__(self):
+                raise ValueError("zq" + "kanarie")
+
+        b = Boom()
+        del b
+        return 0
+
+    p.set_defaults(func=func)
+"""
+
+THREAD = """
+import threading
+
+
+def register(sub):
+    p = sub.add("alpha", mutating=False, help="x", sample=lambda d: [["alpha"]], shows_names=False)
+
+    def boom():
+        raise ValueError("zq" + "kanarie")
+
+    def func(args):
+        t = threading.Thread(target=boom)
+        t.start()
+        t.join()
+        return 0
+
+    p.set_defaults(func=func)
+"""
+
+SHUTDOWN = """
+class Boom:
+    def __del__(self):
+        raise ValueError("zq" + "kanarie")
+
+
+KEEP = Boom()
+
+
+def register(sub):
+    p = sub.add("alpha", mutating=False, help="x", sample=lambda d: [["alpha"]], shows_names=False)
+    p.set_defaults(func=lambda args: 0)
+"""
+
+CALL_MAIN = (
+    "import sys, importlib\n"
+    "from tidyfold import cli\n"
+    "pkg = importlib.import_module(sys.argv[1])\n"
+    "sys.exit(cli.main(['alpha'], pkg))\n"
+)
+CALL_RUN = (
+    "import sys, importlib\n"
+    "from tidyfold import cli\n"
+    "pkg = importlib.import_module(sys.argv[1])\n"
+    "cli.run(['alpha'], pkg)\n"
+)
+
+
+@pytest.mark.parametrize("src", [UNRAISABLE, THREAD], ids=["unraisable", "thread"])
+def test_hooks_hide_message(tmp_path, monkeypatch, src):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": src})
+    rc, _out, err = run_python(CALL_MAIN, pkg.__name__, env=child_env(tmp_path))
+    assert rc == 0
+    assert "tidyfold: internal error (ValueError)" in err
+    assert "kanarie" not in err
+    assert "Traceback" not in err
+
+
+def test_run_installs_hooks(tmp_path, monkeypatch):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": SHUTDOWN})
+    rc, _out, err = run_python(CALL_RUN, pkg.__name__, env=child_env(tmp_path))
+    assert rc == 0
+    assert "tidyfold: internal error (ValueError)" in err
+    assert "kanarie" not in err
+    assert "Traceback" not in err

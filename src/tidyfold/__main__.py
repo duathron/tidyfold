@@ -1,6 +1,6 @@
 """Entry point: delegates to the CLI."""
 
-from tidyfold.cli import main
+from tidyfold import cli
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    cli.run()

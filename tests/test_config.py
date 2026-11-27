@@ -4,6 +4,7 @@ import os
 
 import pytest
 
+from tidyfold import view
 from tidyfold.config import ConfigError, effective
 
 LITERAL = {
@@ -176,3 +177,7 @@ def test_hash_formula():
         json.dumps(dict(e.values), sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     assert e.hash == want
+
+
+def test_config_error_is_user_error():
+    assert issubclass(ConfigError, view.UserError)

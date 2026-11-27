@@ -38,6 +38,10 @@ def test_requires_python():
     assert "optional-dependencies" not in project
 
 
+def test_entry_point_is_run():
+    assert _project()["scripts"]["tidyfold"] == "tidyfold.cli:run"
+
+
 def test_version_matches_pyproject():
     assert tidyfold.__version__ == _project()["version"]
 

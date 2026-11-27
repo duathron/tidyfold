@@ -7,13 +7,16 @@ import importlib
 import os
 import pkgutil
 import sys
-from collections.abc import Iterator
-from dataclasses import dataclass
+import threading
+import warnings
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from types import ModuleType
+from typing import NoReturn
 
 import tidyfold
-from tidyfold import lock, paths
+from tidyfold import lock, paths, view
 
 _SKIP = {"__main__", "cli"}
 
@@ -36,6 +39,8 @@ class Command:
     name: str
     module: str
     mutating: bool
+    sample: Callable[[Path], list[list[str]]] | None = field(default=None, compare=False)
+    shows_names: bool | None = field(default=None, compare=False)
 
 
 class Registry:
@@ -44,8 +49,16 @@ class Registry:
         self._module = module
         self.commands: list[Command] = []
 
-    def add(self, name: str, *, mutating: bool, help: str) -> argparse.ArgumentParser:
-        command = Command(name, self._module, mutating)
+    def add(
+        self,
+        name: str,
+        *,
+        mutating: bool,
+        help: str,
+        sample: Callable[[Path], list[list[str]]],
+        shows_names: bool,
+    ) -> argparse.ArgumentParser:
+        command = Command(name, self._module, mutating, sample, shows_names)
         self.commands.append(command)
         parser = self._sub.add_parser(name, help=help)
         parser.set_defaults(_command=command)
@@ -82,6 +95,11 @@ def iter_commands(package: ModuleType | None = None) -> list[Command]:
 def build_parser(package: ModuleType | None = None) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="tidyfold")
     parser.add_argument("--version", action="version", version=f"tidyfold {tidyfold.__version__}")
+    parser.add_argument(
+        "--private-names",
+        action="store_true",
+        help="show placeholders instead of entry names (goes before the command)",
+    )
     sub = parser.add_subparsers(dest="command", required=True)
     _register_all(package or tidyfold, sub)
     return parser
@@ -108,31 +126,119 @@ def mutating(
             MUTATING.reset(token)
 
 
-def _fail(message: str, code: int) -> int:
-    print(f"tidyfold: {message}", file=sys.stderr)
+def _stderr(text: str) -> None:
+    """The only writer the error handler uses."""
+    sys.stderr.write(text)
+    sys.stderr.flush()
+
+
+def _say(text: str) -> None:
+    with contextlib.suppress(BaseException):
+        _stderr(text)
+
+
+def _show_warning(message, category, filename, lineno, file=None, line=None) -> None:
+    _say(f"tidyfold: warning ({category.__name__})\n")
+
+
+def _unraisable(unraisable) -> None:
+    _say(f"tidyfold: internal error ({getattr(unraisable.exc_type, '__name__', 'unknown')})\n")
+
+
+def _thread_hook(args) -> None:
+    _say(f"tidyfold: internal error ({getattr(args.exc_type, '__name__', 'unknown')})\n")
+
+
+def _install_hooks() -> None:
+    sys.unraisablehook = _unraisable
+    threading.excepthook = _thread_hook
+
+
+@contextlib.contextmanager
+def _fixed_output() -> Iterator[None]:
+    old = (sys.unraisablehook, threading.excepthook)
+    _install_hooks()
+    try:
+        with warnings.catch_warnings():
+            warnings.showwarning = _show_warning
+            yield
+    finally:
+        sys.unraisablehook, threading.excepthook = old
+
+
+def _fail(args: argparse.Namespace, message: str, code: int) -> int:
+    _stderr(f"tidyfold: {args.view.escape(message)}\n")
     return code
 
 
-def main(argv: list[str] | None = None, package: ModuleType | None = None) -> int:
-    args = build_parser(package).parse_args(sys.argv[1:] if argv is None else argv)
+def _execute(args: argparse.Namespace) -> int:
     command = args._command
     if command.mutating:
         try:
             real, _key = lock.resolve(args.target)
         except lock.BadTarget as e:
-            return _fail(str(e), 2)
+            return _fail(args, str(e), 2)
         args.target = Path(real)
     root = None
     if command.mutating and args.confirm:
         try:
             root = data_dir()
         except paths.UnsafeDataRoot as e:
-            return _fail(f"data directory unusable: {e}", 2)
+            return _fail(args, f"data directory unusable: {e}", 2)
     with contextlib.ExitStack() as stack:
         try:
             args.lock = stack.enter_context(mutating(command, args, root))
         except lock.LockBusy as e:
-            return _fail(f"folder is in use by another run: {e.other}", 3)
+            if args.view.private:
+                return _fail(args, "folder is in use by another run", 3)
+            return _fail(args, f"folder is in use by another run: {e.other}", 3)
         except lock.LockError as e:
-            return _fail(str(e), 2)
+            if args.view.private:
+                return _fail(args, "lock error", 2)
+            return _fail(args, str(e), 2)
         return args.func(args)
+
+
+def _handled(args: argparse.Namespace) -> tuple[int, SystemExit | None]:
+    """Run the command; every failure becomes a fixed-text line, never a message or traceback."""
+    try:
+        try:
+            return _execute(args), None
+        except SystemExit as e:
+            if e.code is None or isinstance(e.code, int):
+                return 0, e
+            _stderr("tidyfold: internal error (SystemExit)\n")
+            return 1, None
+        except KeyboardInterrupt:
+            _stderr("tidyfold: interrupted\n")
+            return 130, None
+        except view.UserError as e:
+            return _fail(args, str(e), 2), None
+        except Exception as e:  # noqa: BLE001 - fixed text only, by design
+            _stderr(f"tidyfold: internal error ({type(e).__name__})\n")
+            return 1, None
+    except BaseException:  # noqa: BLE001 - the handler itself must never fail loudly
+        _say("tidyfold: internal error\n")
+        return 1, None
+
+
+def main(argv: list[str] | None = None, package: ModuleType | None = None) -> int:
+    args = build_parser(package).parse_args(sys.argv[1:] if argv is None else argv)
+    args.view = view.View(private=args.private_names)
+    with _fixed_output():
+        rc, exit_exc = _handled(args)
+        try:
+            args.view.save()
+        except BaseException as e:  # noqa: BLE001 - save failure is reported, never raised
+            _say(f"tidyfold: could not save placeholders ({type(e).__name__})\n")
+            if exit_exc is None:
+                rc = 1
+        if exit_exc is not None:
+            raise exit_exc
+        return rc
+
+
+def run(argv: list[str] | None = None, package: ModuleType | None = None) -> NoReturn:
+    """Process entry point: fixed-text hooks stay installed until the interpreter exits."""
+    _install_hooks()
+    sys.exit(main(argv, package))

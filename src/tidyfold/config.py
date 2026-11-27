@@ -8,8 +8,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
+from tidyfold.view import UserError
 
-class ConfigError(ValueError):
+
+class ConfigError(UserError):
     pass
 
 
