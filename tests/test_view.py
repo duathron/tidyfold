@@ -265,5 +265,5 @@ def test_init_store_private_is_a_file(tmp_path):
     ensure_data_root(root)
     os.makedirs(root / "runs" / "r3")
     (root / "runs" / "r3" / "private").write_text("x")
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="not a directory"):
         view.init_store(root, PurePosixPath("runs/r3"))

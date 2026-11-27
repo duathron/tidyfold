@@ -2,7 +2,9 @@
 
 import ast
 import importlib
+import os
 import shutil
+import signal
 import textwrap
 import time
 import zipfile
@@ -180,7 +182,7 @@ CATCH_CASES = {
     ),
     "utf16-output": ('import sys\nsys.stdout.buffer.write(n.encode("utf-16"))', "name-in-output"),
     "utf16-le-upper": (
-        'import sys\nsys.stdout.buffer.write(n.upper().encode("utf-16-le"))',
+        'import sys\nsys.stdout.buffer.write(n[2:].upper().encode("utf-16-le"))',
         "name-in-output",
     ),
     "utf16-be-content": (
@@ -296,7 +298,7 @@ def test_raw_controls_flags(char):
     assert leakfix._raw_controls("a" + char + "b")
 
 
-@pytest.mark.parametrize("text", ["plain\ttext\n", "\u00e4 \u00fc", ""])
+@pytest.mark.parametrize("text", ["plain\ttext\n", "\u00e4 \u00fc", "", "a\u2028b\u00a0c"])
 def test_raw_controls_allows(text):
     assert not leakfix._raw_controls(text)
 
@@ -319,6 +321,54 @@ def test_witness_catches_lingering_process(tmp_path, monkeypatch):
     assert kinds(v) == {"lingering-process"}, v
     time.sleep(3.5)
     assert not list((tmp_path / "whome").rglob("late"))
+
+
+def test_lingering_waits_for_the_group_to_die(monkeypatch):
+    seen = [[4242], [4242], []]
+    kills = []
+    monkeypatch.setattr(leakfix, "_env_pids", lambda marker: seen.pop(0))
+    monkeypatch.setattr(leakfix.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    assert leakfix._lingering("m") == []
+    assert kills == []
+    assert seen == []
+
+
+def test_lingering_kills_what_stays(monkeypatch):
+    kills = []
+    calls = []
+
+    def stays(marker):
+        calls.append(marker)
+        return [4242, 4243]
+
+    monkeypatch.setattr(leakfix, "_env_pids", stays)
+    monkeypatch.setattr(leakfix.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    start = time.monotonic()
+    assert leakfix._lingering("m") == [4242, 4243]
+    assert 0.8 < time.monotonic() - start < 5
+    assert kills == [(4242, signal.SIGKILL), (4243, signal.SIGKILL)]
+    assert 5 < len(calls) < 40
+
+
+def test_env_pids_finds_a_marked_child(tmp_path):
+    import subprocess
+    import sys
+
+    marker = uuid4().hex
+    env = {**os.environ, leakfix.MARKER_VAR: marker}
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(5)"],
+        env=env,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    try:
+        assert leakfix._env_pids(marker) == [child.pid]
+        assert leakfix._env_pids(uuid4().hex) == []
+    finally:
+        child.kill()
+        child.wait()
 
 
 def test_witness_orderly_child_is_not_lingering(tmp_path, monkeypatch):
@@ -446,6 +496,8 @@ CONTROLS = {
     "private-const-getattr": 'def f(v):\n    return getattr(v, "_map")\n',
     "view-key-string": 'K = "private/view-key"\n',
     "reveal-string": 'K = "reveal"\n',
+    "dunder-prefix-only": "def f(v):\n    return v.__secret\n",
+    "dunder-suffix-only": "def f(v):\n    return v._secret__\n",
     "non-self-private": "def f(other):\n    return other._x\n",
 }
 

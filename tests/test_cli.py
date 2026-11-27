@@ -676,25 +676,21 @@ def test_log_sink_uses_level_name_only():
     assert lines == ["tidyfold: log message hidden (WARNING)\n"]
 
 
-def test_main_restores_process_sinks(env):
+def test_main_restores_process_sinks(env, monkeypatch):
     folder, build = env
     pkg, _mod = build()
-    before = (
-        warnings.showwarning,
-        logging.lastResort,
-        logging.raiseExceptions,
-        sys.unraisablehook,
-        threading.excepthook,
-    )
+    marks = {
+        (warnings, "showwarning"): lambda *a, **k: None,
+        (logging, "lastResort"): logging.NullHandler(),
+        (logging, "raiseExceptions"): True,
+        (sys, "unraisablehook"): lambda u: None,
+        (threading, "excepthook"): lambda a: None,
+    }
+    for (mod, attr), value in marks.items():
+        monkeypatch.setattr(mod, attr, value)
     assert main(["alpha", str(folder)], package=pkg) == 0
-    after = (
-        warnings.showwarning,
-        logging.lastResort,
-        logging.raiseExceptions,
-        sys.unraisablehook,
-        threading.excepthook,
-    )
-    assert after == before
+    for (mod, attr), value in marks.items():
+        assert getattr(mod, attr) is value, attr
 
 
 BAD_EXIT = {
