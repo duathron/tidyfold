@@ -1,5 +1,7 @@
 """Tests for the view: what Claude sees of an entry name, and who gets the real name back."""
 
+import hashlib
+import hmac
 import os
 import stat
 from pathlib import PurePosixPath
@@ -92,8 +94,11 @@ def test_reveal_errors(store):
     p = nostore.for_claude(NAME)
     with pytest.raises(LookupError):
         nostore.reveal(p)
+    saver = View(private=True, store=store)
+    p2 = saver.for_claude(NAME)
+    saver.save()
+    assert View(private=True, store=store).reveal(p2) == NAME
     plain = View(private=False, store=store)
-    p2 = View(private=True, store=store).for_claude(NAME)
     with pytest.raises(LookupError):
         plain.reveal(p2)
 
@@ -198,3 +203,67 @@ def test_entry_domain():
 
 def test_escape_free_text():
     assert View(private=False).escape("line1" + chr(10) + "line2") == "line1\\u{000a}line2"
+
+
+def expected_placeholder(key_text: str, entry: str) -> str:
+    raw = entry.encode("utf-8", "surrogateescape")
+    # the store keeps the key as 64 hex characters and uses that text as the HMAC key
+    mac = hmac.new(key_text.encode("ascii"), raw, hashlib.sha256)
+    return "entry-" + mac.hexdigest()[:12]
+
+
+@pytest.mark.parametrize("entry", [NAME, "a/" + NAME, "a" + chr(0xDCFF) + ".txt"])
+def test_placeholder_is_keyed_known_answer(store, entry):
+    key_text = private_file(store, "view-key").read_text()
+    assert View(private=True, store=store).for_claude(entry) == expected_placeholder(
+        key_text, entry
+    )
+
+
+def second_store(tmp_path):
+    root = tmp_path / "root"
+    os.makedirs(root / "runs" / "r2" / "private", mode=0o700)
+    run = PurePosixPath("runs/r2")
+    view.init_store(root, run)
+    return root, run
+
+
+def test_other_key_other_placeholder(store, tmp_path):
+    other = second_store(tmp_path)
+    assert (
+        private_file(store, "view-key").read_text() != private_file(other, "view-key").read_text()
+    )
+    a = View(private=True, store=store).for_claude(NAME)
+    b = View(private=True, store=other).for_claude(NAME)
+    assert a != b
+
+
+def test_storeless_views_have_own_keys():
+    a = View(private=True).for_claude(NAME)
+    b = View(private=True).for_claude(NAME)
+    assert a != b
+    one = View(private=True)
+    assert one.for_claude(NAME) == one.for_claude(NAME)
+
+
+def test_storeless_key_is_random_per_view():
+    keys = {View(private=True)._key for _ in range(4)}
+    assert len(keys) == 4
+    assert all(len(k) == 32 for k in keys)
+
+
+@pytest.mark.parametrize("extra", ["0", "\n", "ab"])
+def test_view_key_with_trailing_chars_rejected(store, extra):
+    key = private_file(store, "view-key")
+    key.write_text(key.read_text() + extra)
+    with pytest.raises(ValueError):
+        View(private=True, store=store)
+
+
+def test_init_store_private_is_a_file(tmp_path):
+    root = tmp_path / "root"
+    ensure_data_root(root)
+    os.makedirs(root / "runs" / "r3")
+    (root / "runs" / "r3" / "private").write_text("x")
+    with pytest.raises(ValueError):
+        view.init_store(root, PurePosixPath("runs/r3"))

@@ -1,5 +1,6 @@
 """Tests for derived CLI registration and runtime `mutating` enforcement."""
 
+import ast
 import fcntl
 import importlib
 import logging
@@ -13,7 +14,7 @@ from uuid import uuid4
 
 import pytest
 from guards import subpackage_dirs
-from subproc import child_env, run_python
+from subproc import child_env, run_group, run_python
 
 from tidyfold import __version__, cli, lock, view
 from tidyfold.cli import MUTATING, Command, NotMutating, iter_commands, main, require_mutating
@@ -736,3 +737,70 @@ def test_command_dest_is_public(env, tmp_path):
     args = cli.build_parser(pkg).parse_args(["alpha", str(folder)])
     assert args.tidyfold_command.name == "alpha"
     assert not hasattr(args, "_command")
+
+
+# ------------------------------------------------------------------ exits and entry point
+
+
+def test_module_entry_prints_version():
+    rc, out, err = run_group([sys.executable, "-m", "tidyfold", "--version"], env=child_env(SRC))
+    assert (rc, err) == (0, "")
+    assert out == f"tidyfold {__version__}\n"
+
+
+def test_main_module_calls_cli_run():
+    tree = ast.parse((SRC / "tidyfold" / "__main__.py").read_text(encoding="utf-8"))
+    guard = [
+        n
+        for n in tree.body
+        if isinstance(n, ast.If)
+        and isinstance(n.test, ast.Compare)
+        and isinstance(n.test.left, ast.Name)
+        and n.test.left.id == "__name__"
+    ]
+    assert len(guard) == 1
+    calls = [n for n in ast.walk(guard[0]) if isinstance(n, ast.Call)]
+    assert [ast.unparse(c.func) for c in calls] == ["cli.run"]
+
+
+def test_system_exit_none_reraised(env):
+    folder, pkg = hook_raising(env, lambda: SystemExit(None))
+    with pytest.raises(SystemExit) as e:
+        main(["alpha", str(folder)], package=pkg)
+    assert e.value.code is None
+
+
+def test_system_exit_none_is_rc_0(tmp_path, monkeypatch):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": one_command("raise SystemExit()")})
+    rc, out, err = run_python(CALL_RUN_ARGV, pkg.__name__, "alpha", env=child_env(tmp_path))
+    assert (rc, out, err) == (0, "", "")
+
+
+def test_save_collision_fixed_line(env, monkeypatch, capsys):
+    folder, build = env
+    pkg, _mod = build()
+
+    def bad(self):
+        raise view.PlaceholderCollision(KANARIE)
+
+    monkeypatch.setattr(view.View, "save", bad)
+    assert main(["alpha", str(folder)], package=pkg) == 1
+    err = capsys.readouterr().err
+    assert err == "tidyfold: could not save placeholders (PlaceholderCollision)\n"
+
+
+class BrokenStderr:
+    def __init__(self, exc):
+        self.exc = exc
+
+    def write(self, text):
+        raise self.exc
+
+    def flush(self):
+        raise self.exc
+
+
+@pytest.mark.parametrize("exc", [RuntimeError(KANARIE), ValueError(KANARIE), BrokenPipeError()])
+def test_say_swallows_any_stderr_failure(monkeypatch, exc):
+    monkeypatch.setattr(sys, "stderr", BrokenStderr(exc))
+    cli._say("tidyfold: x\n")
