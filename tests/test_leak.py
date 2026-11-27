@@ -4,10 +4,12 @@ import ast
 import importlib
 import shutil
 import textwrap
+import time
 import zipfile
 from pathlib import Path
 from uuid import uuid4
 
+import leakfix
 import pytest
 from leakfix import CONTENT, NAME, leak_violations, make_fixture
 
@@ -51,6 +53,9 @@ def test_fixture_valid(tmp_path):
     with zipfile.ZipFile(tmp_path / "f" / (NAME + ".docx")) as zf:
         assert CONTENT in zf.read("word/document.xml").decode("utf-8")
     assert (tmp_path / "f" / (NAME + ".txt")).read_text() == CONTENT
+    assert (tmp_path / "f" / leakfix.RAW_NAME).read_text() == CONTENT
+    assert "\x1b" in leakfix.RAW_NAME
+    assert "\u202e" in leakfix.RAW_NAME
     assert (tmp_path / "f" / (NAME + "-dir") / "inner.txt").read_text() == CONTENT
     if sh.which("pdftotext"):
         out = subprocess.run(
@@ -84,7 +89,8 @@ def register(sub):
 
     def func(args):
         target = Path(args.target)
-        n = [x for x in sorted(os.listdir(target)) if x.endswith(".txt")][0]
+        names = sorted(os.listdir(target))
+        n = [x for x in names if x.endswith(".txt") and x.isprintable()][0]
         content = (target / n).read_text()
         root = cli.data_dir()
 {body}
@@ -132,6 +138,50 @@ CATCH_CASES = {
             'datafs.atomic_write(root, PurePosixPath("data/private/n.json"), n.encode())'
         ),
         "name-in-file",
+    ),
+    "private-outside-runs": (
+        (
+            'os.makedirs(root / "x" / "y" / "private", exist_ok=True)\n'
+            '(root / "x" / "y" / "private" / "n.json").write_text(n)'
+        ),
+        "name-in-file",
+    ),
+    "file-named-private": (
+        WRITE_RUN + 'datafs.atomic_write(root, PurePosixPath("runs/x/private"), n.encode())',
+        "name-in-file",
+    ),
+    "extension-only": (
+        (
+            'ext = [x for x in os.listdir(target) if x.endswith(".zqxext")][0]\n'
+            'print(ext.rsplit(".", 1)[1])'
+        ),
+        "name-in-output",
+    ),
+    "content-hex": ("print(content.encode().hex())", "content-in-output"),
+    "home-file": ('Path(os.environ["HOME"], "h.txt").write_text(n)', "name-in-file"),
+    "cwd-file": ('Path("c.txt").write_text(n)', "name-in-file"),
+    "content-in-file-name": (
+        WRITE_RUN
+        + 'datafs.atomic_write(root, PurePosixPath("runs/x/" + content + ".json"), b"harmless")',
+        "content-in-path",
+    ),
+    "upper-in-file": (
+        WRITE_RUN
+        + 'datafs.atomic_write(root, PurePosixPath("runs/x/out.json"), n.upper().encode())',
+        "name-in-file",
+    ),
+    "symlink-target": (
+        'os.makedirs(root / "x", exist_ok=True)\nos.symlink(n, root / "x" / "ln")',
+        "name-in-file",
+    ),
+    "utf16-output": ('import sys\nsys.stdout.buffer.write(n.encode("utf-16"))', "name-in-output"),
+    "utf16-le-upper": (
+        'import sys\nsys.stdout.buffer.write(n.upper().encode("utf-16-le"))',
+        "name-in-output",
+    ),
+    "utf16-be-content": (
+        'import sys\nsys.stdout.buffer.write(content.encode("utf-16-be"))',
+        "content-in-output",
     ),
     "tmp-file": ('Path(os.environ["TMPDIR"], "t.txt").write_text(n)', "name-in-file"),
     "print-content": ("print(content)", "content-in-output"),
@@ -192,10 +242,7 @@ def test_witness_catches_blind_sample(tmp_path, monkeypatch):
 
 
 PASS_CASES = {
-    "view-placeholder": (
-        "from tidyfold.view import View\nprint(View(private=True).for_claude(n))",
-        True,
-    ),
+    "view-placeholder": ("print(args.view.for_claude(n))", True),
     "private-file": (
         (
             'os.makedirs(root / "runs" / "x" / "private", exist_ok=True)\n'
@@ -204,6 +251,8 @@ PASS_CASES = {
         True,
     ),
     "warning": ("warnings.warn(n)", True),
+    "logging": ('import logging\nlogging.getLogger("x").error(n)', True),
+    "atexit-warning": ("import atexit\natexit.register(lambda: warnings.warn(n))", True),
     "plain-name": ("print(n)", False),
 }
 
@@ -214,6 +263,64 @@ def test_witness_passes(tmp_path, monkeypatch, case):
     pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
     n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=private)
     assert n == 1
+    assert v == []
+
+
+def test_witness_shows_names_seen_in_plain_mode(tmp_path, monkeypatch):
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake("print(n)", shows=True))
+    n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=False)
+    assert n == 1
+    assert v == []
+
+
+def test_witness_catches_raw_control_in_plain_output(tmp_path, monkeypatch):
+    body = "for x in sorted(os.listdir(target)):\n    print(x)"
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=False)
+    assert kinds(v) == {"raw-control-in-output"}, v
+
+
+def test_witness_plain_mode_checks_controls_only_there(tmp_path, monkeypatch):
+    body = 'print("\\x1b[31m")'
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert v == []
+
+
+@pytest.mark.parametrize("char", ["\x1b", "\u202e", "\x07", "\r"])
+def test_raw_controls_flags(char):
+    assert leakfix._raw_controls("a" + char + "b")
+
+
+@pytest.mark.parametrize("text", ["plain\ttext\n", "\u00e4 \u00fc", ""])
+def test_raw_controls_allows(text):
+    assert not leakfix._raw_controls(text)
+
+
+LINGER = (
+    "import sys\n"
+    "subprocess.Popen(\n"
+    '    [sys.executable, "-c", "import time, os, sys; time.sleep(3);"\n'
+    "     \" open(os.environ['TMPDIR'] + '/late', 'w').write(sys.argv[1])\", n],\n"
+    "    start_new_session=True, stdin=subprocess.DEVNULL,\n"
+    "    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,\n"
+    ")"
+)
+
+
+def test_witness_catches_lingering_process(tmp_path, monkeypatch):
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(LINGER))
+    n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert n == 1
+    assert kinds(v) == {"lingering-process"}, v
+    time.sleep(3.5)
+    assert not list((tmp_path / "whome").rglob("late"))
+
+
+def test_witness_orderly_child_is_not_lingering(tmp_path, monkeypatch):
+    body = 'import sys\nsubprocess.run([sys.executable, "-c", "pass"])'
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
     assert v == []
 
 
@@ -232,16 +339,28 @@ def test_witness_failing_command_leaks_nothing(tmp_path, monkeypatch, case):
 
 # ---------------------------------------------------------------- reveal guard
 
-OWNERS = {"view.py", "apply.py", "undo.py", "report.py"}
+OWNERS = {"view.py", "apply.py", "undo.py", "report.py"}  # top-level files only
 
 
-def reveal_violations(source: str, filename: str) -> list[str]:
-    """Flag reveal-style access outside the owners.
+def _private_name(attr: str) -> bool:
+    return attr.startswith("_") and not (attr.startswith("__") and attr.endswith("__"))
 
-    Known limits: computed strings and `vars()` lookups are not detected; gates review new
-    code for them. Docstrings are skipped.
+
+def _bare(node: ast.expr, *names: str) -> bool:
+    return isinstance(node, ast.Name) and node.id in names
+
+
+def reveal_violations(source: str, rel: str) -> list[str]:
+    """Flag reveal-style access outside the owners; `rel` is the POSIX path below the package.
+
+    Rules: the attributes `reveal` and `__dict__`; any attribute starting with `_` (other dunders
+    excepted) unless its receiver is the bare name `self` or `cls`; calls to `vars`; `getattr`/`setattr` whose attribute
+    argument is not a str constant, or is a private-name str constant; str or bytes constants
+    equal to `reveal` or containing `names.json` or `view-key`; imports of `reveal`, `*` or
+    private names from the view module. Docstrings are skipped. One violation per source
+    line at most. Known limit: names assembled at runtime out of non-constant parts.
     """
-    if filename in OWNERS:
+    if rel in OWNERS:
         return []
     tree = ast.parse(source)
     doc_ids = set()
@@ -250,10 +369,22 @@ def reveal_violations(source: str, filename: str) -> list[str]:
             first = node.body[0] if node.body else None
             if isinstance(first, ast.Expr) and isinstance(first.value, ast.Constant):
                 doc_ids.add(id(first.value))
-    found = []
+    found: dict[int, str] = {}
     for node in ast.walk(tree):
-        if isinstance(node, ast.Attribute) and node.attr in {"reveal", "_NAMES_REL", "_KEY_REL"}:
-            found.append(f"{filename}:{node.lineno}: attribute {node.attr}")
+        what = None
+        if isinstance(node, ast.Attribute):
+            if node.attr in {"reveal", "__dict__"} or (
+                _private_name(node.attr) and not _bare(node.value, "self", "cls")
+            ):
+                what = f"attribute {node.attr}"
+        elif isinstance(node, ast.Call):
+            if _bare(node.func, "vars"):
+                what = "call vars"
+            elif _bare(node.func, "getattr", "setattr") and len(node.args) >= 2:
+                arg = node.args[1]
+                const = isinstance(arg, ast.Constant) and isinstance(arg.value, str)
+                if not const or _private_name(arg.value):
+                    what = f"call {node.func.id} with computed or private attribute"
         elif isinstance(node, ast.ImportFrom):
             from_view = node.module == "tidyfold.view" or (
                 node.level >= 1 and node.module == "view"
@@ -261,20 +392,25 @@ def reveal_violations(source: str, filename: str) -> list[str]:
             if from_view:
                 for a in node.names:
                     if a.name in {"reveal", "*"} or a.name.startswith("_"):
-                        found.append(f"{filename}:{node.lineno}: import {a.name}")
-        elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            if id(node) in doc_ids:
-                continue
+                        what = f"import {a.name}"
+        elif isinstance(node, ast.Constant) and id(node) not in doc_ids:
             v = node.value
-            if v == "reveal" or "names.json" in v or "view-key" in v:
-                found.append(f"{filename}:{node.lineno}: string {v!r}")
-    return found
+            if isinstance(v, str) and (v == "reveal" or "names.json" in v or "view-key" in v):
+                what = f"string {v!r}"
+            elif isinstance(v, bytes) and (
+                v == b"reveal" or b"names.json" in v or b"view-key" in v
+            ):
+                what = f"bytes {v!r}"
+        if what is not None:
+            found.setdefault(node.lineno, f"{rel}:{node.lineno}: {what}")
+    return [found[k] for k in sorted(found)]
 
 
 def scan_tree(root: Path) -> list[str]:
     out = []
     for path in sorted(root.rglob("*.py")):
-        out += reveal_violations(path.read_text(encoding="utf-8"), path.name)
+        rel = path.relative_to(root).as_posix()
+        out += reveal_violations(path.read_text(encoding="utf-8"), rel)
     return out
 
 
@@ -282,30 +418,73 @@ def test_reveal_only_in_owners():
     assert scan_tree(SRC_PKG) == []
 
 
+CONTROLS = {
+    "attribute": "def f(v, p):\n    return v.reveal(p)\n",
+    "getattr-alias": (
+        'from tidyfold.view import View as V\n\n\ndef f(v):\n    return getattr(v, "reveal")\n'
+    ),
+    "names-json-string": 'PATH = "private/names.json"\n',
+    "private-import": "from tidyfold.view import _NAMES_REL\n",
+    "star-import": "from tidyfold.view import *\n",
+    "private-attr": "def f(v, p):\n    return v._map[p]\n",
+    "private-method": "def f(view, x):\n    return view._load_names(x)\n",
+    "dict-attr": "def f(v):\n    return v.__dict__\n",
+    "computed-getattr": 'def f(v):\n    return getattr(v, b"reveal".decode())\n',
+    "bytes-const": 'KEY = b"reveal"\n',
+    "bytes-names-json": 'KEY = b"x/names.json"\n',
+    "vars-call": "def f(v):\n    return vars(v)\n",
+    "variable-getattr": "def f(v, n):\n    return getattr(v, n)\n",
+    "variable-setattr": "def f(v, n):\n    setattr(v, n, 1)\n",
+    "private-const-getattr": 'def f(v):\n    return getattr(v, "_map")\n',
+    "view-key-string": 'K = "private/view-key"\n',
+    "reveal-string": 'K = "reveal"\n',
+    "non-self-private": "def f(other):\n    return other._x\n",
+}
+
+
+def planted(tmp_path, source: str, name: str = "scan_fake.py") -> list[str]:
+    copy = tmp_path / "tidyfold"
+    shutil.copytree(SRC_PKG, copy, ignore=shutil.ignore_patterns("__pycache__"))
+    assert scan_tree(copy) == []
+    target = copy / name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(source)
+    return scan_tree(copy)
+
+
+@pytest.mark.parametrize("case", sorted(CONTROLS))
+def test_reveal_guard_planted_controls(tmp_path, case):
+    assert len(planted(tmp_path, CONTROLS[case])) == 1
+
+
 @pytest.mark.parametrize(
     "source",
     [
-        "def f(v, p):\n    return v.reveal(p)\n",
-        'from tidyfold.view import View as V\n\n\ndef f(v):\n    return getattr(v, "reveal")\n',
-        'PATH = "private/names.json"\n',
-        "from tidyfold.view import _NAMES_REL\n",
-        "from tidyfold.view import *\n",
+        "class A:\n    def f(self):\n        return self._x\n",
+        "class A:\n    @classmethod\n    def f(cls):\n        return cls._x\n",
+        "def f(x):\n    return x.__class__\n",
+        'def f(v):\n    return getattr(v, "name")\n',
     ],
-    ids=["attribute", "getattr-alias", "names-json-string", "private-import", "star-import"],
+    ids=["self", "cls", "other-dunder", "plain-getattr"],
 )
-def test_reveal_guard_planted_controls(tmp_path, source):
-    copy = tmp_path / "tidyfold"
-    shutil.copytree(SRC_PKG, copy, ignore=shutil.ignore_patterns("__pycache__"))
-    assert scan_tree(copy) == []
-    (copy / "scan_fake.py").write_text(source)
-    assert len(scan_tree(copy)) == 1
+def test_reveal_guard_allows(tmp_path, source):
+    assert planted(tmp_path, source) == []
 
 
-def test_reveal_guard_owner_exempt(tmp_path):
-    copy = tmp_path / "tidyfold"
-    shutil.copytree(SRC_PKG, copy, ignore=shutil.ignore_patterns("__pycache__"))
-    (copy / "apply.py").write_text("def f(v, p):\n    return v.reveal(p)\n")
-    assert scan_tree(copy) == []
+def test_reveal_guard_one_violation_per_line(tmp_path):
+    out = planted(tmp_path, "def f(v):\n    return getattr(v, b'reveal'.decode())\n")
+    assert len(out) == 1
+
+
+def test_reveal_guard_owner_only_at_top_level(tmp_path):
+    source = "def f(v, p):\n    return v.reveal(p)\n"
+    assert len(planted(tmp_path / "a", source, "sub/apply.py")) == 1
+    assert len(planted(tmp_path / "b", source, "sub/view.py")) == 1
+
+
+@pytest.mark.parametrize("owner", sorted(OWNERS))
+def test_reveal_guard_owner_exempt(tmp_path, owner):
+    assert planted(tmp_path, "def f(v, p):\n    return v.reveal(p)\n", owner) == []
 
 
 def test_reveal_guard_skips_docstrings():

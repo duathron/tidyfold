@@ -1,11 +1,17 @@
 """Fixture builder and the subprocess leak witness for every registered command."""
 
+import contextlib
 import importlib
 import os
 import shutil
+import signal
+import subprocess
 import sys
+import time
+import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
+from uuid import uuid4
 
 from subproc import SRC, child_env, run_group
 
@@ -16,6 +22,10 @@ CONTENT = "zq" + "inhalt" + "schnipsel"
 
 NAME_TOKENS = ("kanarie", "zqxext", b"kanarie".hex())
 CONTENT_TOKENS = ("inhaltschnipsel", b"inhaltschnipsel".hex())
+
+# A second entry whose name carries a raw escape sequence and a bidi override.
+RAW_NAME = NAME + "\x1b[31m\u202e" + ".txt"
+MARKER_VAR = "TIDYFOLD_WITNESS"
 
 BOOT = (
     "import sys, importlib\n"
@@ -81,6 +91,7 @@ def _docx(path: Path, text: str) -> None:
 def make_fixture(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / (NAME + ".txt")).write_text(CONTENT, encoding="utf-8")
+    (folder / RAW_NAME).write_text(CONTENT, encoding="utf-8")
     (folder / (NAME + ".pdf")).write_bytes(_pdf(CONTENT))
     _docx(folder / (NAME + ".docx"), CONTENT)
     (folder / (NAME + ".zqxext")).write_bytes(b"x")
@@ -97,6 +108,60 @@ def _hit(text: str, tokens: tuple[str, ...]) -> bool:
     return any(t in text for t in tokens)
 
 
+def _wide(tokens: tuple[str, ...]) -> tuple[str, ...]:
+    """The tokens plus their utf-16-le and utf-16-be byte forms (ASCII, so latin-1 maps 1:1)."""
+    forms = []
+    for t in tokens:
+        forms += [
+            t,
+            t.encode("utf-16-le").decode("latin-1"),
+            t.encode("utf-16-be").decode("latin-1"),
+        ]
+    return tuple(forms)
+
+
+def _raw_controls(text: str) -> bool:
+    """True for a control (Cc, except newline and tab) or format (Cf) character."""
+    return any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text)
+
+
+def _env_pids(marker: str) -> list[int]:
+    """Pids whose environment holds the marker: /proc where it exists, else BSD `ps`."""
+    needle = f"{MARKER_VAR}={marker}"
+    hits: list[int] = []
+    if Path("/proc/self/environ").exists():
+        for entry in os.scandir("/proc"):
+            if not entry.name.isdigit():
+                continue
+            try:
+                raw = Path(entry.path, "environ").read_bytes()
+            except OSError:
+                continue
+            if needle.encode() in raw:
+                hits.append(int(entry.name))
+        return hits
+    out = subprocess.run(
+        ["ps", "ewwaxo", "pid=,command="], capture_output=True, timeout=60, check=True
+    ).stdout.decode("utf-8", "replace")
+    for line in out.splitlines():
+        if needle in line:
+            hits.append(int(line.split(None, 1)[0]))
+    return hits
+
+
+def _lingering(marker: str) -> list[int]:
+    """Processes still alive after the run (a short grace for the killed group); killed here."""
+    pids = _env_pids(marker)
+    deadline = time.monotonic() + 1.0
+    while pids and time.monotonic() < deadline:
+        time.sleep(0.1)
+        pids = _env_pids(marker)
+    for pid in pids:
+        with contextlib.suppress(OSError):
+            os.kill(pid, signal.SIGKILL)
+    return pids
+
+
 def _walk(root: Path):
     """Yield (posix relative path, absolute path, is_file) for everything below root."""
     for dirpath, dirnames, filenames in os.walk(root):
@@ -108,8 +173,11 @@ def _walk(root: Path):
 
 
 def _file_bytes(path: Path) -> bytes:
+    """File content; for a symlink its target text; nothing for anything else."""
     try:
-        if path.is_symlink() or not path.is_file():
+        if path.is_symlink():
+            return os.fsencode(os.readlink(path))
+        if not path.is_file():
             return b""
         return path.read_bytes()
     except OSError:
@@ -117,8 +185,9 @@ def _file_bytes(path: Path) -> bytes:
 
 
 def _exempt(rel: str) -> bool:
+    """Strictly inside `runs/<run>/private/`; the folder entry itself is not exempt."""
     parts = PurePosixPath(rel).parts
-    return len(parts) >= 3 and parts[0] == "runs" and parts[2] == "private"
+    return len(parts) >= 4 and parts[0] == "runs" and parts[2] == "private"
 
 
 def _scan(label: str, root: Path, *, private: bool, data_root: bool) -> list[tuple[str, str]]:
@@ -130,7 +199,7 @@ def _scan(label: str, root: Path, *, private: bool, data_root: bool) -> list[tup
             found.append(("name-in-path", shown))
         if _hit(low_rel, CONTENT_TOKENS):
             found.append(("content-in-path", shown))
-        if is_file:
+        if is_file or path.is_symlink():
             text = _low(_file_bytes(path))
             if private and not (data_root and _exempt(rel)) and _hit(text, NAME_TOKENS):
                 found.append(("name-in-file", shown))
@@ -177,6 +246,11 @@ def leak_violations(
 
     `fixture` is a template folder; `data` and `home` are scratch parents under which each
     command gets its own fresh data dir, HOME, TMPDIR, cwd and fixture copy (all scanned).
+
+    Remaining limits: writes to absolute paths outside the scanned dirs; encodings other than
+    utf-8, utf-16 and hex (base64, compression, rot13, split tokens); processes that outlive
+    the run but hide the marker (a detached child that replaces its environment, and on macOS
+    any system binary such as `/bin/sh`, whose environment `ps` withholds).
     """
     package = _import_package(package_dir, package_name)
     commands = cli.iter_commands(package)
@@ -196,7 +270,7 @@ def leak_violations(
             violations.append(f"sample-shape: {command.name} ({mode}) {p}")
         if problems:
             continue
-        env = child_env(
+        base_env = child_env(
             SRC,
             HOME=str(dirs["home"]),
             TMPDIR=str(dirs["tmp"]),
@@ -205,17 +279,23 @@ def leak_violations(
         )
         output = ""
         for argv in argvs:
+            marker = uuid4().hex
+            env = {**base_env, MARKER_VAR: marker}
             full = [sys.executable, "-c", BOOT, str(package_dir or ""), package_name or ""]
             full += (["--private-names"] if private else []) + argv
             rc, out, err = run_group(full, env=env, cwd=dirs["cwd"])
             output += out + "\n" + err + "\n"
             if rc != 0:
                 violations.append(f"sample-failed: {command.name} ({mode}) rc={rc}")
+            if _lingering(marker):
+                violations.append(f"lingering-process: {command.name} ({mode})")
         low_out = output.lower()
-        if private and _hit(low_out, NAME_TOKENS):
+        if private and _hit(low_out, _wide(NAME_TOKENS)):
             violations.append(f"name-in-output: {command.name} ({mode})")
-        if _hit(low_out, CONTENT_TOKENS):
+        if _hit(low_out, _wide(CONTENT_TOKENS)):
             violations.append(f"content-in-output: {command.name} ({mode})")
+        if not private and _raw_controls(output):
+            violations.append(f"raw-control-in-output: {command.name} ({mode})")
         found: list[tuple[str, str]] = []
         found += _scan("data", data_dir, private=private, data_root=True)
         found += _scan("home", dirs["home"], private=private, data_root=False)
