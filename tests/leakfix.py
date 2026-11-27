@@ -1,0 +1,236 @@
+"""Fixture builder and the subprocess leak witness for every registered command."""
+
+import importlib
+import os
+import shutil
+import sys
+import zipfile
+from pathlib import Path, PurePosixPath
+
+from subproc import SRC, child_env, run_group
+
+from tidyfold import cli
+
+NAME = "zq" + "kanarie" + "name"
+CONTENT = "zq" + "inhalt" + "schnipsel"
+
+NAME_TOKENS = ("kanarie", "zqxext", b"kanarie".hex())
+CONTENT_TOKENS = ("inhaltschnipsel", b"inhaltschnipsel".hex())
+
+BOOT = (
+    "import sys, importlib\n"
+    "if sys.argv[1]:\n"
+    "    sys.path.insert(0, sys.argv[1])\n"
+    "pkg = importlib.import_module(sys.argv[2]) if sys.argv[2] else None\n"
+    "from tidyfold import cli\n"
+    "cli.run(sys.argv[3:], pkg)\n"
+)
+
+
+def _pdf(text: str) -> bytes:
+    stream = f"BT /F1 12 Tf 72 720 Td ({text}) Tj ET".encode("ascii")
+    objs = [
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        (
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R "
+            b"/Resources << /Font << /F1 5 0 R >> >> >>"
+        ),
+        b"<< /Length %d >>\nstream\n" % len(stream) + stream + b"\nendstream",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+    ]
+    out = b"%PDF-1.4\n"
+    offsets = []
+    for i, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + obj + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n" % (len(objs) + 1) + b"0000000000 65535 f \n"
+    for off in offsets:
+        out += b"%010d 00000 n \n" % off
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return out
+
+
+def _docx(path: Path, text: str) -> None:
+    types = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+        '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+        '<Default Extension="xml" ContentType="application/xml"/>'
+        '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-'
+        'officedocument.wordprocessingml.document.main+xml"/></Types>'
+    )
+    rels = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+        '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+        'relationships/officeDocument" Target="word/document.xml"/></Relationships>'
+    )
+    doc = (
+        '<?xml version="1.0" encoding="UTF-8"?>'
+        '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">'
+        f"<w:body><w:p><w:r><w:t>{text}</w:t></w:r></w:p></w:body></w:document>"
+    )
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("[Content_Types].xml", types)
+        zf.writestr("_rels/.rels", rels)
+        zf.writestr("word/document.xml", doc)
+
+
+def make_fixture(folder: Path) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / (NAME + ".txt")).write_text(CONTENT, encoding="utf-8")
+    (folder / (NAME + ".pdf")).write_bytes(_pdf(CONTENT))
+    _docx(folder / (NAME + ".docx"), CONTENT)
+    (folder / (NAME + ".zqxext")).write_bytes(b"x")
+    inner = folder / (NAME + "-dir")
+    inner.mkdir()
+    (inner / "inner.txt").write_text(CONTENT, encoding="utf-8")
+
+
+def _low(raw: bytes) -> str:
+    return raw.decode("utf-8", "surrogateescape").lower()
+
+
+def _hit(text: str, tokens: tuple[str, ...]) -> bool:
+    return any(t in text for t in tokens)
+
+
+def _walk(root: Path):
+    """Yield (posix relative path, absolute path, is_file) for everything below root."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = Path(dirpath)
+        for n in dirnames:
+            yield (base / n).relative_to(root).as_posix(), base / n, False
+        for n in filenames:
+            yield (base / n).relative_to(root).as_posix(), base / n, True
+
+
+def _file_bytes(path: Path) -> bytes:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return b""
+        return path.read_bytes()
+    except OSError:
+        return b""
+
+
+def _exempt(rel: str) -> bool:
+    parts = PurePosixPath(rel).parts
+    return len(parts) >= 3 and parts[0] == "runs" and parts[2] == "private"
+
+
+def _scan(label: str, root: Path, *, private: bool, data_root: bool) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    for rel, path, is_file in _walk(root):
+        low_rel = rel.lower()
+        shown = f"{label}/{rel}"
+        if private and not (data_root and _exempt(rel)) and _hit(low_rel, NAME_TOKENS):
+            found.append(("name-in-path", shown))
+        if _hit(low_rel, CONTENT_TOKENS):
+            found.append(("content-in-path", shown))
+        if is_file:
+            text = _low(_file_bytes(path))
+            if private and not (data_root and _exempt(rel)) and _hit(text, NAME_TOKENS):
+                found.append(("name-in-file", shown))
+            if _hit(text, CONTENT_TOKENS):
+                found.append(("content-in-file", shown))
+    return found
+
+
+def _import_package(package_dir: Path | None, package_name: str | None):
+    if package_name is None:
+        return None
+    added = package_dir is not None and str(package_dir) not in sys.path
+    if added:
+        sys.path.insert(0, str(package_dir))
+    try:
+        importlib.invalidate_caches()
+        return importlib.import_module(package_name)
+    finally:
+        if added:
+            sys.path.remove(str(package_dir))
+
+
+def _shape_problems(command, argvs) -> list[str]:
+    if not argvs:
+        return ["sample is empty"]
+    problems = []
+    if any(not a or a[0] != command.name for a in argvs):
+        problems.append("argv must start with the command name")
+    if command.mutating and not any("--confirm" in a for a in argvs):
+        problems.append("mutating command needs one argv with --confirm")
+    return problems
+
+
+def leak_violations(
+    package_dir: Path | None,
+    package_name: str | None,
+    fixture: Path,
+    data: Path,
+    home: Path,
+    *,
+    private: bool,
+) -> tuple[int, list[str]]:
+    """Run every command's sample in a real subprocess; return (commands checked, violations).
+
+    `fixture` is a template folder; `data` and `home` are scratch parents under which each
+    command gets its own fresh data dir, HOME, TMPDIR, cwd and fixture copy (all scanned).
+    """
+    package = _import_package(package_dir, package_name)
+    commands = cli.iter_commands(package)
+    violations: list[str] = []
+    mode = "private" if private else "plain"
+    for command in commands:
+        work = home / command.name
+        dirs = {n: work / n for n in ("home", "tmp", "cwd", "target")}
+        for d in dirs.values():
+            d.mkdir(parents=True)
+        shutil.copytree(fixture, dirs["target"], dirs_exist_ok=True)
+        data_dir = data / command.name
+        data_dir.mkdir(parents=True)
+        argvs = command.sample(dirs["target"]) if command.sample is not None else []
+        problems = _shape_problems(command, argvs)
+        for p in problems:
+            violations.append(f"sample-shape: {command.name} ({mode}) {p}")
+        if problems:
+            continue
+        env = child_env(
+            SRC,
+            HOME=str(dirs["home"]),
+            TMPDIR=str(dirs["tmp"]),
+            TIDYFOLD_DATA_DIR=str(data_dir),
+            PYTHONDONTWRITEBYTECODE="1",
+        )
+        output = ""
+        for argv in argvs:
+            full = [sys.executable, "-c", BOOT, str(package_dir or ""), package_name or ""]
+            full += (["--private-names"] if private else []) + argv
+            rc, out, err = run_group(full, env=env, cwd=dirs["cwd"])
+            output += out + "\n" + err + "\n"
+            if rc != 0:
+                violations.append(f"sample-failed: {command.name} ({mode}) rc={rc}")
+        low_out = output.lower()
+        if private and _hit(low_out, NAME_TOKENS):
+            violations.append(f"name-in-output: {command.name} ({mode})")
+        if _hit(low_out, CONTENT_TOKENS):
+            violations.append(f"content-in-output: {command.name} ({mode})")
+        found: list[tuple[str, str]] = []
+        found += _scan("data", data_dir, private=private, data_root=True)
+        found += _scan("home", dirs["home"], private=private, data_root=False)
+        found += _scan("tmp", dirs["tmp"], private=private, data_root=False)
+        found += _scan("cwd", dirs["cwd"], private=private, data_root=False)
+        for rel, _path, _is_file in _walk(dirs["target"]):
+            if _hit(rel.lower(), CONTENT_TOKENS):
+                found.append(("content-in-path", f"target/{rel}"))
+        for kind, where in found:
+            violations.append(f"{kind}: {command.name} ({mode}) {where}")
+        if command.shows_names and not private:
+            seen = _hit(low_out, NAME_TOKENS[:1]) or any(
+                _hit(rel.lower(), NAME_TOKENS[:1]) or _hit(_low(_file_bytes(path)), NAME_TOKENS[:1])
+                for rel, path, _f in _walk(data_dir)
+            )
+            if not seen:
+                violations.append(f"sample-blind: {command.name} ({mode})")
+    return len(commands), violations
