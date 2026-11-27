@@ -16,7 +16,8 @@ import leakfix
 import pytest
 from leakfix import CONTENT, NAME, leak_violations, make_fixture
 
-from tidyfold import cli
+from tidyfold import cli, names
+from tidyfold.view import View
 
 ROOT = Path(__file__).resolve().parents[1]
 SRC_PKG = ROOT / "src" / "tidyfold"
@@ -190,6 +191,14 @@ CATCH_CASES = {
         'import sys\nsys.stdout.buffer.write(content.encode("utf-16-be"))',
         "content-in-output",
     ),
+    "utf16-file": (
+        'Path(os.environ["TMPDIR"], "t.bin").write_bytes(n.encode("utf-16"))',
+        "name-in-file",
+    ),
+    "utf16-be-content-file": (
+        'Path(os.environ["TMPDIR"], "c.bin").write_bytes(content.encode("utf-16-be"))',
+        "content-in-file",
+    ),
     "tmp-file": ('Path(os.environ["TMPDIR"], "t.txt").write_text(n)', "name-in-file"),
     "print-content": ("print(content)", "content-in-output"),
     "private-content": (
@@ -294,14 +303,42 @@ def test_witness_plain_mode_checks_controls_only_there(tmp_path, monkeypatch):
     assert v == []
 
 
-@pytest.mark.parametrize("char", ["\x1b", "\u202e", "\x07", "\r"])
+# the product rule: output may hold only what `names.safe_text` accepts, plus newline and tab.
+# safe_text refuses U+2028, U+2029 and U+00A0 (Z*), so they count as raw characters now.
+RAW_CHARS = {
+    "esc": "\x1b",
+    "bidi": "\u202e",
+    "bell": "\x07",
+    "cr": "\r",
+    "line-separator": "\u2028",
+    "paragraph-separator": "\u2029",
+    "no-break-space": "\u00a0",
+    "private-use": "\ue000",
+    "unassigned": "\u0378",
+    "lone-surrogate": b"\xff".decode("utf-8", "surrogateescape"),
+    "combining-only": "\u0301",
+}
+
+
+@pytest.mark.parametrize("char", sorted(RAW_CHARS))
 def test_raw_controls_flags(char):
-    assert leakfix._raw_controls("a" + char + "b")
+    assert leakfix._raw_controls("a" + RAW_CHARS[char] + "b")
 
 
-@pytest.mark.parametrize("text", ["plain\ttext\n", "\u00e4 \u00fc", "", "a\u2028b\u00a0c"])
+@pytest.mark.parametrize("char", sorted(RAW_CHARS))
+def test_raw_controls_agree_with_safe_text(char):
+    assert not names.safe_text(RAW_CHARS[char])
+
+
+@pytest.mark.parametrize(
+    "text", ["plain\ttext\n", "\u00e4 \u00fc", "", "a - b (c)", "\u2014 \u2026"]
+)
 def test_raw_controls_allows(text):
     assert not leakfix._raw_controls(text)
+
+
+def test_raw_controls_allows_escaped_hostile_name():
+    assert not leakfix._raw_controls(View(private=False).escape(leakfix.RAW_NAME))
 
 
 LINGER = (
@@ -646,6 +683,12 @@ def test_reveal_guard_skips_docstrings():
 def test_reveal_guard_skips_docstring_format_field():
     src = '"""Shows {0._map} and names.json."""\n\n\ndef f():\n    """{0._map}"""\n'
     assert reveal_violations(src, "x.py") == []
+
+
+def test_witness_limits_are_in_the_docstring():
+    assert leakfix.WITNESS_LIMITS
+    for line in leakfix.WITNESS_LIMITS:
+        assert line in leak_violations.__doc__
 
 
 def test_reveal_guard_limits_are_in_the_docstring():

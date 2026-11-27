@@ -8,14 +8,13 @@ import signal
 import subprocess
 import sys
 import time
-import unicodedata
 import zipfile
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
 from subproc import SRC, child_env, run_group
 
-from tidyfold import cli
+from tidyfold import cli, names
 
 NAME = "zq" + "kanarie" + "name"
 CONTENT = "zq" + "inhalt" + "schnipsel"
@@ -121,8 +120,8 @@ def _wide(tokens: tuple[str, ...]) -> tuple[str, ...]:
 
 
 def _raw_controls(text: str) -> bool:
-    """True for a control (Cc, except newline and tab) or format (Cf) character."""
-    return any(c not in "\n\t" and unicodedata.category(c) in ("Cc", "Cf") for c in text)
+    """True for any character the product rule (`names.safe_text`) refuses, except newline, tab."""
+    return any(c not in "\n\t" and not names.safe_text(c) for c in text)
 
 
 def _env_pids(marker: str) -> list[int]:
@@ -201,9 +200,9 @@ def _scan(label: str, root: Path, *, private: bool, data_root: bool) -> list[tup
             found.append(("content-in-path", shown))
         if is_file or path.is_symlink():
             text = _low(_file_bytes(path))
-            if private and not (data_root and _exempt(rel)) and _hit(text, NAME_TOKENS):
+            if private and not (data_root and _exempt(rel)) and _hit(text, _wide(NAME_TOKENS)):
                 found.append(("name-in-file", shown))
-            if _hit(text, CONTENT_TOKENS):
+            if _hit(text, _wide(CONTENT_TOKENS)):
                 found.append(("content-in-file", shown))
     return found
 
@@ -233,6 +232,20 @@ def _shape_problems(command, argvs) -> list[str]:
     return problems
 
 
+WITNESS_LIMITS = (
+    "writes to absolute paths outside the scanned dirs",
+    "encodings other than utf-8, utf-16 and hex",
+    "processes that outlive the run but hide the marker",
+    "direct stderr writers that bypass hooks",
+    "logging.basicConfig or own handlers",
+    "traceback.print_*, sys.__stderr__",
+    "inherited stderr of subprocesses and fork children",
+    "launchd or at jobs",
+    "extended attributes",
+    "pasteboard and syslog",
+)
+
+
 def leak_violations(
     package_dir: Path | None,
     package_name: str | None,
@@ -247,10 +260,17 @@ def leak_violations(
     `fixture` is a template folder; `data` and `home` are scratch parents under which each
     command gets its own fresh data dir, HOME, TMPDIR, cwd and fixture copy (all scanned).
 
-    Remaining limits: writes to absolute paths outside the scanned dirs; encodings other than
-    utf-8, utf-16 and hex (base64, compression, rot13, split tokens); processes that outlive
-    the run but hide the marker (a detached child that replaces its environment, and on macOS
-    any system binary such as `/bin/sh`, whose environment `ps` withholds).
+    Remaining limits (a witness samples; it cannot prove absence):
+    - writes to absolute paths outside the scanned dirs
+    - encodings other than utf-8, utf-16 and hex (base64, compression, rot13, split tokens)
+    - processes that outlive the run but hide the marker (a detached child that replaces its
+      environment, and on macOS any system binary such as `/bin/sh`, whose environment `ps`
+      withholds)
+    - direct stderr writers that bypass hooks: logging.basicConfig or own handlers,
+      traceback.print_*, sys.__stderr__, inherited stderr of subprocesses and fork children
+    - launchd or at jobs
+    - extended attributes
+    - pasteboard and syslog
     """
     package = _import_package(package_dir, package_name)
     commands = cli.iter_commands(package)
