@@ -174,6 +174,10 @@ CATCH_CASES = {
         'os.makedirs(root / "x", exist_ok=True)\nos.symlink(n, root / "x" / "ln")',
         "name-in-file",
     ),
+    "symlink-to-dir": (
+        'os.makedirs(root / "x" / n, exist_ok=True)\nos.symlink(n, root / "x" / "ln")',
+        {"name-in-file", "name-in-path"},
+    ),
     "utf16-output": ('import sys\nsys.stdout.buffer.write(n.encode("utf-16"))', "name-in-output"),
     "utf16-le-upper": (
         'import sys\nsys.stdout.buffer.write(n.upper().encode("utf-16-le"))',
@@ -201,7 +205,7 @@ def test_witness_catches(tmp_path, monkeypatch, case):
     pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
     n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
     assert n == 1
-    assert kinds(v) == {kind}, v
+    assert kinds(v) == ({kind} if isinstance(kind, str) else kind), v
 
 
 def test_witness_catches_content_in_target_path(tmp_path, monkeypatch):
@@ -432,6 +436,10 @@ CONTROLS = {
     "computed-getattr": 'def f(v):\n    return getattr(v, b"reveal".decode())\n',
     "bytes-const": 'KEY = b"reveal"\n',
     "bytes-names-json": 'KEY = b"x/names.json"\n',
+    "bytes-view-key": 'KEY = b"private/view-key"\n',
+    "reveal-import": "from tidyfold.view import reveal\n",
+    "relative-private-import": "from .view import _KEY_REL\n",
+    "relative-star-import": "from .view import *\n",
     "vars-call": "def f(v):\n    return vars(v)\n",
     "variable-getattr": "def f(v, n):\n    return getattr(v, n)\n",
     "variable-setattr": "def f(v, n):\n    setattr(v, n, 1)\n",

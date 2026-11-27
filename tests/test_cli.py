@@ -630,6 +630,27 @@ def test_run_hides_log_message(tmp_path, monkeypatch, flags):
     assert out == ""
 
 
+BROKEN_HANDLER_CMD = one_command(
+    "class Broken:\n"
+    "    def write(self, text):\n"
+    "        raise OSError('zq' + 'kanarie')\n"
+    "    def flush(self):\n"
+    "        pass\n"
+    "log = logging.getLogger('y')\n"
+    "log.propagate = False\n"
+    "log.addHandler(logging.StreamHandler(Broken()))\n"
+    "log.error('zq' + 'kanarie')\n"
+    "return 0",
+    head="import logging",
+)
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_run_hides_logging_handler_errors(tmp_path, monkeypatch, flags):
+    rc, out, err = run_alpha(tmp_path, monkeypatch, BROKEN_HANDLER_CMD, flags)
+    assert (rc, out, err) == (0, "", "")
+
+
 @pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
 def test_run_hides_atexit_warning(tmp_path, monkeypatch, flags):
     rc, _out, err = run_alpha(tmp_path, monkeypatch, ATEXIT_WARN_CMD, flags)
