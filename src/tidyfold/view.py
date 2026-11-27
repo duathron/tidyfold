@@ -96,6 +96,15 @@ class View:
     def store(self) -> tuple[Path, PurePosixPath] | None:
         return self._store
 
+    def __reduce__(self) -> object:
+        raise TypeError("View cannot be pickled or copied")
+
+    def __reduce_ex__(self, protocol: object) -> object:
+        raise TypeError("View cannot be pickled or copied")
+
+    def __getstate__(self) -> object:
+        raise TypeError("View cannot be pickled or copied")
+
     def escape(self, text: str) -> str:
         """Mode-independent; injective: backslash first, then each unsafe char as `\\u{hex}`."""
         doubled = text.replace("\\", "\\\\")

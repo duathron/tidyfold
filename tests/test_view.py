@@ -1,8 +1,10 @@
 """Tests for the view: what Claude sees of an entry name, and who gets the real name back."""
 
+import copy
 import hashlib
 import hmac
 import os
+import pickle
 import stat
 from pathlib import PurePosixPath
 
@@ -267,3 +269,25 @@ def test_init_store_private_is_a_file(tmp_path):
     (root / "runs" / "r3" / "private").write_text("x")
     with pytest.raises(ValueError, match="not a directory"):
         view.init_store(root, PurePosixPath("runs/r3"))
+
+
+@pytest.mark.parametrize(
+    "action",
+    [
+        lambda v: pickle.dumps(v),
+        lambda v: pickle.dumps(v, protocol=0),
+        lambda v: copy.copy(v),
+        lambda v: copy.deepcopy(v),
+        lambda v: v.__getstate__(),
+        lambda v: v.__reduce__(),
+        lambda v: v.__reduce_ex__(4),
+    ],
+    ids=["pickle", "pickle-0", "copy", "deepcopy", "getstate", "reduce", "reduce-ex"],
+)
+def test_view_refuses_pickle_and_copy(action):
+    v = View(private=True)
+    v.for_claude(NAME)
+    with pytest.raises(TypeError) as info:
+        action(v)
+    assert str(info.value) == "View cannot be pickled or copied"
+    assert NAME not in str(info.value)
