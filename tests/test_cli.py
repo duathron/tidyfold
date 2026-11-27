@@ -665,6 +665,20 @@ def test_run_hides_late_thread_warning(tmp_path, monkeypatch, flags):
     assert err == "tidyfold: warning (UserWarning)\n"
 
 
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+@pytest.mark.parametrize("ending", ["return 0", "raise SystemExit(3)"], ids=["return", "exit"])
+def test_run_hides_shutdown_resource_warning(tmp_path, monkeypatch, flags, ending):
+    leaked = tmp_path / ("zq" + "kanarie" + ".txt")
+    cmd = one_command(f'globals()["KEEP"] = open({str(leaked)!r}, "w")\n{ending}')
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": cmd})
+    env = child_env(tmp_path)
+    argv = [sys.executable, "-X", "dev", "-c", CALL_RUN_ARGV, pkg.__name__, *flags, "alpha"]
+    rc, out, err = run_group(argv, env=env)
+    assert rc == (0 if ending == "return 0" else 3)
+    assert leaked.exists()
+    assert "zq" + "kanarie" not in err + out
+
+
 def test_log_sink_uses_level_name_only():
     record = logging.LogRecord("x", 30, "f", 1, "zq" + "kanarie %s", ("a",), None)
     lines = []

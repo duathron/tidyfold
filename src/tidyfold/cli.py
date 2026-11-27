@@ -270,4 +270,9 @@ def main(argv: list[str] | None = None, package: ModuleType | None = None) -> in
 def run(argv: list[str] | None = None, package: ModuleType | None = None) -> NoReturn:
     """Process entry point: fixed-text hooks stay installed until the interpreter exits."""
     _install_hooks()
-    sys.exit(main(argv, package))
+    try:
+        code = main(argv, package)
+    finally:
+        # shutdown prints the path of a leaked open file, also when the command exits itself
+        warnings.simplefilter("ignore", ResourceWarning)
+    sys.exit(code)
