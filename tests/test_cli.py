@@ -2,8 +2,11 @@
 
 import fcntl
 import importlib
+import logging
 import os
+import sys
 import textwrap
+import threading
 import warnings
 from pathlib import Path
 from uuid import uuid4
@@ -567,3 +570,169 @@ def test_run_installs_hooks(tmp_path, monkeypatch):
     assert "tidyfold: internal error (ValueError)" in err
     assert "kanarie" not in err
     assert "Traceback" not in err
+
+
+# ------------------------------------------------------------------ process-lifetime sinks
+
+CALL_RUN_ARGV = (
+    "import sys, importlib\n"
+    "from tidyfold import cli\n"
+    "pkg = importlib.import_module(sys.argv[1])\n"
+    "cli.run(sys.argv[2:], pkg)\n"
+)
+
+MODES = [[], ["--private-names"]]
+MODE_IDS = ["plain", "private"]
+
+
+def one_command(body: str, head: str = "") -> str:
+    return f"""
+{head}
+
+def register(sub):
+    p = sub.add("alpha", mutating=False, help="x", sample=lambda d: [["alpha"]], shows_names=False)
+
+    def func(args):
+{textwrap.indent(textwrap.dedent(body), " " * 8)}
+
+    p.set_defaults(func=func)
+"""
+
+
+def run_alpha(tmp_path, monkeypatch, src, flags):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": src})
+    return run_python(CALL_RUN_ARGV, pkg.__name__, *flags, "alpha", env=child_env(tmp_path))
+
+
+LOGGING_CMD = one_command(
+    'logging.getLogger("x").error("zq" + "kanarie")\nreturn 0', head="import logging"
+)
+ATEXIT_WARN_CMD = one_command(
+    'atexit.register(lambda: warnings.warn("zq" + "kanarie"))\nreturn 0',
+    head="import atexit, warnings",
+)
+THREAD_WARN_CMD = one_command(
+    "def late():\n"
+    "    time.sleep(0.5)\n"
+    '    warnings.warn("zq" + "kanarie")\n'
+    "threading.Thread(target=late).start()\n"
+    "return 0",
+    head="import threading, time, warnings",
+)
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_run_hides_log_message(tmp_path, monkeypatch, flags):
+    rc, out, err = run_alpha(tmp_path, monkeypatch, LOGGING_CMD, flags)
+    assert rc == 0
+    assert err == "tidyfold: log message hidden (ERROR)\n"
+    assert out == ""
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_run_hides_atexit_warning(tmp_path, monkeypatch, flags):
+    rc, _out, err = run_alpha(tmp_path, monkeypatch, ATEXIT_WARN_CMD, flags)
+    assert rc == 0
+    assert err == "tidyfold: warning (UserWarning)\n"
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_run_hides_late_thread_warning(tmp_path, monkeypatch, flags):
+    rc, _out, err = run_alpha(tmp_path, monkeypatch, THREAD_WARN_CMD, flags)
+    assert rc == 0
+    assert err == "tidyfold: warning (UserWarning)\n"
+
+
+def test_log_sink_uses_level_name_only():
+    record = logging.LogRecord("x", 30, "f", 1, "zq" + "kanarie %s", ("a",), None)
+    lines = []
+    cli._say, saved = lines.append, cli._say
+    try:
+        cli._LogSink().handle(record)
+    finally:
+        cli._say = saved
+    assert lines == ["tidyfold: log message hidden (WARNING)\n"]
+
+
+def test_main_restores_process_sinks(env):
+    folder, build = env
+    pkg, _mod = build()
+    before = (
+        warnings.showwarning,
+        logging.lastResort,
+        logging.raiseExceptions,
+        sys.unraisablehook,
+        threading.excepthook,
+    )
+    assert main(["alpha", str(folder)], package=pkg) == 0
+    after = (
+        warnings.showwarning,
+        logging.lastResort,
+        logging.raiseExceptions,
+        sys.unraisablehook,
+        threading.excepthook,
+    )
+    assert after == before
+
+
+BAD_EXIT = {
+    "str": 'return "zq" + "kanarie"',
+    "list": 'return ["zq" + "kanarie"]',
+    "none": "return None",
+}
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+@pytest.mark.parametrize("case", sorted(BAD_EXIT))
+def test_bad_exit_value(tmp_path, monkeypatch, case, flags):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": one_command(BAD_EXIT[case])})
+    rc, out, err = run_python(CALL_RUN_ARGV, pkg.__name__, *flags, "alpha", env=child_env(tmp_path))
+    assert rc == 1
+    assert err == "tidyfold: internal error (bad exit value)\n"
+    assert out == ""
+
+
+def test_bool_exit_value_counts_as_int(tmp_path, monkeypatch, capsys):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": one_command("return True")})
+    assert main(["alpha"], package=pkg) is True
+    assert capsys.readouterr().err == ""
+
+
+def test_private_bad_target_fixed_text(env, tmp_path, capsys):
+    _folder, build = env
+    pkg, mod = build()
+    gone = tmp_path / ("zq" + "kanarie" + "-gone")
+    link = tmp_path / "ln"
+    link.symlink_to(gone)
+    assert main(["--private-names", "alpha", str(link), "--confirm"], package=pkg) == 2
+    assert capsys.readouterr().err == "tidyfold: target folder unusable\n"
+    assert mod.RECORDS == []
+
+
+def test_plain_bad_target_keeps_escaped_message(env, tmp_path, capsys):
+    _folder, build = env
+    pkg, _mod = build()
+    missing = tmp_path / "missing-dir"
+    assert main(["alpha", str(missing), "--confirm"], package=pkg) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("tidyfold: cannot use target folder ")
+    assert "missing-dir" in err
+
+
+def test_private_lock_error_fixed_text(env, capsys):
+    folder, build = env
+    pkg, mod = build()
+    st = os.stat(folder)
+    name = lock.lock_name((st.st_dev, st.st_ino))
+    (cli.data_dir() / name).symlink_to(folder)
+    assert main(["--private-names", "alpha", str(folder), "--confirm"], package=pkg) == 2
+    assert capsys.readouterr().err == "tidyfold: lock error\n"
+    assert mod.RECORDS == []
+
+
+def test_command_dest_is_public(env, tmp_path):
+    folder, build = env
+    pkg, _mod = build()
+    args = cli.build_parser(pkg).parse_args(["alpha", str(folder)])
+    assert args.tidyfold_command.name == "alpha"
+    assert not hasattr(args, "_command")

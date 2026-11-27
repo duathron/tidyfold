@@ -4,6 +4,7 @@ import argparse
 import contextlib
 import contextvars
 import importlib
+import logging
 import os
 import pkgutil
 import sys
@@ -61,7 +62,7 @@ class Registry:
         command = Command(name, self._module, mutating, sample, shows_names)
         self.commands.append(command)
         parser = self._sub.add_parser(name, help=help)
-        parser.set_defaults(_command=command)
+        parser.set_defaults(tidyfold_command=command)
         if mutating:
             parser.add_argument("target", type=Path, help="folder to change")
             parser.add_argument(
@@ -149,21 +150,43 @@ def _thread_hook(args) -> None:
     _say(f"tidyfold: internal error ({getattr(args.exc_type, '__name__', 'unknown')})\n")
 
 
+class _LogSink(logging.Handler):
+    """Process-lifetime `logging` sink: the level name only, never the message."""
+
+    def emit(self, record: logging.LogRecord) -> None:
+        _say(f"tidyfold: log message hidden ({record.levelname})\n")
+
+
 def _install_hooks() -> None:
     sys.unraisablehook = _unraisable
     threading.excepthook = _thread_hook
+    warnings.showwarning = _show_warning
+    logging.lastResort = _LogSink(logging.WARNING)
+    logging.raiseExceptions = False
 
 
 @contextlib.contextmanager
 def _fixed_output() -> Iterator[None]:
-    old = (sys.unraisablehook, threading.excepthook)
+    old = (
+        sys.unraisablehook,
+        threading.excepthook,
+        warnings.showwarning,
+        logging.lastResort,
+        logging.raiseExceptions,
+    )
     _install_hooks()
     try:
         with warnings.catch_warnings():
             warnings.showwarning = _show_warning
             yield
     finally:
-        sys.unraisablehook, threading.excepthook = old
+        (
+            sys.unraisablehook,
+            threading.excepthook,
+            warnings.showwarning,
+            logging.lastResort,
+            logging.raiseExceptions,
+        ) = old
 
 
 def _fail(args: argparse.Namespace, message: str, code: int) -> int:
@@ -172,11 +195,13 @@ def _fail(args: argparse.Namespace, message: str, code: int) -> int:
 
 
 def _execute(args: argparse.Namespace) -> int:
-    command = args._command
+    command = args.tidyfold_command
     if command.mutating:
         try:
             real, _key = lock.resolve(args.target)
         except lock.BadTarget as e:
+            if args.view.private:
+                return _fail(args, "target folder unusable", 2)
             return _fail(args, str(e), 2)
         args.target = Path(real)
     root = None
@@ -203,7 +228,11 @@ def _handled(args: argparse.Namespace) -> tuple[int, SystemExit | None]:
     """Run the command; every failure becomes a fixed-text line, never a message or traceback."""
     try:
         try:
-            return _execute(args), None
+            rc = _execute(args)
+            if not isinstance(rc, int):
+                _stderr("tidyfold: internal error (bad exit value)\n")
+                return 1, None
+            return rc, None
         except SystemExit as e:
             if e.code is None or isinstance(e.code, int):
                 return 0, e
