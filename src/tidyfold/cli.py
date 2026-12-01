@@ -177,7 +177,6 @@ def _fixed_output() -> Iterator[None]:
     _install_hooks()
     try:
         with warnings.catch_warnings():
-            warnings.showwarning = _show_warning
             yield
     finally:
         (
