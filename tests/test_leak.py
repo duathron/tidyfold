@@ -496,7 +496,14 @@ OWNERS = {"view.py", "apply.py", "undo.py", "report.py"}  # top-level files only
 
 FORMAT_PRIVATE = re.compile(r"\{[^}]*\._")
 
-GUARD_LIMITS = ("anything that the Rules paragraph does not name is not detected",)
+GUARD_LIMITS = (
+    "anything that the Rules paragraph does not name is not detected, for example:",
+    "strings built with %, str.join, str.format or bytes +",
+    "access through operator.attrgetter, inspect or dir",
+    "getattr, setattr or vars under another name or through the builtins module",
+    "class patterns in match statements, and f-string fields with a conversion or format spec",
+    "files in a private folder that are read by path without their two file names",
+)
 
 
 def _dunder(attr: str) -> bool:
@@ -542,17 +549,24 @@ def reveal_violations(source: str, rel: str) -> list[str]:
     Scope: a tripwire against ACCIDENTAL reach by in-repo code written in good faith. In one
     Python process nothing can be sealed against reflection, so deliberate reflection is out of
     scope; the gates of later parts review for it. Limits:
-    - anything that the Rules paragraph does not name is not detected
+    - anything that the Rules paragraph does not name is not detected, for example:
+    - strings built with %, str.join, str.format or bytes +
+    - access through operator.attrgetter, inspect or dir
+    - getattr, setattr or vars under another name or through the builtins module
+    - class patterns in match statements, and f-string fields with a conversion or format spec
+    - files in a private folder that are read by path without their two file names
 
-    Rules: the attributes `reveal` and `__dict__`; any attribute starting with `_` (other dunders
-    excepted) unless its receiver is the bare name `self` or `cls`; any call of a dunder attribute
-    except `super().__init__(...)`; calls to `vars`; `getattr`/`setattr` whose attribute argument
-    is not a str constant (after folding), or is a str constant that starts with `_`; str or bytes
-    constants equal to `reveal` or containing `names.json` or `view-key`; str constants holding a
-    format field that reaches a private attribute; imports of `reveal`, `*` or private names from
-    the view module. Before the str rules run, `+` of str constants and f-strings made only of
-    constants are folded into one string. Docstrings are skipped. One violation per source line
-    at most.
+    Rules: attribute expressions `x.reveal` and `x.__dict__`; any attribute expression whose name
+    starts with `_` (other dunders excepted) unless its receiver is the bare name `self` or `cls`;
+    any call whose function is a dunder attribute expression except `super().__init__(...)`; calls
+    through the bare name `vars`; a call through the bare name `getattr` or `setattr` unless it has
+    at least two positional arguments, neither of the first two is starred, and the second folds
+    to a str constant that does not start with `_`; str or bytes constants equal to `reveal` or
+    containing `names.json` or `view-key`; str constants holding a format field that reaches a
+    private attribute; imports of `reveal`, `*` or private names from the view module. Before the
+    str rules run, `+` of str constants and f-strings whose fields are constants without
+    conversion or format spec are folded into one string. Docstrings are skipped. One violation
+    per source line at most.
     """
     if rel in OWNERS:
         return []
@@ -577,8 +591,11 @@ def reveal_violations(source: str, rel: str) -> list[str]:
                 what = f"call {func.attr}"
             elif _bare(func, "vars"):
                 what = "call vars"
-            elif _bare(func, "getattr", "setattr") and len(node.args) >= 2:
-                folded = _fold(node.args[1])
+            elif _bare(func, "getattr", "setattr"):
+                lead = node.args[:2]
+                folded = None
+                if len(lead) == 2 and not any(isinstance(a, ast.Starred) for a in lead):
+                    folded = _fold(lead[1])
                 if folded is None or folded.startswith("_"):
                     what = f"call {func.id} with computed or private attribute"
         elif isinstance(node, ast.ImportFrom):
@@ -635,6 +652,10 @@ CONTROLS = {
     "vars-call": "def f(v):\n    return vars(v)\n",
     "variable-getattr": "def f(v, n):\n    return getattr(v, n)\n",
     "variable-setattr": "def f(v, n):\n    setattr(v, n, 1)\n",
+    "getattr-starred": "def f(a):\n    return getattr(*a)\n",
+    "setattr-starred": "def f(a):\n    setattr(*a)\n",
+    "getattr-starred-first": 'def f(a):\n    return getattr(*a, "name")\n',
+    "getattr-one-argument": "def f(v):\n    return getattr(v)\n",
     "private-const-getattr": 'def f(v):\n    return getattr(v, "_map")\n',
     "getattr-dunder-dict": 'def f(v):\n    return getattr(v, "__dict__")\n',
     "setattr-dunder-class": 'def f(v, X):\n    setattr(v, "__class__", X)\n',
@@ -684,6 +705,8 @@ def test_reveal_guard_planted_controls(tmp_path, case):
         "class A:\n    @classmethod\n    def f(cls):\n        return cls._x\n",
         "def f(x):\n    return x.__class__\n",
         'def f(v):\n    return getattr(v, "name")\n',
+        'def f(v):\n    return getattr(v, "name", None)\n',
+        'def f(v, d):\n    return getattr(v, "name", *d)\n',
         "class A(B):\n    def __init__(self, x):\n        super().__init__(x)\n",
         "class A(B):\n    def __init__(self, x):\n        super(A, self).__init__(x)\n",
         'K = "a" + "b"\n',
@@ -698,6 +721,8 @@ def test_reveal_guard_planted_controls(tmp_path, case):
         "cls",
         "other-dunder",
         "plain-getattr",
+        "getattr-default",
+        "getattr-starred-default",
         "super-init",
         "super-init-args",
         "folded-harmless",
@@ -1513,7 +1538,54 @@ def test_witness_limits_are_the_closed_world_statement():
 
 
 def test_guard_limits_are_the_closed_world_statement():
-    assert GUARD_LIMITS == ("anything that the Rules paragraph does not name is not detected",)
+    assert GUARD_LIMITS == (
+        "anything that the Rules paragraph does not name is not detected, for example:",
+        "strings built with %, str.join, str.format or bytes +",
+        "access through operator.attrgetter, inspect or dir",
+        "getattr, setattr or vars under another name or through the builtins module",
+        "class patterns in match statements, and f-string fields with a conversion or format spec",
+        "files in a private folder that are read by path without their two file names",
+    )
+    assert all(line in reveal_violations.__doc__ for line in GUARD_LIMITS)
+
+
+GUARD_LIMIT_EXAMPLES: dict[str, list[str]] = {
+    GUARD_LIMITS[1]: [
+        'K = "re%s" % "veal"\n',
+        'K = "".join(["re", "veal"])\n',
+        'K = "re{}".format("veal")\n',
+        'K = b"re" + b"veal"\n',
+    ],
+    GUARD_LIMITS[2]: [
+        'import operator\nG = operator.attrgetter("_map")\n',
+        "import inspect\n\n\ndef f(v):\n    return inspect.getmembers(v)\n",
+        "def f(v):\n    return dir(v)\n",
+    ],
+    GUARD_LIMITS[3]: [
+        "g = getattr\n\n\ndef f(v, n):\n    return g(v, n)\n",
+        "s = setattr\n\n\ndef f(v, n):\n    s(v, n, 1)\n",
+        "w = vars\n\n\ndef f(v):\n    return w(v)\n",
+        "import builtins\n\n\ndef f(v):\n    return builtins.vars(v)\n",
+        "import builtins\n\n\ndef f(v, n):\n    return builtins.getattr(v, n)\n",
+        "import builtins\n\n\ndef f(v, n):\n    builtins.setattr(v, n, 1)\n",
+    ],
+    GUARD_LIMITS[4]: [
+        "def f(v):\n    match v:\n        case View(_map=m):\n            return m\n",
+        "K = f\"view-{'key'!s}\"\n",
+        "K = f\"view-{'key':s}\"\n",
+    ],
+    GUARD_LIMITS[5]: [
+        'def f(run):\n    return [p.read_bytes() for p in (run / "private").iterdir()]\n',
+    ],
+}
+
+
+def test_guard_limit_examples_are_not_detected():
+    assert list(GUARD_LIMIT_EXAMPLES) == list(GUARD_LIMITS[1:])
+    for sources in GUARD_LIMIT_EXAMPLES.values():
+        for source in sources:
+            ast.parse(source)
+            assert reveal_violations(source, "x.py") == [], source
 
 
 # ------------------------------------------------------------------ rev 7: helper pins
