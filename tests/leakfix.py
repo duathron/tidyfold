@@ -124,12 +124,12 @@ def _raw_controls(text: str) -> bool:
     return any(c not in "\n\t" and not names.safe_text(c) for c in text)
 
 
-def _env_pids(marker: str) -> list[int]:
+def _env_pids(marker: str, proc: Path = Path("/proc")) -> list[int]:
     """Pids whose environment holds the marker: /proc where it exists, else BSD `ps`."""
     needle = f"{MARKER_VAR}={marker}"
     hits: list[int] = []
-    if Path("/proc/self/environ").exists():
-        for entry in os.scandir("/proc"):
+    if (proc / "self" / "environ").exists():
+        for entry in os.scandir(proc):
             if not entry.name.isdigit():
                 continue
             try:

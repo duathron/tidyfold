@@ -429,6 +429,54 @@ def test_env_pids_finds_a_marked_child(tmp_path):
         child.wait()
 
 
+def no_kill(monkeypatch):
+    def fail(pid, sig):
+        pytest.fail("os.kill must not be called")
+
+    monkeypatch.setattr(leakfix.os, "kill", fail)
+
+
+def test_env_pids_proc_branch_lists_only_readable_numeric_hits(monkeypatch, tmp_path):
+    no_kill(monkeypatch)
+    marker = uuid4().hex
+    entry = f"{leakfix.MARKER_VAR}={marker}".encode()
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self" / "environ").write_bytes(entry + b"\0")
+    (tmp_path / "100").mkdir()
+    (tmp_path / "100" / "environ").write_bytes(b"A=1\0" + entry + b"\0B=2\0")
+    (tmp_path / "101").mkdir()
+    assert leakfix._env_pids(marker, proc=tmp_path) == [100]
+
+
+def test_env_pids_proc_branch_without_marker_is_empty(monkeypatch, tmp_path):
+    no_kill(monkeypatch)
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self" / "environ").write_bytes(b"A=1\0")
+    (tmp_path / "100").mkdir()
+    (tmp_path / "100" / "environ").write_bytes(b"B=2\0")
+    assert leakfix._env_pids(uuid4().hex, proc=tmp_path) == []
+
+
+def test_env_pids_without_proc_self_environ_takes_the_ps_branch(monkeypatch, tmp_path):
+    no_kill(monkeypatch)
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(
+            stdout=b"4242 cmd TIDYFOLD_WITNESS=mk1 X=1\n4243 cmd TIDYFOLD_WITNESS=other\n"
+        )
+
+    monkeypatch.setattr(leakfix.subprocess, "run", run)
+    assert leakfix._env_pids("mk1", proc=tmp_path) == [4242]
+    assert calls == [
+        (
+            ["ps", "ewwaxo", "pid=,command="],
+            {"capture_output": True, "timeout": 60, "check": True},
+        )
+    ]
+
+
 def test_witness_orderly_child_is_not_lingering(tmp_path, monkeypatch):
     body = 'import sys\nsubprocess.run([sys.executable, "-c", "pass"])'
     pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
