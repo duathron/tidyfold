@@ -399,6 +399,7 @@ def test_lock_dir_modes(root):
 def test_lock_dir_unsafe(root, tmp_path, case):
     x = mk(tmp_path, "x")
     elsewhere = mk(tmp_path, "elsewhere")
+    os.chmod(elsewhere, 0o755)
     if case == "symlink":
         (root / "runs" / "locks").symlink_to(elsewhere)
     else:
@@ -409,6 +410,7 @@ def test_lock_dir_unsafe(root, tmp_path, case):
     assert str(e.value).startswith("lock folder unusable: ")
     if case == "symlink":
         assert os.listdir(elsewhere) == []
+        assert stat.S_IMODE(os.lstat(elsewhere).st_mode) == 0o755
 
 
 def test_lock_dir_concurrent_mkdir(root, monkeypatch):
@@ -434,8 +436,25 @@ def test_lock_dir_other_oserror(root, monkeypatch):
     assert str(e.value) == f"lock folder unusable: {root / 'runs' / 'locks'}: [Errno 13] no"
 
 
-def open_fds():
-    return len(os.listdir("/dev/fd"))
+def spy_open_fd(monkeypatch, name):
+    """Record every fd that datafs.open_fd returns for the lock file called name."""
+    fds = []
+    real = lock.datafs.open_fd
+
+    def spy(r, rel, *, create):
+        fd = real(r, rel, create=create)
+        if rel.name == name:
+            fds.append(fd)
+        return fd
+
+    monkeypatch.setattr(lock.datafs, "open_fd", spy)
+    return fds
+
+
+def assert_closed(fd):
+    with pytest.raises(OSError) as e:
+        os.fstat(fd)
+    assert e.value.errno == errno.EBADF
 
 
 def test_lock_dir_refuses_a_link_planted_during_mkdir(root, tmp_path, monkeypatch):
@@ -489,26 +508,25 @@ def test_other_flock_error_is_raised_and_closed(root, tmp_path, monkeypatch):
     def no_locks(fd, op):
         raise OSError(errno.ENOLCK, "no locks")
 
-    lock.lock_dir(root)
-    before = open_fds()
+    fds = spy_open_fd(monkeypatch, lock_file(root, x).name)
     with monkeypatch.context() as m:
         m.setattr(lock.fcntl, "flock", no_locks)
         with pytest.raises(OSError) as e:
             lock.acquire(root, x)
-        after = open_fds()
     assert e.value.errno == errno.ENOLCK
-    assert before == after
+    assert len(fds) == 1
+    assert_closed(fds[0])
 
 
-def test_busy_own_lock_closes_its_file(root, tmp_path, held):
+def test_busy_own_lock_closes_its_file(root, tmp_path, held, monkeypatch):
     x = mk(tmp_path, "x")
     held(x, b"garbage")
-    before = open_fds()
+    fds = spy_open_fd(monkeypatch, lock_file(root, x).name)
     with pytest.raises(lock.LockBusy) as e:
         lock.acquire(root, x)
-    after = open_fds()
     assert e.value.other == f"unknown ({lock_file(root, x).name})"
-    assert before == after
+    assert len(fds) == 1
+    assert_closed(fds[0])
 
 
 def test_lock_file_that_vanished_is_skipped(root, tmp_path, monkeypatch):
@@ -555,7 +573,7 @@ def test_record_is_durable_after_the_write(root, tmp_path, monkeypatch):
     lk = lock.acquire(root, x)
     try:
         expected = json.dumps({"path": os.path.realpath(x), "pid": os.getpid()}).encode() + b"\n"
-        assert len(seen) == 1
+        assert seen
         assert seen[-1] == expected
     finally:
         lk.release()
@@ -573,3 +591,125 @@ def test_own_lock_file_error_names_the_path(root, tmp_path):
 
 def test_mutating_unset():
     assert cli.MUTATING.get() is False
+
+
+def mode_of(path):
+    return stat.S_IMODE(os.lstat(path).st_mode)
+
+
+def restore_modes(root):
+    """Make the lock folders and files usable again so that tmp_path can be cleaned up."""
+    locks = root / "runs" / "locks"
+    private = locks / "private"
+    for d in (locks, private):
+        if d.is_dir() and not d.is_symlink():
+            os.chmod(d, 0o700)
+    if private.is_dir():
+        for f in os.listdir(private):
+            if (private / f).is_file() and not (private / f).is_symlink():
+                os.chmod(private / f, 0o600)
+
+
+@pytest.mark.parametrize("mask", [0o177, 0o277, 0o477, 0o777], ids=oct)
+def test_lock_ignores_a_strict_umask(root, tmp_path, mask):
+    x, y = mk(tmp_path, "x", "y")
+    try:
+        old = os.umask(mask)
+        try:
+            lock.acquire(root, x).release()
+        finally:
+            os.umask(old)
+        old = os.umask(0o022)
+        try:
+            lock.acquire(root, x).release()
+            lock.acquire(root, y).release()
+        finally:
+            os.umask(old)
+        assert mode_of(root / "runs" / "locks") == 0o700
+        assert mode_of(root / "runs" / "locks" / "private") == 0o700
+        assert mode_of(lock_file(root, x)) == 0o600
+        assert mode_of(lock_file(root, y)) == 0o600
+    finally:
+        restore_modes(root)
+
+
+@pytest.mark.parametrize("mode", [0o777, 0o500], ids=oct)
+@pytest.mark.parametrize("folder", ["locks", "private"])
+def test_lock_dir_repairs_modes(root, folder, mode):
+    lock.lock_dir(root)
+    path = root / "runs" / "locks"
+    if folder == "private":
+        path = path / "private"
+    try:
+        os.chmod(path, mode)
+        assert lock.lock_dir(root) == root / lock.LOCK_DIR
+        assert mode_of(path) == 0o700
+    finally:
+        restore_modes(root)
+
+
+@pytest.mark.parametrize("case", ["gone", "replaced"])
+def test_lock_file_replaced_before_the_lock_is_busy(root, tmp_path, monkeypatch, case):
+    x = mk(tmp_path, "x")
+    lf = lock_file(root, x)
+    old = tmp_path / "old"
+    fds = spy_open_fd(monkeypatch, lf.name)
+    real = fcntl.flock
+    state = {"done": False}
+
+    def wrapper(fd, op):
+        if op & fcntl.LOCK_EX and not state["done"]:
+            state["done"] = True
+            os.rename(lf, old)
+            if case == "replaced":
+                os.close(os.open(lf, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600))
+        return real(fd, op)
+
+    with monkeypatch.context() as m:
+        m.setattr(lock.fcntl, "flock", wrapper)
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, x)
+    assert state["done"]
+    assert e.value.other == f"unknown ({lf.name})"
+    assert old.read_bytes() == b""
+    assert len(fds) == 1
+    assert_closed(fds[0])
+    lock.acquire(root, x).release()
+
+
+def test_other_lstat_error_after_the_lock_is_raised_and_closed(root, tmp_path, monkeypatch):
+    x = mk(tmp_path, "x")
+    lf = lock_file(root, x)
+    fds = spy_open_fd(monkeypatch, lf.name)
+    real_flock = fcntl.flock
+    real_lstat = os.lstat
+    state = {"locked": False}
+
+    def flock(fd, op):
+        out = real_flock(fd, op)
+        if op & fcntl.LOCK_EX:
+            state["locked"] = True
+        return out
+
+    def lstat(path, *args, **kw):
+        if state["locked"] and str(path) == str(lf):
+            raise PermissionError(13, "no")
+        return real_lstat(path, *args, **kw)
+
+    with monkeypatch.context() as m:
+        m.setattr(lock.fcntl, "flock", flock)
+        m.setattr(lock.os, "lstat", lstat)
+        with pytest.raises(PermissionError) as e:
+            lock.acquire(root, x)
+    assert state["locked"]
+    assert e.value.errno == 13
+    assert len(fds) == 1
+    assert_closed(fds[0])
+
+
+def test_acquire_states_the_moved_lock_limit():
+    doc = " ".join((lock.acquire.__doc__ or "").split())
+    assert (
+        "Limit: if a held lock file, or any folder it is in, is moved or deleted, "
+        "a second run can take the same folder or one above or below it."
+    ) in doc

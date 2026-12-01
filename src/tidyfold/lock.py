@@ -60,6 +60,8 @@ def lock_dir(root: Path) -> Path:
                 st = os.lstat(path)
             if not stat.S_ISDIR(st.st_mode):
                 raise LockError(f"lock folder unusable: {path}")
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                os.chmod(path, 0o700)
     except OSError as e:
         raise LockError(f"lock folder unusable: {path}: {e}") from e
     return path
@@ -155,6 +157,11 @@ def _scan(root: Path, real: str, own_name: str) -> str | None:
 
 
 def acquire(root: Path, target: Path) -> Lock:
+    """Take the lock of target.
+
+    Limit: if a held lock file, or any folder it is in, is moved or deleted, a second run
+    can take the same folder or one above or below it.
+    """
     real, key = resolve(target)
     rel = lock_name(key)
     lock_dir(root)
@@ -163,6 +170,7 @@ def acquire(root: Path, target: Path) -> Lock:
     except (ValueError, OSError) as e:
         raise LockError(f"lock file unusable: {root / rel}: {e}") from e
     try:
+        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         try:
@@ -170,6 +178,17 @@ def acquire(root: Path, target: Path) -> Lock:
         finally:
             os.close(fd)
         raise LockBusy(other) from None
+    except BaseException:
+        os.close(fd)
+        raise
+    try:
+        st = os.fstat(fd)
+        try:
+            seen = os.lstat(root / rel)
+        except FileNotFoundError:
+            seen = None
+        if seen is None or (seen.st_dev, seen.st_ino) != (st.st_dev, st.st_ino):
+            raise LockBusy(f"unknown ({rel.name})")
     except BaseException:
         os.close(fd)
         raise
