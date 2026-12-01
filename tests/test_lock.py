@@ -1,3 +1,4 @@
+import errno
 import fcntl
 import json
 import os
@@ -430,6 +431,144 @@ def test_lock_dir_other_oserror(root, monkeypatch):
     with pytest.raises(lock.LockError) as e:
         lock.lock_dir(root)
     assert str(e.value).startswith("lock folder unusable: ")
+    assert str(e.value) == f"lock folder unusable: {root / 'runs' / 'locks'}: [Errno 13] no"
+
+
+def open_fds():
+    return len(os.listdir("/dev/fd"))
+
+
+def test_lock_dir_refuses_a_link_planted_during_mkdir(root, tmp_path, monkeypatch):
+    elsewhere = mk(tmp_path, "elsewhere")
+    locks = root / "runs" / "locks"
+    real = os.mkdir
+
+    def planting(path, *args, **kw):
+        if Path(path) == locks:
+            os.symlink(elsewhere, path)
+            raise FileExistsError(17, "exists")
+        return real(path, *args, **kw)
+
+    monkeypatch.setattr(lock.os, "mkdir", planting)
+    with pytest.raises(lock.LockError) as e:
+        lock.lock_dir(root)
+    assert str(e.value) == f"lock folder unusable: {locks}"
+    assert os.listdir(elsewhere) == []
+
+
+def test_holder_check_oserror_is_unknown(root, tmp_path, held, monkeypatch):
+    x, y = mk(tmp_path, "x", "y")
+    held(y, b"{}")
+
+    def denied(real, hkey):
+        raise PermissionError(13, "no")
+
+    monkeypatch.setattr(lock, "_inside_holder", denied)
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, x)
+    assert e.value.other == f"unknown ({lock_file(root, y).name})"
+    assert is_free(lock_file(root, x))
+
+
+def test_scan_releases_other_lock_files(root, tmp_path):
+    x, y = mk(tmp_path, "x", "y")
+    lock.acquire(root, y).release()
+    lx = lock.acquire(root, x)
+    ly = None
+    try:
+        ly = lock.acquire(root, y)
+    finally:
+        lx.release()
+        if ly is not None:
+            ly.release()
+
+
+def test_other_flock_error_is_raised_and_closed(root, tmp_path, monkeypatch):
+    x = mk(tmp_path, "x")
+
+    def no_locks(fd, op):
+        raise OSError(errno.ENOLCK, "no locks")
+
+    lock.lock_dir(root)
+    before = open_fds()
+    with monkeypatch.context() as m:
+        m.setattr(lock.fcntl, "flock", no_locks)
+        with pytest.raises(OSError) as e:
+            lock.acquire(root, x)
+        after = open_fds()
+    assert e.value.errno == errno.ENOLCK
+    assert before == after
+
+
+def test_busy_own_lock_closes_its_file(root, tmp_path, held):
+    x = mk(tmp_path, "x")
+    held(x, b"garbage")
+    before = open_fds()
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, x)
+    after = open_fds()
+    assert e.value.other == f"unknown ({lock_file(root, x).name})"
+    assert before == after
+
+
+def test_lock_file_that_vanished_is_skipped(root, tmp_path, monkeypatch):
+    x = mk(tmp_path, "x")
+    locks = root / lock.LOCK_DIR
+    real = os.listdir
+
+    def listing(path="."):
+        if Path(path) == locks:
+            return ["lock-1-2", *real(path)]
+        return real(path)
+
+    monkeypatch.setattr(lock.os, "listdir", listing)
+    lock.acquire(root, x).release()
+    assert not (root / lock.LOCK_DIR / "lock-1-2").exists()
+
+
+def test_shorter_record_replaces_a_longer_one(root, tmp_path):
+    long = mk(tmp_path, "a-rather-long-folder-name-" * 4)
+    lock.acquire(root, long).release()
+    short = tmp_path / "s"
+    os.rename(long, short)
+    lk = lock.acquire(root, short)
+    try:
+        expected = (
+            json.dumps({"path": os.path.realpath(short), "pid": os.getpid()}).encode() + b"\n"
+        )
+        assert lock_file(root, short).read_bytes() == expected
+    finally:
+        lk.release()
+
+
+def test_record_is_durable_after_the_write(root, tmp_path, monkeypatch):
+    x = mk(tmp_path, "x")
+    seen = []
+    real = lock.datafs.durable_fsync
+
+    def spy(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            seen.append(os.pread(fd, 4096, 0))
+        return real(fd)
+
+    monkeypatch.setattr(lock.datafs, "durable_fsync", spy)
+    lk = lock.acquire(root, x)
+    try:
+        expected = json.dumps({"path": os.path.realpath(x), "pid": os.getpid()}).encode() + b"\n"
+        assert len(seen) == 1
+        assert seen[-1] == expected
+    finally:
+        lk.release()
+
+
+def test_own_lock_file_error_names_the_path(root, tmp_path):
+    x = mk(tmp_path, "x")
+    target = tmp_path / "tgt"
+    target.write_text("t")
+    lock_file(root, x).symlink_to(target)
+    with pytest.raises(lock.LockError) as e:
+        lock.acquire(root, x)
+    assert str(e.value).startswith(f"lock file unusable: {lock_file(root, x)}: ")
 
 
 def test_mutating_unset():
