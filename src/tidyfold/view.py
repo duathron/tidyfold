@@ -108,9 +108,7 @@ class View:
     def escape(self, text: str) -> str:
         """Mode-independent; injective: backslash first, then each unsafe char as `\\u{hex}`."""
         doubled = text.replace("\\", "\\\\")
-        return "".join(
-            c if c == " " or names.safe_text(c) else f"\\u{{{ord(c):04x}}}" for c in doubled
-        )
+        return "".join(c if names.safe_text(c) else f"\\u{{{ord(c):04x}}}" for c in doubled)
 
     def for_claude(self, entry: str) -> str:
         """`entry` is the path relative to the target folder, POSIX form."""
