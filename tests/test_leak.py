@@ -457,26 +457,6 @@ def test_env_pids_proc_branch_without_marker_is_empty(monkeypatch, tmp_path):
     assert leakfix._env_pids(uuid4().hex, proc=tmp_path) == []
 
 
-def test_env_pids_without_proc_self_environ_takes_the_ps_branch(monkeypatch, tmp_path):
-    no_kill(monkeypatch)
-    calls = []
-
-    def run(argv, **kwargs):
-        calls.append((argv, kwargs))
-        return SimpleNamespace(
-            stdout=b"4242 cmd TIDYFOLD_WITNESS=mk1 X=1\n4243 cmd TIDYFOLD_WITNESS=other\n"
-        )
-
-    monkeypatch.setattr(leakfix.subprocess, "run", run)
-    assert leakfix._env_pids("mk1", proc=tmp_path) == [4242]
-    assert calls == [
-        (
-            ["ps", "ewwaxo", "pid=,command="],
-            {"capture_output": True, "timeout": 60, "check": True},
-        )
-    ]
-
-
 def test_witness_orderly_child_is_not_lingering(tmp_path, monkeypatch):
     body = 'import sys\nsubprocess.run([sys.executable, "-c", "pass"])'
     pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
@@ -1049,21 +1029,21 @@ def fake_ps(monkeypatch, stdout):
         calls.append((argv, kwargs))
         return SimpleNamespace(stdout=stdout)
 
-    monkeypatch.setattr(leakfix, "Path", lambda *a: SimpleNamespace(exists=lambda: False))
     monkeypatch.setattr(leakfix, "subprocess", SimpleNamespace(run=run))
     return calls
 
 
-def test_env_pids_reads_the_bsd_ps_listing(monkeypatch):
+def test_env_pids_reads_the_bsd_ps_listing(monkeypatch, tmp_path):
     listing = (
         b"  101 /bin/sh A=\xff TIDYFOLD_WITNESS=m1 B=2\n"
         b" 202 other TIDYFOLD_WITNESS=m2\n"
         b"30303 plain line\n"
     )
     calls = fake_ps(monkeypatch, listing)
-    assert leakfix._env_pids("m1") == [101]
-    assert leakfix._env_pids("m2") == [202]
-    assert leakfix._env_pids("m3") == []
+    assert leakfix._env_pids("m1", proc=tmp_path) == [101]
+    assert leakfix._env_pids("m2", proc=tmp_path) == [202]
+    assert leakfix._env_pids("m3", proc=tmp_path) == []
+    assert len(calls) == 3
     argv, kwargs = calls[0]
     assert argv == ["ps", "ewwaxo", "pid=,command="]
     assert kwargs == {"capture_output": True, "timeout": 60, "check": True}
