@@ -7,12 +7,13 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
+from typing import ClassVar
 
 from tidyfold.view import UserError
 
 
 class ConfigError(UserError):
-    pass
+    private_text: ClassVar[str] = "settings are not valid"
 
 
 @dataclass(frozen=True)

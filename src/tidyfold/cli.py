@@ -183,8 +183,10 @@ def _valid_exit(value: object) -> bool:
     return type(value) is int and 0 <= value <= 255
 
 
-def _fail(args: argparse.Namespace, message: str, code: int) -> int:
-    _stderr(f"tidyfold: {args.view.escape(message)}\n")
+def _fail(args: argparse.Namespace, text: str, private_text: str, code: int) -> int:
+    """The only place that decides what an error line shows: fixed text in private mode."""
+    shown = private_text if args.view.private else args.view.escape(text)
+    _stderr(f"tidyfold: {shown}\n")
     return code
 
 
@@ -194,27 +196,22 @@ def _execute(args: argparse.Namespace) -> int:
         try:
             real, _key = lock.resolve(args.target)
         except lock.BadTarget as e:
-            if args.view.private:
-                return _fail(args, "target folder unusable", 2)
-            return _fail(args, str(e), 2)
+            return _fail(args, str(e), "target folder unusable", 2)
         args.target = Path(real)
     root = None
     if command.mutating and args.confirm:
         try:
             root = data_dir()
         except paths.UnsafeDataRoot as e:
-            return _fail(args, f"data directory unusable: {e}", 2)
+            return _fail(args, f"data directory unusable: {e}", "data directory unusable", 2)
     with contextlib.ExitStack() as stack:
         try:
             args.lock = stack.enter_context(mutating(command, args, root))
         except lock.LockBusy as e:
-            if args.view.private:
-                return _fail(args, "folder is in use by another run", 3)
-            return _fail(args, f"folder is in use by another run: {e.other}", 3)
+            text = f"folder is in use by another run: {e.other}"
+            return _fail(args, text, "folder is in use by another run", 3)
         except lock.LockError as e:
-            if args.view.private:
-                return _fail(args, "lock error", 2)
-            return _fail(args, str(e), 2)
+            return _fail(args, str(e), "lock error", 2)
         return args.func(args)
 
 
@@ -236,7 +233,7 @@ def _handled(args: argparse.Namespace) -> tuple[int, SystemExit | None]:
             _stderr("tidyfold: interrupted\n")
             return 130, None
         except view.UserError as e:
-            return _fail(args, str(e), 2), None
+            return _fail(args, str(e), type(e).private_text, 2), None
         except Exception as e:  # noqa: BLE001 - fixed text only, by design
             _stderr(f"tidyfold: internal error ({type(e).__name__})\n")
             return 1, None

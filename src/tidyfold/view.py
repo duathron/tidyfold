@@ -13,6 +13,7 @@ import re
 import secrets
 import stat
 from pathlib import Path, PurePosixPath
+from typing import ClassVar
 
 from tidyfold import datafs, names
 
@@ -23,7 +24,12 @@ _NAMES_REL = "private/names.json"
 
 
 class UserError(ValueError):
-    """Author-fixed text for the user; never an entry name or file content."""
+    """Author-fixed text for the user; never an entry name or file content.
+
+    `private_text` is what private mode prints instead of the message; it is read from the class.
+    """
+
+    private_text: ClassVar[str] = "the command was refused"
 
 
 class PlaceholderCollision(ValueError):
@@ -96,6 +102,9 @@ class View:
     def store(self) -> tuple[Path, PurePosixPath] | None:
         return self._store
 
+    def __init_subclass__(cls, **kwargs: object) -> None:
+        raise TypeError("View cannot be subclassed")
+
     def __reduce__(self) -> object:
         raise TypeError("View cannot be pickled or copied")
 
@@ -106,7 +115,9 @@ class View:
         raise TypeError("View cannot be pickled or copied")
 
     def escape(self, text: str) -> str:
-        """Mode-independent; injective: backslash first, then each unsafe char as `\\u{hex}`."""
+        """Plain mode only; injective: backslash first, then each unsafe char as `\\u{hex}`."""
+        if self._private:
+            raise ValueError("escape is for plain mode")
         doubled = text.replace("\\", "\\\\")
         return "".join(c if names.safe_text(c) else f"\\u{{{ord(c):04x}}}" for c in doubled)
 

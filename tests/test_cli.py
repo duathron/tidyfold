@@ -18,7 +18,7 @@ import pytest
 from guards import subpackage_dirs
 from subproc import child_env, run_group, run_python
 
-from tidyfold import __version__, cli, lock, paths, view
+from tidyfold import __version__, cli, config, lock, paths, view
 from tidyfold.cli import MUTATING, Command, NotMutating, iter_commands, main, require_mutating
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -861,8 +861,15 @@ def test_handled_returns_zero_with_the_system_exit(monkeypatch):
     assert exc.code == 3
 
 
-@pytest.mark.parametrize("flags", [[], ["--private-names"]], ids=["plain", "private"])
-def test_unsafe_data_dir_text(env, monkeypatch, capsys, flags):
+@pytest.mark.parametrize(
+    ("flags", "expected"),
+    [
+        ([], "tidyfold: data directory unusable: not here\\u{0007}\n"),
+        (["--private-names"], "tidyfold: data directory unusable\n"),
+    ],
+    ids=["plain", "private"],
+)
+def test_unsafe_data_dir_text(env, monkeypatch, capsys, flags, expected):
     folder, build = env
     pkg, mod = build()
 
@@ -871,7 +878,7 @@ def test_unsafe_data_dir_text(env, monkeypatch, capsys, flags):
 
     monkeypatch.setattr(cli, "data_dir", unsafe)
     assert main([*flags, "alpha", str(folder), "--confirm"], package=pkg) == 2
-    assert capsys.readouterr().err == "tidyfold: data directory unusable: not here\\u{0007}\n"
+    assert capsys.readouterr().err == expected
     assert mod.RECORDS == []
 
 
@@ -1150,3 +1157,78 @@ def test_exit_value_domain_system_exit_rejected(tmp_path, monkeypatch, value):
     rc, out, err = run_alpha_py(tmp_path, monkeypatch, route(f"raise SystemExit({value})"), [])
     assert (rc, out) == (1, "")
     assert err == "tidyfold: internal error (SystemExit)\n"
+
+
+# ------------------------------------------------------------------ fixed texts in private mode (rev 7)
+
+FAIL_KINDS = {
+    "target": ("target folder unusable", "cannot use target folder ", 2),
+    "datadir": ("data directory unusable", "data directory unusable: ", 2),
+    "busy": ("folder is in use by another run", "folder is in use by another run: ", 3),
+    "lock-error": ("lock error", "lock file unusable: ", 2),
+}
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+@pytest.mark.parametrize("kind", sorted(FAIL_KINDS))
+def test_private_fail_texts(env, tmp_path, monkeypatch, capsys, kind, flags):
+    folder, build = env
+    pkg, mod = build()
+    sub = folder / (KANARIE + "-dir")
+    sub.mkdir()
+    private_text, plain_prefix, code = FAIL_KINDS[kind]
+    target = sub
+    if kind == "target":
+        target = tmp_path / (KANARIE + "-gone")
+        (tmp_path / "ln").symlink_to(target)
+        target = tmp_path / "ln"
+    elif kind == "datadir":
+
+        def unsafe():
+            raise paths.UnsafeDataRoot(KANARIE)
+
+        monkeypatch.setattr(cli, "data_dir", unsafe)
+    elif kind == "lock-error":
+        st = os.stat(sub)
+        (cli.data_dir() / lock.lock_name((st.st_dev, st.st_ino))).symlink_to(sub)
+    argv = [*flags, "alpha", str(target), "--confirm"]
+    if kind == "busy":
+        with lock.acquire(cli.data_dir(), sub):
+            assert main(argv, package=pkg) == code
+    else:
+        assert main(argv, package=pkg) == code
+    err = capsys.readouterr().err
+    assert mod.RECORDS == []
+    if flags:
+        assert err == f"tidyfold: {private_text}\n"
+    else:
+        assert err.startswith(f"tidyfold: {plain_prefix}")
+        assert err.endswith("\n")
+        assert err.count("\n") == 1
+
+
+@pytest.mark.parametrize(
+    ("make", "private_text"),
+    [
+        (lambda: view.UserError(KANARIE), "the command was refused"),
+        (lambda: config.ConfigError(KANARIE), "settings are not valid"),
+    ],
+    ids=["user-error", "config-error"],
+)
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_user_error_private_text(env, capsys, make, private_text, flags):
+    folder, pkg = hook_raising(env, make)
+    assert main([*flags, "alpha", str(folder)], package=pkg) == 2
+    err = capsys.readouterr().err
+    assert err == (f"tidyfold: {private_text}\n" if flags else f"tidyfold: {KANARIE}\n")
+
+
+def test_private_text_is_read_from_the_class(env, capsys):
+    def make():
+        e = view.UserError(KANARIE)
+        e.private_text = KANARIE
+        return e
+
+    folder, pkg = hook_raising(env, make)
+    assert main(["--private-names", "alpha", str(folder)], package=pkg) == 2
+    assert capsys.readouterr().err == "tidyfold: the command was refused\n"

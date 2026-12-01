@@ -181,3 +181,7 @@ def test_hash_formula():
 
 def test_config_error_is_user_error():
     assert issubclass(ConfigError, view.UserError)
+
+
+def test_config_error_private_text():
+    assert ConfigError.private_text == "settings are not valid"

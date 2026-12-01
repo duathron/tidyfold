@@ -420,3 +420,24 @@ def test_entry_domain_text(bad):
     with pytest.raises(ValueError) as info:
         View(private=False).for_claude(bad)
     assert str(info.value) == "entry must be a relative path without empty, . or .. parts"
+
+
+# ------------------------------------------------------------------ rev 7: plain-only escape, final class
+
+
+def test_escape_refuses_private_mode():
+    with pytest.raises(ValueError) as info:
+        View(private=True).escape("x")
+    assert str(info.value) == "escape is for plain mode"
+    assert View(private=True).for_claude("x").startswith("entry-")
+    assert View(private=False).escape("x") == "x"
+
+
+def test_view_cannot_be_subclassed():
+    with pytest.raises(TypeError) as info:
+        type("V", (View,), {})
+    assert str(info.value) == "View cannot be subclassed"
+
+
+def test_user_error_private_text_default():
+    assert view.UserError.private_text == "the command was refused"
