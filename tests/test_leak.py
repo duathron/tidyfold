@@ -875,6 +875,20 @@ def test_private_folder_exemption_is_data_dir_only(tmp_path, monkeypatch, where,
     assert v == [f"name-in-file: alpha (private) {label}/runs/x/private/n.txt"]
 
 
+@pytest.mark.parametrize(
+    ("where", "label"),
+    [("target.parent", ""), ("target", "target/")],
+    ids=["beside", "target"],
+)
+def test_private_folder_exemption_does_not_apply_beside_or_in_the_target(
+    tmp_path, monkeypatch, where, label
+):
+    source = fake(PRIVATE_ELSEWHERE.format(where=where))
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, source)
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert v == [f"name-in-file: alpha (private) {label}runs/x/private/n.txt"]
+
+
 def test_witness_blind_check_needs_plain_mode_and_shows_names(tmp_path, monkeypatch):
     for body, shows, private in [
         ("pass", False, False),
