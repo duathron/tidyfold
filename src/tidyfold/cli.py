@@ -262,15 +262,14 @@ def run(argv: list[str] | None = None, package: ModuleType | None = None) -> NoR
     _wall_off_stderr()
     sys.unraisablehook = _unraisable
     threading.excepthook = _thread_hook
+    code: int | None = 1
     try:
-        code: int | None = main(argv, package)
+        code = main(argv, package)
     except SystemExit as e:
         if e.code is None or _valid_exit(e.code):
             code = e.code
         else:
             _say("tidyfold: internal error (SystemExit)\n")
-            code = 1
     except BaseException as e:  # noqa: BLE001 - fixed text only, by design
         _say(f"tidyfold: internal error ({type(e).__name__})\n")
-        code = 1
     sys.exit(code)
