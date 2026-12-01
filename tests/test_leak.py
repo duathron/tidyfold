@@ -11,6 +11,7 @@ import signal
 import sys
 import textwrap
 import time
+import unicodedata
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -1421,3 +1422,55 @@ def test_grandchild_keeps_the_lock_without_the_group_kill(tmp_path):
         assert not lock_is_free(lock, 0)
     finally:
         assert lock_is_free(lock, 10)
+
+
+# ------------------------------------------------------------------ rev 7: sweep survivors
+
+HOSTILE_CATEGORY = {
+    "esc": "Cc",
+    "bell": "Cc",
+    "cr": "Cc",
+    "newline": "Cc",
+    "tab": "Cc",
+    "bidi": "Cf",
+    "lri": "Cf",
+    "zwj": "Cf",
+    "line-separator": "Zl",
+    "paragraph-separator": "Zp",
+    "no-break-space": "Zs",
+    "private-use": "Co",
+    "unassigned": "Cn",
+    "lone-surrogate": "Cs",
+    "combining-only": "Mn",
+    "filler": "Lo",
+}
+
+
+def test_hostile_values_are_one_character_of_the_named_category():
+    assert set(HOSTILE_CATEGORY) == set(HOSTILE)
+    assert {k: (len(v), unicodedata.category(v)) for k, v in HOSTILE.items()} == {
+        k: (1, c) for k, c in HOSTILE_CATEGORY.items()
+    }
+    assert unicodedata.bidirectional(HOSTILE["bidi"]) == "RLO"
+
+
+def test_raw_names_returns_exactly_the_newline_and_tab_names(tmp_path):
+    nl, tab, esc = chr(10), chr(9), chr(27)
+    both = "alpha" + nl + "beta" + tab + "gamma.txt"
+    only_nl = "delta" + nl + "epsilon.txt"
+    with_esc = "zeta" + nl + esc + "eta.txt"
+    for name in (both, only_nl, with_esc, "theta.txt"):
+        (tmp_path / name).write_text("x")
+    assert sorted(leakfix._raw_names(tmp_path)) == sorted([both, only_nl])
+
+
+def test_lingering_accepts_pid_2_so_the_refused_range_ends_at_1(monkeypatch):
+    kills = []
+    with monkeypatch.context() as m:
+        m.setattr(leakfix, "_env_pids", lambda marker: [2])
+        m.setattr(leakfix.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+        m.setattr(leakfix.os, "getpid", lambda: 4243)
+        m.setattr(leakfix.os, "getppid", lambda: 4244)
+        result = leakfix._lingering("m")
+    assert result == [2]
+    assert kills == [(2, signal.SIGKILL)]

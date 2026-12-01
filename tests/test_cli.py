@@ -534,12 +534,6 @@ def register(sub):
     p.set_defaults(func=lambda args: 0)
 """
 
-CALL_MAIN = (
-    "import sys, importlib\n"
-    "from tidyfold import cli\n"
-    "pkg = importlib.import_module(sys.argv[1])\n"
-    "sys.exit(cli.main(['alpha'], pkg))\n"
-)
 CALL_RUN = (
     "import sys, importlib\n"
     "from tidyfold import cli\n"
@@ -1032,6 +1026,46 @@ def test_run_with_closed_stderr_still_fails_quietly(tmp_path, monkeypatch, flags
     src = route("raise ValueError(KAN)")
     rc, out, _err = run_through_sh(tmp_path, monkeypatch, src, "2>&-", flags)
     assert (rc, out) == (1, "")
+
+
+CHILD_INHERITS_FD2 = route(
+    "code = (\n"
+    "    'import os, sys\\n'\n"
+    "    'f = open(sys.argv[2], \"w\")\\n'\n"
+    "    'print(f.fileno() != 2)\\n'\n"
+    "    'try:\\n'\n"
+    "    '    os.write(2, sys.argv[1].encode())\\n'\n"
+    "    'except OSError:\\n'\n"
+    "    '    pass\\n'\n"
+    "    'f.close()\\n'\n"
+    ")\n"
+    'r = subprocess.run([sys.executable, "-c", code, KAN, "%TMP%/child.txt"],\n'
+    "                   stdout=subprocess.PIPE)\n"
+    "sys.stdout.write(r.stdout.decode())\n"
+    "return r.returncode",
+    "import subprocess, sys",
+)
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_child_gets_its_own_fd2_when_stderr_is_closed(tmp_path, monkeypatch, flags):
+    rc, out, _err = run_through_sh(tmp_path, monkeypatch, CHILD_INHERITS_FD2, "2>&-", flags)
+    assert (rc, out) == (0, "True\n")
+    assert (tmp_path / "child.txt").read_text() == ""
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_user_error_with_closed_stderr_exits_2(tmp_path, monkeypatch, flags):
+    src = route("raise view.UserError(KAN)", "from tidyfold import view")
+    rc, out, _err = run_through_sh(tmp_path, monkeypatch, src, "2>&-", flags)
+    assert (rc, out) == (2, "")
+
+
+def test_help_goes_to_stdout_through_run(tmp_path):
+    code = "from tidyfold import cli\ncli.run(['--help'])\n"
+    rc, out, err = run_python(code, env=child_env(tmp_path))
+    assert (rc, err) == (0, "")
+    assert out.startswith("usage: tidyfold ")
 
 
 STREAM_BODY = route(

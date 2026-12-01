@@ -112,8 +112,11 @@ def _docx(path: Path, text: str) -> None:
 
 
 def make_fixture(folder: Path) -> set[str]:
-    """Create the fixture; return the ids of the `HOSTILE` classes whose file was created."""
-    folder.mkdir(parents=True, exist_ok=True)
+    """Create the fixture; return the ids of the `HOSTILE` classes whose file was created.
+
+    `folder` must not exist yet.
+    """
+    folder.mkdir()
     (folder / (NAME + ".txt")).write_text(CONTENT, encoding="utf-8")
     (folder / RAW_NAME).write_text(CONTENT, encoding="utf-8")
     (folder / (NAME + ".pdf")).write_bytes(_pdf(CONTENT))
