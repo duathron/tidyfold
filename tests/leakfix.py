@@ -333,7 +333,7 @@ WITNESS_LIMITS = (
     ),
     (
         "process arguments, exit codes, extended attributes, system services and processes "
-        "that hide the marker are not checked"
+        "that hide the marker or do not show it yet (while starting a program) are not checked"
     ),
 )
 
@@ -358,7 +358,7 @@ def leak_violations(
     - names in target paths are not checked, because real names belong there
     - as many target files with the content of an original as there were originals with it are not checked for names or content
     - other encodings than utf-8, utf-16 and hex, compressed data, and split, wrapped, cut or altered tokens are not found
-    - process arguments, exit codes, extended attributes, system services and processes that hide the marker are not checked
+    - process arguments, exit codes, extended attributes, system services and processes that hide the marker or do not show it yet (while starting a program) are not checked
     anything else is not checked
     """
     package = _import_package(package_dir, package_name)

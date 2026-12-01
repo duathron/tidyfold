@@ -428,18 +428,20 @@ def test_env_pids_finds_a_marked_child(tmp_path):
     marker = uuid4().hex
     env = {**os.environ, leakfix.MARKER_VAR: marker}
     child = subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(5)"],
+        [sys.executable, "-c", "import time; print('ready', flush=True); time.sleep(5)"],
         env=env,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
     )
     try:
+        assert child.stdout.readline() == b"ready\n"
         assert leakfix._env_pids(marker) == [child.pid]
         assert leakfix._env_pids(uuid4().hex) == []
     finally:
         child.kill()
         child.wait()
+        child.stdout.close()
 
 
 def no_kill(monkeypatch):
@@ -1539,7 +1541,7 @@ WITNESS_LIMITS_NOW = (
     ),
     (
         "process arguments, exit codes, extended attributes, system services and processes "
-        "that hide the marker are not checked"
+        "that hide the marker or do not show it yet (while starting a program) are not checked"
     ),
 )
 
