@@ -633,7 +633,7 @@ def test_lock_ignores_a_strict_umask(root, tmp_path, mask):
         restore_modes(root)
 
 
-@pytest.mark.parametrize("mode", [0o777, 0o500], ids=oct)
+@pytest.mark.parametrize("mode", [0o777, 0o701, 0o500], ids=oct)
 @pytest.mark.parametrize("folder", ["locks", "private"])
 def test_lock_dir_repairs_modes(root, folder, mode):
     lock.lock_dir(root)
@@ -645,6 +645,25 @@ def test_lock_dir_repairs_modes(root, folder, mode):
         assert lock.lock_dir(root) == root / lock.LOCK_DIR
         assert mode_of(path) == 0o700
     finally:
+        restore_modes(root)
+
+
+def test_new_lock_folders_are_created_with_0700(root, monkeypatch):
+    assert (root / "runs").is_dir()
+    assert not (root / "runs" / "locks").exists()
+    old = os.umask(0)
+    try:
+        with monkeypatch.context() as m:
+
+            def no_chmod(*args, **kwargs):
+                pytest.fail("lock_dir must not need chmod for new folders")
+
+            m.setattr(lock.os, "chmod", no_chmod)
+            lock.lock_dir(root)
+        assert mode_of(root / "runs" / "locks") == 0o700
+        assert mode_of(root / "runs" / "locks" / "private") == 0o700
+    finally:
+        os.umask(old)
         restore_modes(root)
 
 
