@@ -388,6 +388,24 @@ def test_lingering_kills_what_stays(monkeypatch):
     assert 5 < len(calls) < 40
 
 
+def test_lingering_refuses_when_the_filter_matches_the_test_process(monkeypatch):
+    kills = []
+    monkeypatch.setattr(leakfix, "_env_pids", lambda marker: [4242, os.getpid()])
+    monkeypatch.setattr(leakfix.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    with pytest.raises(RuntimeError) as info:
+        leakfix._lingering("m")
+    assert str(info.value) == "process filter matched the test process itself"
+    assert kills == []
+
+
+def test_env_pids_never_lists_the_test_process(monkeypatch):
+    def fail(pid, sig):
+        pytest.fail("os.kill must not be called")
+
+    monkeypatch.setattr(leakfix.os, "kill", fail)
+    assert os.getpid() not in leakfix._env_pids(uuid4().hex)
+
+
 def test_env_pids_finds_a_marked_child(tmp_path):
     import subprocess
     import sys

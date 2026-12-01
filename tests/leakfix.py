@@ -155,6 +155,9 @@ def _lingering(marker: str) -> list[int]:
     while pids and time.monotonic() < deadline:
         time.sleep(0.1)
         pids = _env_pids(marker)
+    # the test process never carries the marker, so its own pid in the list proves a broken filter
+    if os.getpid() in pids:
+        raise RuntimeError("process filter matched the test process itself")
     for pid in pids:
         with contextlib.suppress(OSError):
             os.kill(pid, signal.SIGKILL)
