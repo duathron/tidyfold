@@ -11,6 +11,7 @@ import textwrap
 import threading
 import warnings
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
@@ -408,14 +409,6 @@ def test_keyboard_interrupt(env, capsys):
     assert capsys.readouterr().err == "tidyfold: interrupted\n"
 
 
-def test_warning_hides_message(env, capsys):
-    folder, build = env
-    pkg, mod = build()
-    mod.HOOK[0] = lambda args: warnings.warn(KANARIE)
-    assert main(["alpha", str(folder)], package=pkg) == 0
-    assert capsys.readouterr().err == "tidyfold: warning (UserWarning)\n"
-
-
 @pytest.fixture
 def save_spy(monkeypatch):
     calls = []
@@ -558,7 +551,7 @@ CALL_RUN = (
 @pytest.mark.parametrize("src", [UNRAISABLE, THREAD], ids=["unraisable", "thread"])
 def test_hooks_hide_message(tmp_path, monkeypatch, src):
     pkg = make_package(tmp_path, monkeypatch, {"alpha": src})
-    rc, _out, err = run_python(CALL_MAIN, pkg.__name__, env=child_env(tmp_path))
+    rc, _out, err = run_python(CALL_RUN, pkg.__name__, env=child_env(tmp_path))
     assert rc == 0
     assert "tidyfold: internal error (ValueError)" in err
     assert "kanarie" not in err
@@ -627,7 +620,7 @@ THREAD_WARN_CMD = one_command(
 def test_run_hides_log_message(tmp_path, monkeypatch, flags):
     rc, out, err = run_alpha(tmp_path, monkeypatch, LOGGING_CMD, flags)
     assert rc == 0
-    assert err == "tidyfold: log message hidden (ERROR)\n"
+    assert err == ""
     assert out == ""
 
 
@@ -656,14 +649,14 @@ def test_run_hides_logging_handler_errors(tmp_path, monkeypatch, flags):
 def test_run_hides_atexit_warning(tmp_path, monkeypatch, flags):
     rc, _out, err = run_alpha(tmp_path, monkeypatch, ATEXIT_WARN_CMD, flags)
     assert rc == 0
-    assert err == "tidyfold: warning (UserWarning)\n"
+    assert err == ""
 
 
 @pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
 def test_run_hides_late_thread_warning(tmp_path, monkeypatch, flags):
     rc, _out, err = run_alpha(tmp_path, monkeypatch, THREAD_WARN_CMD, flags)
     assert rc == 0
-    assert err == "tidyfold: warning (UserWarning)\n"
+    assert err == ""
 
 
 @pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
@@ -678,17 +671,6 @@ def test_run_hides_shutdown_resource_warning(tmp_path, monkeypatch, flags, endin
     assert rc == (0 if ending == "return 0" else 3)
     assert leaked.exists()
     assert "zq" + "kanarie" not in err + out
-
-
-def test_log_sink_uses_level_name_only():
-    record = logging.LogRecord("x", 30, "f", 1, "zq" + "kanarie %s", ("a",), None)
-    lines = []
-    cli._say, saved = lines.append, cli._say
-    try:
-        cli._LogSink().handle(record)
-    finally:
-        cli._say = saved
-    assert lines == ["tidyfold: log message hidden (WARNING)\n"]
 
 
 def test_main_restores_process_sinks(env, monkeypatch):
@@ -723,12 +705,6 @@ def test_bad_exit_value(tmp_path, monkeypatch, case, flags):
     assert rc == 1
     assert err == "tidyfold: internal error (bad exit value)\n"
     assert out == ""
-
-
-def test_bool_exit_value_counts_as_int(tmp_path, monkeypatch, capsys):
-    pkg = make_package(tmp_path, monkeypatch, {"alpha": one_command("return True")})
-    assert main(["alpha"], package=pkg) is True
-    assert capsys.readouterr().err == ""
 
 
 def test_private_bad_target_fixed_text(env, tmp_path, capsys):
@@ -906,3 +882,271 @@ def test_busy_plain_text(env, capsys):
         assert main(["alpha", str(folder), "--confirm"], package=pkg) == 3
     other = view.View(private=False).escape(os.path.realpath(folder))
     assert capsys.readouterr().err == f"tidyfold: folder is in use by another run: {other}\n"
+
+
+# ------------------------------------------------------------------ the stderr wall (rev 7)
+
+KAN_HEAD = 'KAN = "zq" + "kanarie"'
+
+
+def route(body: str, head: str = "") -> str:
+    return one_command(body, head=f"{KAN_HEAD}\n{head}")
+
+
+WALL_ROUTES = {
+    "logging-warning": route("logging.warning(KAN)\nreturn 0", "import logging"),
+    "logging-exception": route(
+        "try:\n    raise ValueError(KAN)\nexcept ValueError:\n    logging.exception(KAN)\nreturn 0",
+        "import logging",
+    ),
+    "basic-config": route(
+        'logging.basicConfig()\nlogging.getLogger("x").error(KAN)\nreturn 0', "import logging"
+    ),
+    "warnings-warn": route("warnings.warn(KAN)\nreturn 0", "import warnings"),
+    "atexit-warning": route(
+        "atexit.register(lambda: warnings.warn(KAN))\nreturn 0", "import atexit, warnings"
+    ),
+    "late-thread-warning": route(
+        "def late():\n    time.sleep(0.5)\n    warnings.warn(KAN)\n"
+        "threading.Thread(target=late).start()\nreturn 0",
+        "import threading, time, warnings",
+    ),
+    "dunder-stderr": route(
+        'sys.__stderr__.write(KAN + "\\n")\nsys.__stderr__.flush()\nreturn 0', "import sys"
+    ),
+    "traceback-print": route(
+        "try:\n    raise ValueError(KAN)\nexcept ValueError:\n    traceback.print_exc()\nreturn 0",
+        "import traceback",
+    ),
+    "os-write": route("os.write(2, KAN.encode())\nreturn 0", "import os"),
+    "child-stderr": route(
+        'subprocess.run(["/bin/sh", "-c", \'echo "$1" >&2\', "sh", KAN], check=True)\nreturn 0',
+        "import subprocess",
+    ),
+    "del-warning-at-shutdown": route(
+        "return 0",
+        "import warnings\n\n\nclass Boom:\n    def __del__(self):\n"
+        "        warnings.warn(KAN)\n\n\nKEEP = Boom()",
+    ),
+    "leaked-open-file": route('globals()["KEEP"] = open("%TMP%/" + KAN + ".txt", "w")\nreturn 0'),
+}
+
+
+def run_alpha_py(tmp_path, monkeypatch, src, flags, *, dev=False, python_flags=()):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": src.replace("%TMP%", str(tmp_path))})
+    argv = [sys.executable, *(["-X", "dev"] if dev else []), *python_flags]
+    argv += ["-c", CALL_RUN_ARGV, pkg.__name__, *flags, "alpha"]
+    return run_group(argv, env=child_env(tmp_path))
+
+
+@pytest.mark.parametrize("dev", [False, True], ids=["default", "dev"])
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+@pytest.mark.parametrize("name", sorted(WALL_ROUTES))
+def test_run_walls_stderr(tmp_path, monkeypatch, name, flags, dev):
+    rc, out, err = run_alpha_py(tmp_path, monkeypatch, WALL_ROUTES[name], flags, dev=dev)
+    assert (rc, err) == (0, "")
+    assert "kanarie" not in out
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_run_still_prints_own_lines(tmp_path, monkeypatch, flags):
+    src = route("raise ValueError(KAN)")
+    rc, out, err = run_alpha_py(tmp_path, monkeypatch, src, flags)
+    assert (rc, out) == (1, "")
+    assert err == "tidyfold: internal error (ValueError)\n"
+
+
+def test_stderr_writes_all_bytes(monkeypatch):
+    chunks = []
+
+    def short_write(fd, data):
+        assert fd == 99
+        part = bytes(data[:3])
+        chunks.append(part)
+        return len(part)
+
+    monkeypatch.setattr(cli, "_real_err", 99)
+    monkeypatch.setattr(cli, "os", SimpleNamespace(write=short_write))
+    for text in ["tidyfold: internal error (X)\n", "a" + chr(0xDCFF) + "b"]:
+        chunks.clear()
+        cli._stderr(text)
+        assert b"".join(chunks) == text.encode("utf-8", "backslashreplace")
+        assert len(chunks) > 1
+    calls = []
+    monkeypatch.setattr(cli, "_real_err", -1)
+    monkeypatch.setattr(cli, "os", SimpleNamespace(write=lambda fd, data: calls.append(fd)))
+    cli._stderr("tidyfold: x\n")
+    assert calls == []
+
+
+CHILD_COPY = route(
+    "code = \"import os, sys\\ntry:\\n    os.write(int(sys.argv[1]), b'x')\\n"
+    "except OSError as e:\\n    print('errno', e.errno)\\n\"\n"
+    "r = subprocess.run([sys.executable, '-c', code, str(cli._real_err)],\n"
+    "                   close_fds=False, capture_output=True)\n"
+    "sys.stdout.write(r.stdout.decode())\n"
+    "return 0",
+    "import subprocess, sys\nfrom tidyfold import cli",
+)
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_child_cannot_use_the_private_copy(tmp_path, monkeypatch, flags):
+    rc, out, err = run_alpha_py(tmp_path, monkeypatch, CHILD_COPY, flags)
+    assert (rc, out, err) == (0, "errno 9\n", "")
+
+
+def run_through_sh(tmp_path, monkeypatch, src, redirect, flags=()):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": src.replace("%TMP%", str(tmp_path))})
+    argv = ["/bin/sh", "-c", f'exec "$@" {redirect}', "sh", sys.executable]
+    argv += ["-c", CALL_RUN_ARGV, pkg.__name__, *flags, "alpha"]
+    return run_group(argv, env=child_env(tmp_path))
+
+
+CLOSED_STDERR_OK = route(
+    'f = open("%TMP%/out.txt", "w")\n'
+    "print(f.fileno() != 2)\n"
+    "os.write(2, KAN.encode())\n"
+    "f.close()\n"
+    "return 0",
+    "import os",
+)
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_run_with_closed_stderr(tmp_path, monkeypatch, flags):
+    rc, out, _err = run_through_sh(tmp_path, monkeypatch, CLOSED_STDERR_OK, "2>&-", flags)
+    assert (rc, out) == (0, "True\n")
+    assert (tmp_path / "out.txt").read_text() == ""
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_run_with_closed_stderr_still_fails_quietly(tmp_path, monkeypatch, flags):
+    src = route("raise ValueError(KAN)")
+    rc, out, _err = run_through_sh(tmp_path, monkeypatch, src, "2>&-", flags)
+    assert (rc, out) == (1, "")
+
+
+STREAM_BODY = route(
+    "def attempt(fd):\n"
+    "    try:\n"
+    "        os.write(fd, KAN.encode())\n"
+    "    except OSError as e:\n"
+    "        return e.errno\n"
+    "    return None\n"
+    "w1 = attempt(1)\n"
+    "w0 = attempt(0)\n"
+    "if w0 != errno.EBADF:\n"
+    "    return 7\n"
+    '_closed = os.environ.get("STDOUT_CLOSED") == "1"\n'
+    "if _closed and w1 != errno.EBADF:\n"
+    "    return 8\n"
+    "return 0 if cli._real_err >= 3 else 9",
+    "import errno, os\nfrom tidyfold import cli",
+)
+
+
+@pytest.mark.parametrize(
+    ("redirect", "stdout_closed"),
+    [("<&-", False), (">&- 0</dev/null", True), ("<&- >&-", True)],
+    ids=["stdin-closed", "stdout-closed", "both-closed"],
+)
+def test_private_copy_is_above_the_standard_streams(tmp_path, monkeypatch, redirect, stdout_closed):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": STREAM_BODY})
+    argv = ["/bin/sh", "-c", f'exec "$@" {redirect}', "sh", sys.executable]
+    argv += ["-c", CALL_RUN_ARGV, pkg.__name__, "alpha"]
+    env = child_env(tmp_path, STDOUT_CLOSED="1" if stdout_closed else "0")
+    rc, out, err = run_group(argv, env=env)
+    assert (rc, err) == (0, "")
+    if not stdout_closed:
+        assert out == "zq" + "kanarie"
+
+
+def one_module(source: str, tmp_path, monkeypatch, *flags):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": source})
+    return run_group(
+        [sys.executable, "-c", CALL_RUN_ARGV, pkg.__name__, *flags, "alpha"],
+        env=child_env(tmp_path),
+    )
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+def test_run_hides_registration_error(tmp_path, monkeypatch, flags):
+    src = KAN_HEAD + "\n\n\ndef register(sub):\n    raise RuntimeError(KAN)\n"
+    rc, out, err = one_module(src, tmp_path, monkeypatch, *flags)
+    assert (rc, out) == (1, "")
+    assert err == "tidyfold: internal error (RuntimeError)\n"
+
+
+REGISTER_EXIT = [("256", 1), ("True", 1), ("KAN", 1), ("3", 3), ("None", 0)]
+
+
+@pytest.mark.parametrize(("value", "code"), REGISTER_EXIT, ids=[v for v, _ in REGISTER_EXIT])
+def test_run_checks_registration_exit(tmp_path, monkeypatch, value, code):
+    src = f"{KAN_HEAD}\n\n\ndef register(sub):\n    raise SystemExit({value})\n"
+    rc, out, err = one_module(src, tmp_path, monkeypatch)
+    assert (rc, out) == (code, "")
+    assert err == ("tidyfold: internal error (SystemExit)\n" if code == 1 else "")
+
+
+FIXED_ARGPARSE = "tidyfold: invalid arguments (see tidyfold --help)\n"
+MUTATING_ALPHA = (
+    KAN_HEAD
+    + """
+
+
+def register(sub):
+    p = sub.add("alpha", mutating=True, help="x", sample=lambda d: [["alpha"]], shows_names=False)
+    p.set_defaults(func=lambda args: 0)
+"""
+)
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--zqkanarie" + chr(27), "alpha", "x"],
+        ["alpha", "x", "--zqkanarie" + chr(27)],
+        ["zqkanarie" + chr(27)],
+        ["alpha", "x", "--confirm=zqkanarie"],
+    ],
+    ids=["before-command", "after-command", "unknown-command", "subparser"],
+)
+def test_argparse_error_fixed_text(tmp_path, monkeypatch, flags, argv):
+    pkg = make_package(tmp_path, monkeypatch, {"alpha": MUTATING_ALPHA})
+    full = [sys.executable, "-c", CALL_RUN_ARGV, pkg.__name__, *flags, *argv]
+    rc, out, err = run_group(full, env=child_env(tmp_path))
+    assert (rc, out, err) == (2, "", FIXED_ARGPARSE)
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+@pytest.mark.parametrize(
+    "value", ["256", "-1", "True", "False", "'x'", "None"], ids=lambda v: v.strip("'")
+)
+def test_exit_value_domain_return_rejected(tmp_path, monkeypatch, flags, value):
+    src = route(f"return {value}")
+    rc, out, err = run_alpha_py(tmp_path, monkeypatch, src, flags)
+    assert (rc, out) == (1, "")
+    assert err == "tidyfold: internal error (bad exit value)\n"
+
+
+@pytest.mark.parametrize("value", ["0", "1", "255"])
+def test_exit_value_domain_return_passes(tmp_path, monkeypatch, value):
+    rc, out, err = run_alpha_py(tmp_path, monkeypatch, route(f"return {value}"), [])
+    assert (rc, out, err) == (int(value), "", "")
+
+
+@pytest.mark.parametrize(
+    ("value", "code"), [("0", 0), ("3", 3), ("255", 255), ("None", 0)], ids=lambda v: str(v)
+)
+def test_exit_value_domain_system_exit_passes(tmp_path, monkeypatch, value, code):
+    rc, out, err = run_alpha_py(tmp_path, monkeypatch, route(f"raise SystemExit({value})"), [])
+    assert (rc, out, err) == (code, "", "")
+
+
+@pytest.mark.parametrize("value", ["256", "-1", "True"])
+def test_exit_value_domain_system_exit_rejected(tmp_path, monkeypatch, value):
+    rc, out, err = run_alpha_py(tmp_path, monkeypatch, route(f"raise SystemExit({value})"), [])
+    assert (rc, out) == (1, "")
+    assert err == "tidyfold: internal error (SystemExit)\n"

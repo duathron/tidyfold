@@ -125,7 +125,7 @@ os.makedirs(root / "runs" / "x", exist_ok=True)
 
 CATCH_CASES = {
     "print-name": ("print(n)", "name-in-output"),
-    "fd-write": ("os.write(2, n.encode())", "name-in-output"),
+    "fd-write": ("os.write(1, n.encode())", "name-in-output"),
     "child-echo": ('subprocess.run(["echo", n])', "name-in-output"),
     "upper": ("print(n.upper())", "name-in-output"),
     "hex": ("print(n.encode().hex())", "name-in-output"),
@@ -272,6 +272,20 @@ PASS_CASES = {
     "logging": ('import logging\nlogging.getLogger("x").error(n)', True),
     "atexit-warning": ("import atexit\natexit.register(lambda: warnings.warn(n))", True),
     "plain-name": ("print(n)", False),
+    "fd2-write": ("os.write(2, n.encode())", True),
+    "child-stderr": (
+        'subprocess.run(["/bin/sh", "-c", \'echo "$1" >&2\', "sh", n])',
+        True,
+    ),
+    "logging-module-level": ("import logging\nlogging.warning(n)", True),
+    "dunder-stderr": ("import sys\nsys.__stderr__.write(n)\nsys.__stderr__.flush()", True),
+    "traceback-print": (
+        (
+            "import traceback\ntry:\n    raise ValueError(n)\nexcept ValueError:\n"
+            "    traceback.print_exc()"
+        ),
+        True,
+    ),
 }
 
 

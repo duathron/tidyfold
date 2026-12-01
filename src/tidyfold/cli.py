@@ -3,13 +3,12 @@
 import argparse
 import contextlib
 import contextvars
+import fcntl
 import importlib
-import logging
 import os
 import pkgutil
 import sys
 import threading
-import warnings
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -93,8 +92,16 @@ def iter_commands(package: ModuleType | None = None) -> list[Command]:
     return _register_all(package or tidyfold, scratch)
 
 
+class _Parser(argparse.ArgumentParser):
+    """Argument errors print one fixed line: the default message repeats the arguments."""
+
+    def error(self, message: str) -> NoReturn:
+        _say("tidyfold: invalid arguments (see tidyfold --help)\n")
+        raise SystemExit(2)
+
+
 def build_parser(package: ModuleType | None = None) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="tidyfold")
+    parser = _Parser(prog="tidyfold")
     parser.add_argument("--version", action="version", version=f"tidyfold {tidyfold.__version__}")
     parser.add_argument(
         "--private-names",
@@ -127,10 +134,32 @@ def mutating(
             MUTATING.reset(token)
 
 
+_real_err: int | None = None  # None: no wall (in-process `main`); -1: stderr was closed at start
+
+
+def _wall_off_stderr() -> None:
+    """Give fd 2 to nobody: only `_stderr` keeps a private, non-inheritable copy."""
+    global _real_err
+    try:
+        _real_err = fcntl.fcntl(2, fcntl.F_DUPFD_CLOEXEC, 3)  # never 0-2: those may be closed
+    except OSError:
+        _real_err = -1
+    null = os.open(os.devnull, os.O_WRONLY)
+    os.dup2(null, 2)
+    if null != 2:
+        os.close(null)
+    os.set_inheritable(2, True)
+
+
 def _stderr(text: str) -> None:
     """The only writer the error handler uses."""
-    sys.stderr.write(text)
-    sys.stderr.flush()
+    if _real_err is None:
+        sys.stderr.write(text)
+        sys.stderr.flush()
+        return
+    data = text.encode("utf-8", "backslashreplace")
+    while data and _real_err >= 0:
+        data = data[os.write(_real_err, data) :]
 
 
 def _say(text: str) -> None:
@@ -138,54 +167,20 @@ def _say(text: str) -> None:
         _stderr(text)
 
 
-def _show_warning(message, category, filename, lineno, file=None, line=None) -> None:
-    _say(f"tidyfold: warning ({category.__name__})\n")
+def _type_name(t: object) -> str:
+    return t.__name__ if isinstance(t, type) else "unknown"
 
 
 def _unraisable(unraisable) -> None:
-    _say(f"tidyfold: internal error ({getattr(unraisable.exc_type, '__name__', 'unknown')})\n")
+    _say(f"tidyfold: internal error ({_type_name(unraisable.exc_type)})\n")
 
 
 def _thread_hook(args) -> None:
-    _say(f"tidyfold: internal error ({getattr(args.exc_type, '__name__', 'unknown')})\n")
+    _say(f"tidyfold: internal error ({_type_name(args.exc_type)})\n")
 
 
-class _LogSink(logging.Handler):
-    """Process-lifetime `logging` sink: the level name only, never the message."""
-
-    def emit(self, record: logging.LogRecord) -> None:
-        _say(f"tidyfold: log message hidden ({record.levelname})\n")
-
-
-def _install_hooks() -> None:
-    sys.unraisablehook = _unraisable
-    threading.excepthook = _thread_hook
-    warnings.showwarning = _show_warning
-    logging.lastResort = _LogSink(logging.WARNING)
-    logging.raiseExceptions = False
-
-
-@contextlib.contextmanager
-def _fixed_output() -> Iterator[None]:
-    old = (
-        sys.unraisablehook,
-        threading.excepthook,
-        warnings.showwarning,
-        logging.lastResort,
-        logging.raiseExceptions,
-    )
-    _install_hooks()
-    try:
-        with warnings.catch_warnings():
-            yield
-    finally:
-        (
-            sys.unraisablehook,
-            threading.excepthook,
-            warnings.showwarning,
-            logging.lastResort,
-            logging.raiseExceptions,
-        ) = old
+def _valid_exit(value: object) -> bool:
+    return type(value) is int and 0 <= value <= 255
 
 
 def _fail(args: argparse.Namespace, message: str, code: int) -> int:
@@ -228,12 +223,12 @@ def _handled(args: argparse.Namespace) -> tuple[int, SystemExit | None]:
     try:
         try:
             rc = _execute(args)
-            if not isinstance(rc, int):
+            if not _valid_exit(rc):
                 _stderr("tidyfold: internal error (bad exit value)\n")
                 return 1, None
             return rc, None
         except SystemExit as e:
-            if e.code is None or isinstance(e.code, int):
+            if e.code is None or _valid_exit(e.code):
                 return 0, e
             _stderr("tidyfold: internal error (SystemExit)\n")
             return 1, None
@@ -253,25 +248,32 @@ def _handled(args: argparse.Namespace) -> tuple[int, SystemExit | None]:
 def main(argv: list[str] | None = None, package: ModuleType | None = None) -> int:
     args = build_parser(package).parse_args(sys.argv[1:] if argv is None else argv)
     args.view = view.View(private=args.private_names)
-    with _fixed_output():
-        rc, exit_exc = _handled(args)
-        try:
-            args.view.save()
-        except BaseException as e:  # noqa: BLE001 - save failure is reported, never raised
-            _say(f"tidyfold: could not save placeholders ({type(e).__name__})\n")
-            if exit_exc is None:
-                rc = 1
-        if exit_exc is not None:
-            raise exit_exc
-        return rc
+    rc, exit_exc = _handled(args)
+    try:
+        args.view.save()
+    except BaseException as e:  # noqa: BLE001 - save failure is reported, never raised
+        _say(f"tidyfold: could not save placeholders ({type(e).__name__})\n")
+        if exit_exc is None:
+            rc = 1
+    if exit_exc is not None:
+        raise exit_exc
+    return rc
 
 
 def run(argv: list[str] | None = None, package: ModuleType | None = None) -> NoReturn:
-    """Process entry point: fixed-text hooks stay installed until the interpreter exits."""
-    _install_hooks()
+    """Process entry point: stderr belongs to the fixed texts until the interpreter exits."""
+    _wall_off_stderr()
+    sys.unraisablehook = _unraisable
+    threading.excepthook = _thread_hook
     try:
-        code = main(argv, package)
-    finally:
-        # shutdown prints the path of a leaked open file, also when the command exits itself
-        warnings.simplefilter("ignore", ResourceWarning)
+        code: int | None = main(argv, package)
+    except SystemExit as e:
+        if e.code is None or _valid_exit(e.code):
+            code = e.code
+        else:
+            _say("tidyfold: internal error (SystemExit)\n")
+            code = 1
+    except BaseException as e:  # noqa: BLE001 - fixed text only, by design
+        _say(f"tidyfold: internal error ({type(e).__name__})\n")
+        code = 1
     sys.exit(code)
