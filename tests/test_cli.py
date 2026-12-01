@@ -155,7 +155,8 @@ def env(tmp_path, monkeypatch):
 
 
 def lock_files():
-    return [n for n in os.listdir(cli.data_dir() / "runs") if n.startswith("lock-")]
+    d = cli.data_dir() / "runs" / "locks" / "private"
+    return os.listdir(d) if d.exists() else []
 
 
 def probe_free(folder):
@@ -192,6 +193,7 @@ def test_confirm_locks_and_sets_mutating(env):
     assert seen == [False]
     assert MUTATING.get() is False
     assert probe_free(folder)
+    assert len(lock_files()) == 1
 
 
 @pytest.mark.parametrize("exc", [FileNotFoundError("x"), RuntimeError("x"), lock.LockBusy("x")])
@@ -280,6 +282,7 @@ def test_own_lock_symlink_returns_2(env, tmp_path, capsys):
     name = lock.lock_name((st.st_dev, st.st_ino))
     target = tmp_path / "tgt"
     target.write_text("t")
+    lock.lock_dir(cli.data_dir())
     (cli.data_dir() / name).symlink_to(target)
     assert main(["alpha", str(folder), "--confirm"], package=pkg) == 2
     assert name.name in capsys.readouterr().err
@@ -727,6 +730,7 @@ def test_private_lock_error_fixed_text(env, capsys):
     pkg, mod = build()
     st = os.stat(folder)
     name = lock.lock_name((st.st_dev, st.st_ino))
+    lock.lock_dir(cli.data_dir())
     (cli.data_dir() / name).symlink_to(folder)
     assert main(["--private-names", "alpha", str(folder), "--confirm"], package=pkg) == 2
     assert capsys.readouterr().err == "tidyfold: lock error\n"
@@ -1200,6 +1204,7 @@ FAIL_KINDS = {
     "datadir": ("data directory unusable", "data directory unusable: ", 2),
     "busy": ("folder is in use by another run", "folder is in use by another run: ", 3),
     "lock-error": ("lock error", "lock file unusable: ", 2),
+    "lock-dir": ("lock error", "lock folder unusable: ", 2),
 }
 
 
@@ -1224,7 +1229,10 @@ def test_private_fail_texts(env, tmp_path, monkeypatch, capsys, kind, flags):
         monkeypatch.setattr(cli, "data_dir", unsafe)
     elif kind == "lock-error":
         st = os.stat(sub)
+        lock.lock_dir(cli.data_dir())
         (cli.data_dir() / lock.lock_name((st.st_dev, st.st_ino))).symlink_to(sub)
+    elif kind == "lock-dir":
+        (cli.data_dir() / "runs" / "locks").symlink_to(sub)
     argv = [*flags, "alpha", str(target), "--confirm"]
     if kind == "busy":
         with lock.acquire(cli.data_dir(), sub):

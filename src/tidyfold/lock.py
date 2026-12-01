@@ -12,6 +12,7 @@ from tidyfold import datafs, paths
 
 _NAME = re.compile(r"lock-([0-9]+)-([0-9]+)")
 _MAX_RECORD = 65536
+LOCK_DIR = PurePosixPath("runs/locks/private")
 
 
 class BadTarget(Exception):
@@ -40,7 +41,28 @@ def resolve(target: Path) -> tuple[str, tuple[int, int]]:
 
 
 def lock_name(key: tuple[int, int]) -> PurePosixPath:
-    return PurePosixPath(f"runs/lock-{key[0]}-{key[1]}")
+    return LOCK_DIR / f"lock-{key[0]}-{key[1]}"
+
+
+def lock_dir(root: Path) -> Path:
+    """The lock folder under root, created if missing; LockError if any part is unsafe."""
+    path = root
+    try:
+        for part in ("runs", "locks", "private"):
+            path = path / part
+            try:
+                st = os.lstat(path)
+            except FileNotFoundError:
+                try:
+                    os.mkdir(path, 0o700)
+                except FileExistsError:
+                    pass
+                st = os.lstat(path)
+            if not stat.S_ISDIR(st.st_mode):
+                raise LockError(f"lock folder unusable: {path}")
+    except OSError as e:
+        raise LockError(f"lock folder unusable: {path}: {e}") from e
+    return path
 
 
 class Lock:
@@ -95,13 +117,13 @@ def _inside_holder(real: str, hkey: tuple[int, int]) -> bool:
 
 def _scan(root: Path, real: str, own_name: str) -> str | None:
     """Return the conflicting holder's description, or None."""
-    for name in os.listdir(root / "runs"):
+    for name in os.listdir(root / LOCK_DIR):
         m = _NAME.fullmatch(name)
         if m is None or name == own_name:
             continue
         unknown = f"unknown ({name})"
         try:
-            fd = datafs.open_fd(root, PurePosixPath("runs") / name, create=False)
+            fd = datafs.open_fd(root, LOCK_DIR / name, create=False)
         except FileNotFoundError:
             continue
         except (ValueError, OSError):
@@ -135,6 +157,7 @@ def _scan(root: Path, real: str, own_name: str) -> str | None:
 def acquire(root: Path, target: Path) -> Lock:
     real, key = resolve(target)
     rel = lock_name(key)
+    lock_dir(root)
     try:
         fd = datafs.open_fd(root, rel, create=True)
     except (ValueError, OSError) as e:

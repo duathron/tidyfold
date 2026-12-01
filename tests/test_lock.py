@@ -2,6 +2,7 @@ import fcntl
 import json
 import os
 import signal
+import stat
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
@@ -27,6 +28,7 @@ def held(root):
     def hold(folder: Path, content: bytes) -> Path:
         st = os.stat(folder)
         rel = lock.lock_name((st.st_dev, st.st_ino))
+        lock.lock_dir(root)
         fd = datafs.open_fd(root, rel, create=True)
         fds.append(fd)
         os.pwrite(fd, content, 0)
@@ -48,6 +50,7 @@ def mk(tmp_path, *names):
 
 
 def lock_file(root, folder):
+    lock.lock_dir(root)
     st = os.stat(folder)
     return root / lock.lock_name((st.st_dev, st.st_ino))
 
@@ -229,7 +232,7 @@ def test_own_open_oserror_is_lock_error(root, tmp_path, monkeypatch):
 @pytest.mark.parametrize("fname", ["lock-1-2\n", "lock-\u0661-\u0662"])
 def test_odd_names_ignored_by_scan(root, tmp_path, fname):
     x = mk(tmp_path, "x")
-    fd = os.open(root / "runs" / fname, os.O_RDWR | os.O_CREAT, 0o600)
+    fd = os.open(lock.lock_dir(root) / fname, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         lock.acquire(root, x).release()
@@ -289,7 +292,7 @@ def test_own_hard_link(root, tmp_path):
 
 def test_order_and_race(root, tmp_path, monkeypatch):
     x, y = mk(tmp_path, "x", "x/y")
-    runs = str(root / "runs")
+    runs = str(root / lock.LOCK_DIR)
     real = os.listdir
     state = {"calls": 0, "first": True, "nested": None}
 
@@ -360,7 +363,73 @@ def test_resolve(root, tmp_path):
 
 
 def test_lock_name():
-    assert lock.lock_name((3, 4)) == PurePosixPath("runs/lock-3-4")
+    assert lock.lock_name((3, 4)) == PurePosixPath("runs/locks/private/lock-3-4")
+
+
+def test_record_only_under_private(root, tmp_path):
+    x = mk(tmp_path, "x-zqdir")
+    lk = lock.acquire(root, x)
+    needle = os.path.realpath(x).encode()
+    hits = []
+    for dirpath, _dirs, files in os.walk(root):
+        for f in files:
+            full = Path(dirpath) / f
+            if needle in full.read_bytes():
+                hits.append(full.relative_to(root).as_posix())
+    assert hits
+    assert all(h.startswith("runs/locks/private/") for h in hits)
+    assert not [n for n in os.listdir(root / "runs") if n.startswith("lock-")]
+    lk.release()
+
+
+def test_lock_dir_modes(root):
+    old = os.umask(0o022)
+    try:
+        d = lock.lock_dir(root)
+        again = lock.lock_dir(root)
+    finally:
+        os.umask(old)
+    assert d == again == root / lock.LOCK_DIR
+    assert stat.S_IMODE(os.lstat(root / "runs" / "locks").st_mode) == 0o700
+    assert stat.S_IMODE(os.lstat(root / "runs" / "locks" / "private").st_mode) == 0o700
+
+
+@pytest.mark.parametrize("case", ["symlink", "file"])
+def test_lock_dir_unsafe(root, tmp_path, case):
+    x = mk(tmp_path, "x")
+    elsewhere = mk(tmp_path, "elsewhere")
+    if case == "symlink":
+        (root / "runs" / "locks").symlink_to(elsewhere)
+    else:
+        (root / "runs" / "locks").mkdir()
+        (root / "runs" / "locks" / "private").write_text("f")
+    with pytest.raises(lock.LockError) as e:
+        lock.acquire(root, x)
+    assert str(e.value).startswith("lock folder unusable: ")
+    if case == "symlink":
+        assert os.listdir(elsewhere) == []
+
+
+def test_lock_dir_concurrent_mkdir(root, monkeypatch):
+    real = os.mkdir
+
+    def racing(path, mode=0o777, **kw):
+        real(path, mode, **kw)
+        raise FileExistsError(17, "exists")
+
+    monkeypatch.setattr(lock.os, "mkdir", racing)
+    d = lock.lock_dir(root)
+    assert d.is_dir()
+
+
+def test_lock_dir_other_oserror(root, monkeypatch):
+    def denied(path, mode=0o777, **kw):
+        raise PermissionError(13, "no")
+
+    monkeypatch.setattr(lock.os, "mkdir", denied)
+    with pytest.raises(lock.LockError) as e:
+        lock.lock_dir(root)
+    assert str(e.value).startswith("lock folder unusable: ")
 
 
 def test_mutating_unset():
