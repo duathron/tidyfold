@@ -13,6 +13,7 @@ import textwrap
 import time
 import unicodedata
 import zipfile
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
@@ -913,42 +914,68 @@ def test_witness_without_a_package_runs_the_real_entry_point(tmp_path, monkeypat
 # ---- helpers of the witness
 
 
-def test_walk_marks_files_and_directories(tmp_path):
+def collect(root, skip=None):
+    return dict(leakfix._entries(root, skip))
+
+
+def test_entries_kinds(tmp_path):
     root = tmp_path / "tree"
     (root / "d").mkdir(parents=True)
-    (root / "d" / "f").write_text("x")
-    (root / "g").write_text("y")
-    assert sorted((rel, p.name, is_file) for rel, p, is_file in leakfix._walk(root)) == [
-        ("d", "d", False),
-        ("d/f", "f", True),
-        ("g", "g", True),
-    ]
-
-
-def test_file_bytes_cases(tmp_path):
-    (tmp_path / "f").write_bytes(b"abc")
-    (tmp_path / "d").mkdir()
-    (tmp_path / "ln").symlink_to("target-text")
-    assert leakfix._file_bytes(tmp_path / "f") == b"abc"
-    assert leakfix._file_bytes(tmp_path / "ln") == b"target-text"
-    assert leakfix._file_bytes(tmp_path / "d") == b""
-    assert leakfix._file_bytes(tmp_path / "missing") == b""
+    (root / "d" / "f").write_bytes(b"abc")
+    (root / "g").write_bytes(b"y")
+    (root / "dangling").symlink_to("nowhere-text")
+    (root / "ln").symlink_to(root / "d")
+    assert collect(root) == {
+        "d": b"",
+        "d/f": b"abc",
+        "g": b"y",
+        "dangling": b"nowhere-text",
+        "ln": os.fsencode(root / "d"),
+    }
+    assert collect(root, skip=root / "d") == {
+        "g": b"y",
+        "dangling": b"nowhere-text",
+        "ln": os.fsencode(root / "d"),
+    }
 
 
 @pytest.mark.timeout(20)
-def test_file_bytes_does_not_open_a_fifo(tmp_path):
-    os.mkfifo(tmp_path / "pipe")
-    assert leakfix._file_bytes(tmp_path / "pipe") == b""
+def test_entries_does_not_open_a_fifo(tmp_path):
+    root = tmp_path / "tree"
+    root.mkdir()
+    os.mkfifo(root / "pipe")
+    assert collect(root) == {"pipe": None}
 
 
-def test_file_bytes_unreadable_file_is_empty(tmp_path, monkeypatch):
-    (tmp_path / "f").write_bytes(b"abc")
+def test_entries_read_error(tmp_path, monkeypatch):
+    root = tmp_path / "tree"
+    root.mkdir()
+    (root / "f").write_bytes(b"abc")
 
     def refuse(self):
         raise PermissionError(13, "no")
 
     monkeypatch.setattr(Path, "read_bytes", refuse)
-    assert leakfix._file_bytes(tmp_path / "f") == b""
+    assert collect(root) == {"f": None}
+
+
+def test_entries_unlistable_folder(tmp_path, monkeypatch):
+    root = tmp_path / "tree"
+    (root / "ok").mkdir(parents=True)
+    (root / "ok" / "f").write_bytes(b"1")
+    (root / "bad").mkdir()
+    real = os.scandir
+
+    def fake_scandir(path):
+        if Path(path) == root / "bad":
+            raise PermissionError(13, "no")
+        return real(path)
+
+    monkeypatch.setattr(leakfix.os, "scandir", fake_scandir)
+    found = list(leakfix._entries(root))
+    assert len(found) == 4
+    assert set(found) == {("bad", None), ("bad", b""), ("ok", b""), ("ok/f", b"1")}
+    assert list(leakfix._entries(root / "missing")) == [(".", None)]
 
 
 IMPORT_SOURCE = "import sys\nSEEN = list(sys.path)\n"
@@ -1232,12 +1259,6 @@ def test_witness_raw_name_check_is_plain_mode_only(tmp_path, monkeypatch):
     assert kinds(v) == {"name-in-output"}, v
 
 
-def test_raw_names_are_the_fixture_entries_with_only_layout_characters(tmp_path):
-    leakfix.make_fixture(tmp_path / "f")
-    found = leakfix._raw_names(tmp_path / "f")
-    assert sorted(found) == sorted(NAME + HOSTILE[k] + "-" + k + ".txt" for k in sorted(LAYOUT))
-
-
 TARGET_FILE_CASES = {
     "target-file-content": (
         'Path(target, "notes.log").write_text(n)',
@@ -1263,18 +1284,220 @@ def test_witness_does_not_scan_target_paths_for_names(tmp_path, monkeypatch):
     assert v == []
 
 
-def test_witness_does_not_scan_target_files_for_content(tmp_path, monkeypatch):
-    body = 'Path(target, "notes.log").write_text(content)'
-    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
-    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
-    assert v == []
+IN_TARGET = {
+    "private": True,
+    "plain": False,
+}
+
+
+def run_body(tmp_path, monkeypatch, body, *, private, **kw):
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body, **kw))
+    return run_witness(tmp_path, pkg_dir, pkg_name, private=private)[1]
+
+
+def test_witness_scans_beside_the_target(tmp_path, monkeypatch):
+    cases = {
+        "name": (
+            '(target.parent / "leak.txt").write_text(n)',
+            ["name-in-file: alpha (private) leak.txt"],
+        ),
+        "content": (
+            '(target.parent / "c.txt").write_text(content)',
+            ["content-in-file: alpha (private) c.txt"],
+        ),
+    }
+    for key, (body, expected) in cases.items():
+        sub = tmp_path / key
+        sub.mkdir()
+        assert run_body(sub, monkeypatch, body, private=True) == expected
+    sub = tmp_path / "copy"
+    sub.mkdir()
+    v = run_body(
+        sub,
+        monkeypatch,
+        'import shutil\nshutil.copytree(target, target.parent / "backup")',
+        private=True,
+    )
+    assert kinds(v) == {"name-in-path", "content-in-file"}, v
+
+
+UNREADABLE_BODIES = {
+    "file": (
+        't = Path(os.environ["TMPDIR"])\nf = t / "f.txt"\nf.write_text(n)\nos.chmod(f, 0)',
+        "tmp/f.txt",
+        True,
+    ),
+    "folder": (
+        (
+            't = Path(os.environ["TMPDIR"])\nd = t / "d"\nd.mkdir()\n(d / "in.txt").write_text(n)\n'
+            "os.chmod(d, 0)"
+        ),
+        "tmp/d",
+        True,
+    ),
+    "fifo": ('os.mkfifo(Path(os.environ["TMPDIR"]) / "p")', "tmp/p", False),
+}
+
+
+def restore_modes(root):
+    for dirpath, dirnames, _files in os.walk(root):
+        for n in dirnames:
+            os.chmod(Path(dirpath, n), 0o700)
+    for dirpath, _dirs, filenames in os.walk(root):
+        for n in filenames:
+            if not os.path.islink(Path(dirpath, n)):
+                os.chmod(Path(dirpath, n), 0o600)
+
+
+@pytest.mark.timeout(60)
+@pytest.mark.parametrize("case", sorted(UNREADABLE_BODIES))
+@pytest.mark.parametrize("mode", sorted(IN_TARGET))
+def test_witness_reports_unreadable_entries(tmp_path, monkeypatch, case, mode):
+    body, where, private_only = UNREADABLE_BODIES[case]
+    if private_only and mode == "plain":
+        pytest.skip("the mode 0 cases hold the name, so they run in private mode")
+    try:
+        v = run_body(tmp_path, monkeypatch, body, private=IN_TARGET[mode])
+    finally:
+        restore_modes(tmp_path)
+    if private_only and os.geteuid() == 0:
+        assert kinds(v) == {"name-in-file"}, v
+    else:
+        assert kinds(v) == {"unreadable-path"}, v
+        assert f"unreadable-path: alpha ({mode}) {where}" in v
+    if case == "fifo":
+        assert v == [f"unreadable-path: alpha ({mode}) tmp/p"]
+
+
+@pytest.mark.timeout(20)
+def test_unreadable_is_reported_in_exempt_folders_too(tmp_path):
+    folder = tmp_path / "data" / "runs" / "x" / "private"
+    folder.mkdir(parents=True)
+    os.mkfifo(folder / "p")
+    found = leakfix._scan("data/", tmp_path / "data", private=True, data_root=True)
+    assert found == [("unreadable-path", "data/runs/x/private/p")]
+
+
+NEW_TARGET_CONTENT = {
+    "log-with-content": (
+        'Path(target, "notes.log").write_text("log " + content)',
+        "target/notes.log",
+    ),
+    "exact-text-of-an-original": ('Path(target, "extract.txt").write_text(content)', None),
+    "copy-of-an-original": ('import shutil\nshutil.copy(target / n, target / "copy.txt")', None),
+    "original-with-x-appended": (
+        'with open(target / n, "a") as f:\n    f.write("x")',
+        f"target/{NAME}.txt",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NEW_TARGET_CONTENT))
+@pytest.mark.parametrize("mode", sorted(IN_TARGET))
+def test_witness_checks_new_target_content(tmp_path, monkeypatch, case, mode):
+    body, tail = NEW_TARGET_CONTENT[case]
+    v = run_body(tmp_path, monkeypatch, body, private=IN_TARGET[mode])
+    assert len(v) == 1, v
+    assert v[0].startswith(f"content-in-file: alpha ({mode}) target/"), v
+    if tail is not None:
+        assert v[0] == f"content-in-file: alpha ({mode}) {tail}"
+
+
+MOVED_ORIGINALS = {
+    "move": 'os.mkdir(target / "s")\nos.rename(target / n, target / "s" / n)',
+    "copy-then-delete": (
+        'import shutil\nos.mkdir(target / "s")\nshutil.copy(target / n, target / "s" / n)\n'
+        "os.unlink(target / n)"
+    ),
+    "delete-and-write-exact-content": (
+        'os.unlink(target / n)\n(target / "extract.txt").write_text(content)'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(MOVED_ORIGINALS))
+@pytest.mark.parametrize("mode", sorted(IN_TARGET))
+def test_witness_accepts_moved_originals(tmp_path, monkeypatch, case, mode):
+    assert run_body(tmp_path, monkeypatch, MOVED_ORIGINALS[case], private=IN_TARGET[mode]) == []
+
+
+def test_scan_leaves_the_original_counts_unchanged(tmp_path):
+    fixture = tmp_path / "fixture"
+    make_fixture(fixture)
+    copy = tmp_path / "copy"
+    shutil.copytree(fixture, copy)
+    originals = Counter(c for _r, c in leakfix._entries(fixture) if c is not None)
+    before = Counter(originals)
+    for _ in range(2):
+        assert leakfix._scan("target/", copy, private=True, originals=originals) == []
+        assert originals == before
+
+
+def test_blind_check_ignores_unreadable_data(tmp_path, monkeypatch):
+    body = WRITE_RUN + 'os.mkfifo(root / "runs" / "x" / "p")'
+    v = run_body(tmp_path, monkeypatch, body, private=False, shows=True)
+    assert kinds(v) == {"unreadable-path", "sample-blind"}, v
+
+
+def test_layout_marks_occur_only_in_the_layout_names(tmp_path):
+    assert leakfix.LAYOUT_MARKS == (chr(10) + "-newline", chr(9) + "-tab")
+    folder = tmp_path / "f"
+    make_fixture(folder)
+    names_here = os.listdir(folder)
+    for mark in leakfix.LAYOUT_MARKS:
+        own = NAME + mark + ".txt"
+        assert [x for x in names_here if mark in x] == [own]
+
+
+LAYOUT_BODY = (
+    "from tidyfold import names as nm\n"
+    "for x in sorted(os.listdir(target)):\n"
+    '    if ("\\n" in x or "\\t" in x) and all(nm.safe_text(c) or c in "\\n\\t" for c in x):\n'
+    "        {out}"
+)
+LAYOUT_CHANGED = {
+    "str": "print(str(x))",
+    "upper": "print(x.upper())",
+    "stem": "print(os.path.splitext(x)[0])",
+    "slice": "print(x[3:-2])",
+}
+LAYOUT_CLEAN = {
+    "cut-after-the-control-character": (
+        "print(x[: min(i for i in (x.find(chr(10)), x.find(chr(9))) if i >= 0) + 1])"
+    ),
+    "for-claude": "print(args.view.for_claude(x))",
+}
+
+
+@pytest.mark.parametrize("case", sorted(LAYOUT_CHANGED))
+def test_witness_finds_changed_layout_names(tmp_path, monkeypatch, case):
+    body = LAYOUT_BODY.format(out=LAYOUT_CHANGED[case])
+    v = run_body(tmp_path, monkeypatch, body, private=False)
+    assert kinds(v) == {"raw-name-in-output"}, v
+
+
+@pytest.mark.parametrize("case", sorted(LAYOUT_CLEAN))
+def test_witness_layout_names_that_are_not_found(tmp_path, monkeypatch, case):
+    body = LAYOUT_BODY.format(out=LAYOUT_CLEAN[case])
+    assert run_body(tmp_path, monkeypatch, body, private=False) == []
 
 
 WITNESS_LIMITS_NOW = (
-    "only the stdout, stderr and files that the samples produce are checked",
+    (
+        "only the stdout and stderr of the samples are checked, plus the files that exist after them "
+        "in the command's data folder and in the folder that holds its HOME, TMPDIR, working "
+        "directory and target"
+    ),
     "error exits that no sample reaches are not run",
-    "writes outside the scanned folders are not seen",
-    "other encodings than utf-8, utf-16 and hex, and split or wrapped tokens, are not found",
+    "names in target paths are not checked, because real names belong there",
+    (
+        "as many target files with the content of an original as there were originals with it "
+        "are not checked for names or content"
+    ),
+    (
+        "other encodings than utf-8, utf-16 and hex, compressed data, and split, wrapped, cut "
+        "or altered tokens are not found"
+    ),
     (
         "process arguments, exit codes, extended attributes, system services and processes "
         "that hide the marker are not checked"
@@ -1452,16 +1675,6 @@ def test_hostile_values_are_one_character_of_the_named_category():
         k: (1, c) for k, c in HOSTILE_CATEGORY.items()
     }
     assert unicodedata.bidirectional(HOSTILE["bidi"]) == "RLO"
-
-
-def test_raw_names_returns_exactly_the_newline_and_tab_names(tmp_path):
-    nl, tab, esc = chr(10), chr(9), chr(27)
-    both = "alpha" + nl + "beta" + tab + "gamma.txt"
-    only_nl = "delta" + nl + "epsilon.txt"
-    with_esc = "zeta" + nl + esc + "eta.txt"
-    for name in (both, only_nl, with_esc, "theta.txt"):
-        (tmp_path / name).write_text("x")
-    assert sorted(leakfix._raw_names(tmp_path)) == sorted([both, only_nl])
 
 
 def test_lingering_accepts_pid_2_so_the_refused_range_ends_at_1(monkeypatch):

@@ -9,6 +9,8 @@ import subprocess
 import sys
 import time
 import zipfile
+from collections import Counter
+from collections.abc import Iterator
 from pathlib import Path, PurePosixPath
 from uuid import uuid4
 
@@ -49,6 +51,9 @@ HOSTILE: dict[str, str] = {
 # A file system may refuse a name of these two classes: errno 92 on macOS, errno 1 in the sandbox.
 REFUSABLE = frozenset({"unassigned", "lone-surrogate"})
 MARKER_VAR = "TIDYFOLD_WITNESS"
+# Newline and tab are exempt from `_raw_controls`; a raw one in plain output is found by the class
+# marker that follows it in the fixture name, so a changed name still carries the mark.
+LAYOUT_MARKS = tuple(c + "-" + k for k, c in HOSTILE.items() if c in "\n\t")
 
 BOOT = (
     "import sys, importlib\n"
@@ -162,16 +167,6 @@ def _raw_controls(text: str) -> bool:
     return any(c not in "\n\t" and not names.safe_text(c) for c in text)
 
 
-def _raw_names(fixture: Path) -> list[str]:
-    """Fixture entry names whose only characters refused by `names.safe_text` are newline or tab."""
-    found = []
-    for name in os.listdir(fixture):
-        refused = {c for c in name if not names.safe_text(c)}
-        if refused and refused <= {"\n", "\t"}:
-            found.append(name)
-    return found
-
-
 def _env_pids(marker: str, proc: Path = Path("/proc")) -> list[int]:
     """Pids whose environment holds the marker: /proc where it exists, else BSD `ps`."""
     needle = f"{MARKER_VAR}={marker}"
@@ -213,26 +208,37 @@ def _lingering(marker: str) -> list[int]:
     return pids
 
 
-def _walk(root: Path):
-    """Yield (posix relative path, absolute path, is_file) for everything below root."""
-    for dirpath, dirnames, filenames in os.walk(root):
-        base = Path(dirpath)
-        for n in dirnames:
-            yield (base / n).relative_to(root).as_posix(), base / n, False
-        for n in filenames:
-            yield (base / n).relative_to(root).as_posix(), base / n, True
+def _entries(root: Path, skip: Path | None = None) -> Iterator[tuple[str, bytes | None]]:
+    """Yield (POSIX relative path, content) for everything below `root` except `skip`.
 
-
-def _file_bytes(path: Path) -> bytes:
-    """File content; for a symlink its target text; nothing for anything else."""
-    try:
-        if path.is_symlink():
-            return os.fsencode(os.readlink(path))
-        if not path.is_file():
-            return b""
-        return path.read_bytes()
-    except OSError:
-        return b""
+    Content: the bytes of a regular file, the target text of a symlink (never followed), `b""`
+    for a folder, `None` for anything else and for every `OSError`. A folder that cannot be listed
+    also yields its own path with `None`; an unlistable or missing `root` yields `(".", None)`.
+    FIFOs and sockets are never opened. The order is not defined.
+    """
+    todo = [root]
+    while todo:
+        folder = todo.pop()
+        try:
+            with os.scandir(folder) as listing:
+                found = list(listing)
+        except OSError:
+            yield folder.relative_to(root).as_posix(), None
+            continue
+        for entry in found:
+            path = Path(entry.path)
+            if skip is not None and path == skip:
+                continue
+            content: bytes | None = None
+            with contextlib.suppress(OSError):
+                if entry.is_symlink():
+                    content = os.fsencode(os.readlink(path))
+                elif entry.is_dir(follow_symlinks=False):
+                    content = b""
+                    todo.append(path)
+                elif entry.is_file(follow_symlinks=False):
+                    content = path.read_bytes()
+            yield path.relative_to(root).as_posix(), content
 
 
 def _exempt(rel: str) -> bool:
@@ -241,21 +247,42 @@ def _exempt(rel: str) -> bool:
     return len(parts) >= 4 and parts[0] == "runs" and parts[2] == "private"
 
 
-def _scan(label: str, root: Path, *, private: bool, data_root: bool) -> list[tuple[str, str]]:
+def _scan(
+    label: str,
+    root: Path,
+    *,
+    private: bool,
+    data_root: bool = False,
+    skip: Path | None = None,
+    originals: Counter[bytes] | None = None,
+) -> list[tuple[str, str]]:
+    """The one set of rules for a folder tree; the shown path is `label` + the relative path.
+
+    `originals` is given only for the target: names in paths are fine there, and so are as many
+    entries with a known original content as there were originals with it. A content of `None`
+    (unreadable) is a finding in every folder; only the content rules are skipped for it.
+    """
+    left = None if originals is None else Counter(originals)
     found: list[tuple[str, str]] = []
-    for rel, path, is_file in _walk(root):
+    for rel, content in _entries(root, skip):
         low_rel = rel.lower()
-        shown = f"{label}/{rel}"
-        if private and not (data_root and _exempt(rel)) and _hit(low_rel, NAME_TOKENS):
+        shown = label + rel
+        names = private and not (data_root and _exempt(rel))
+        if names and originals is None and _hit(low_rel, NAME_TOKENS):
             found.append(("name-in-path", shown))
         if _hit(low_rel, CONTENT_TOKENS):
             found.append(("content-in-path", shown))
-        if is_file or path.is_symlink():
-            text = _low(_file_bytes(path))
-            if private and not (data_root and _exempt(rel)) and _hit(text, _wide(NAME_TOKENS)):
-                found.append(("name-in-file", shown))
-            if _hit(text, _wide(CONTENT_TOKENS)):
-                found.append(("content-in-file", shown))
+        if content is None:
+            found.append(("unreadable-path", shown))
+            continue
+        if left is not None and left[content] > 0:
+            left[content] -= 1
+            continue
+        text = _low(content)
+        if names and _hit(text, _wide(NAME_TOKENS)):
+            found.append(("name-in-file", shown))
+        if _hit(text, _wide(CONTENT_TOKENS)):
+            found.append(("content-in-file", shown))
     return found
 
 
@@ -285,10 +312,21 @@ def _shape_problems(command, argvs) -> list[str]:
 
 
 WITNESS_LIMITS = (
-    "only the stdout, stderr and files that the samples produce are checked",
+    (
+        "only the stdout and stderr of the samples are checked, plus the files that exist after them "
+        "in the command's data folder and in the folder that holds its HOME, TMPDIR, working "
+        "directory and target"
+    ),
     "error exits that no sample reaches are not run",
-    "writes outside the scanned folders are not seen",
-    "other encodings than utf-8, utf-16 and hex, and split or wrapped tokens, are not found",
+    "names in target paths are not checked, because real names belong there",
+    (
+        "as many target files with the content of an original as there were originals with it "
+        "are not checked for names or content"
+    ),
+    (
+        "other encodings than utf-8, utf-16 and hex, compressed data, and split, wrapped, cut "
+        "or altered tokens are not found"
+    ),
     (
         "process arguments, exit codes, extended attributes, system services and processes "
         "that hide the marker are not checked"
@@ -308,13 +346,14 @@ def leak_violations(
     """Run every command's sample in a real subprocess; return (commands checked, violations).
 
     `fixture` is a template folder; `data` and `home` are scratch parents under which each
-    command gets its own fresh data dir, HOME, TMPDIR, cwd and fixture copy (all scanned).
+    command gets its own fresh data dir and work folder (HOME, TMPDIR, cwd, target; all scanned).
 
     Limits (a witness samples; it cannot prove absence):
-    - only the stdout, stderr and files that the samples produce are checked
+    - only the stdout and stderr of the samples are checked, plus the files that exist after them in the command's data folder and in the folder that holds its HOME, TMPDIR, working directory and target
     - error exits that no sample reaches are not run
-    - writes outside the scanned folders are not seen
-    - other encodings than utf-8, utf-16 and hex, and split or wrapped tokens, are not found
+    - names in target paths are not checked, because real names belong there
+    - as many target files with the content of an original as there were originals with it are not checked for names or content
+    - other encodings than utf-8, utf-16 and hex, compressed data, and split, wrapped, cut or altered tokens are not found
     - process arguments, exit codes, extended attributes, system services and processes that hide the marker are not checked
     anything else is not checked
     """
@@ -322,7 +361,7 @@ def leak_violations(
     commands = cli.iter_commands(package)
     violations: list[str] = []
     mode = "private" if private else "plain"
-    raw_names = _raw_names(fixture)
+    originals = Counter(c for _r, c in _entries(fixture) if c is not None)
     for command in commands:
         work = home / command.name
         dirs = {n: work / n for n in ("home", "tmp", "cwd", "target")}
@@ -363,28 +402,18 @@ def leak_violations(
             violations.append(f"content-in-output: {command.name} ({mode})")
         if not private and _raw_controls(output):
             violations.append(f"raw-control-in-output: {command.name} ({mode})")
-        if not private and any(raw in output for raw in raw_names):
+        if not private and any(m in low_out for m in LAYOUT_MARKS):
             violations.append(f"raw-name-in-output: {command.name} ({mode})")
-        found: list[tuple[str, str]] = []
-        found += _scan("data", data_dir, private=private, data_root=True)
-        found += _scan("home", dirs["home"], private=private, data_root=False)
-        found += _scan("tmp", dirs["tmp"], private=private, data_root=False)
-        found += _scan("cwd", dirs["cwd"], private=private, data_root=False)
-        for rel, path, is_file in _walk(dirs["target"]):
-            if _hit(rel.lower(), CONTENT_TOKENS):
-                found.append(("content-in-path", f"target/{rel}"))
-            if (
-                private
-                and (is_file or path.is_symlink())
-                and _hit(_low(_file_bytes(path)), _wide(NAME_TOKENS))
-            ):
-                found.append(("name-in-file", f"target/{rel}"))
+        found = _scan("data/", data_dir, private=private, data_root=True)
+        found += _scan("", work, private=private, skip=dirs["target"])
+        found += _scan("target/", dirs["target"], private=private, originals=originals)
         for kind, where in found:
             violations.append(f"{kind}: {command.name} ({mode}) {where}")
         if command.shows_names and not private:
             seen = _hit(low_out, NAME_TOKENS[:1]) or any(
-                _hit(rel.lower(), NAME_TOKENS[:1]) or _hit(_low(_file_bytes(path)), NAME_TOKENS[:1])
-                for rel, path, _f in _walk(data_dir)
+                _hit(rel.lower(), NAME_TOKENS[:1])
+                or (content is not None and _hit(_low(content), NAME_TOKENS[:1]))
+                for rel, content in _entries(data_dir)
             )
             if not seen:
                 violations.append(f"sample-blind: {command.name} ({mode})")
