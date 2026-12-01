@@ -297,10 +297,8 @@ def test_view_refuses_pickle_and_copy(action):
 # ------------------------------------------------------------------ pins from the fix2 sweep
 
 
-def test_store_property(store):
-    assert View(private=True, store=store).store == store
-    assert View(private=False, store=store).store == store
-    assert View(private=True).store is None
+def test_view_has_no_store_property():
+    assert not hasattr(View, "store")
 
 
 @pytest.mark.parametrize(

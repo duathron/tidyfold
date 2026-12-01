@@ -192,7 +192,11 @@ def _env_pids(marker: str, proc: Path = Path("/proc")) -> list[int]:
 
 
 def _lingering(marker: str) -> list[int]:
-    """Processes still alive after the run (a short grace for the killed group); killed here."""
+    """Processes still alive after the run (a short grace for the killed group); killed here.
+
+    Limit: pids come from a snapshot. If the system reuses a pid before the kill, a foreign
+    process can be hit.
+    """
     pids = _env_pids(marker)
     deadline = time.monotonic() + 1.0
     while pids and time.monotonic() < deadline:

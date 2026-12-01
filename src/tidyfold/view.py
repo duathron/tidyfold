@@ -98,10 +98,6 @@ class View:
     def private(self) -> bool:
         return self._private
 
-    @property
-    def store(self) -> tuple[Path, PurePosixPath] | None:
-        return self._store
-
     def __init_subclass__(cls, **kwargs: object) -> None:
         raise TypeError("View cannot be subclassed")
 

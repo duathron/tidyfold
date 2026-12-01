@@ -1759,3 +1759,16 @@ def test_lingering_accepts_pid_2_so_the_refused_range_ends_at_1(monkeypatch):
         result = leakfix._lingering("m")
     assert result == [2]
     assert kills == [(2, signal.SIGKILL)]
+
+
+def test_kill_helpers_state_the_pid_reuse_limit():
+    run_group_doc = " ".join(run_group.__doc__.split())
+    lingering_doc = " ".join(leakfix._lingering.__doc__.split())
+    assert (
+        "Limit: the group is killed after its leader has been reaped. If the system reuses "
+        "the pid in between, a foreign group can be hit." in run_group_doc
+    )
+    assert (
+        "Limit: pids come from a snapshot. If the system reuses a pid before the kill, "
+        "a foreign process can be hit." in lingering_doc
+    )

@@ -25,6 +25,11 @@ def child_env(extra_path: Path | None = None, **more: str) -> dict[str, str]:
 def run_group(
     argv: list[str], *, env: dict[str, str], cwd: Path | None = None, timeout: int = 60
 ) -> tuple[int, str, str]:
+    """Run `argv` in its own process group; the group is killed when the call ends.
+
+    Limit: the group is killed after its leader has been reaped. If the system reuses the pid in
+    between, a foreign group can be hit.
+    """
     proc = subprocess.Popen(
         argv,
         env=env,
