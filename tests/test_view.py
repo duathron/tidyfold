@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import hmac
+import json
 import os
 import pickle
 import stat
@@ -291,3 +292,131 @@ def test_view_refuses_pickle_and_copy(action):
         action(v)
     assert str(info.value) == "View cannot be pickled or copied"
     assert NAME not in str(info.value)
+
+
+# ------------------------------------------------------------------ pins from the fix2 sweep
+
+
+def test_store_property(store):
+    assert View(private=True, store=store).store == store
+    assert View(private=False, store=store).store == store
+    assert View(private=True).store is None
+
+
+@pytest.mark.parametrize(
+    "placeholder", ["entry-" + "0" * 12, "not a placeholder"], ids=["well-shaped", "ill-shaped"]
+)
+def test_reveal_unknown_placeholder_text(store, placeholder):
+    with pytest.raises(LookupError) as info:
+        View(private=True, store=store).reveal(placeholder)
+    assert type(info.value) is LookupError
+    assert str(info.value) == "unknown placeholder"
+
+
+def test_reveal_refuses_an_ill_shaped_key_even_if_mapped(store):
+    v = View(private=True, store=store)
+    v._map["not a placeholder"] = "x"
+    with pytest.raises(LookupError) as info:
+        v.reveal("not a placeholder")
+    assert str(info.value) == "unknown placeholder"
+
+
+def test_reveal_without_store_text(store):
+    nostore = View(private=True)
+    p = nostore.for_claude(NAME)
+    for v in (nostore, View(private=False, store=store)):
+        with pytest.raises(LookupError) as info:
+            v.reveal(p)
+        assert type(info.value) is LookupError
+        assert str(info.value) == "no placeholder store"
+
+
+def test_save_merges_other_runs_into_the_map(store):
+    a = View(private=True, store=store)
+    b = View(private=True, store=store)
+    pa = a.for_claude("x")
+    pb = b.for_claude("y")
+    b.save()
+    a.save()
+    assert a.reveal(pa) == "x"
+    assert a.reveal(pb) == "y"
+
+
+def test_saved_names_are_sorted_by_key(store):
+    v = View(private=True, store=store)
+    for i in range(20):
+        v.for_claude(f"file{i}.txt")
+    v.save()
+    keys = list(json.loads(private_file(store, "names.json").read_text()))
+    assert len(keys) == 20
+    assert keys == sorted(keys)
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [("a\\b", "a\\\\b"), ("\\", "\\\\"), ("a\\\\b", "a\\\\\\\\b"), ("a b", "a b")],
+    ids=["one", "only", "two", "space"],
+)
+def test_escape_doubles_backslashes(text, expected):
+    assert View(private=False).escape(text) == expected
+
+
+def test_key_with_a_non_ascii_byte_is_malformed(store):
+    private_file(store, "view-key").write_bytes(b"\xff" * 64)
+    with pytest.raises(ValueError) as info:
+        View(private=True, store=store)
+    assert str(info.value) == "view key malformed"
+
+
+def test_store_error_texts(store):
+    key = private_file(store, "view-key")
+    names_json = private_file(store, "names.json")
+    key_text = key.read_text()
+    cases = [
+        ("view key malformed", key, "zz"),
+        ("placeholder map unreadable", names_json, "not json"),
+        ("placeholder map is not an object", names_json, "[1]"),
+        ("placeholder map entry malformed", names_json, '{"x": "y"}'),
+        ("placeholder map entry malformed", names_json, '{"entry-000000000000": 5}'),
+        (
+            "placeholder map entry does not match its name",
+            names_json,
+            '{"entry-000000000000": "x"}',
+        ),
+    ]
+    for text, target, content in cases:
+        key.write_text(key_text)
+        names_json.write_text("{}")
+        target.write_text(content)
+        with pytest.raises(ValueError) as info:
+            View(private=True, store=store)
+        assert str(info.value) == text
+    key.write_text(key_text)
+    names_json.write_text("{}")
+    os.unlink(key)
+    with pytest.raises(ValueError) as info:
+        View(private=True, store=store)
+    assert str(info.value) == "view key missing"
+
+
+def test_init_store_error_texts(tmp_path):
+    root = tmp_path / "root"
+    ensure_data_root(root)
+    os.makedirs(root / "runs" / "r2")
+    with pytest.raises(ValueError) as info:
+        view.init_store(root, PurePosixPath("runs/r2"))
+    assert str(info.value) == f"private folder missing: {root / 'runs' / 'r2' / 'private'}"
+    os.makedirs(root / "runs" / "r3")
+    (root / "runs" / "r3" / "private").write_text("x")
+    with pytest.raises(ValueError) as info:
+        view.init_store(root, PurePosixPath("runs/r3"))
+    assert (
+        str(info.value) == f"private folder is not a directory: {root / 'runs' / 'r3' / 'private'}"
+    )
+
+
+@pytest.mark.parametrize("bad", ["/abs/x", "", "a/../b", "./a", "a//b"])
+def test_entry_domain_text(bad):
+    with pytest.raises(ValueError) as info:
+        View(private=False).for_claude(bad)
+    assert str(info.value) == "entry must be a relative path without empty, . or .. parts"

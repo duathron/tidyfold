@@ -1,5 +1,6 @@
 """Tests for derived CLI registration and runtime `mutating` enforcement."""
 
+import argparse
 import ast
 import fcntl
 import importlib
@@ -16,7 +17,7 @@ import pytest
 from guards import subpackage_dirs
 from subproc import child_env, run_group, run_python
 
-from tidyfold import __version__, cli, lock, view
+from tidyfold import __version__, cli, lock, paths, view
 from tidyfold.cli import MUTATING, Command, NotMutating, iter_commands, main, require_mutating
 
 SRC = Path(__file__).resolve().parents[1] / "src"
@@ -835,3 +836,73 @@ class BrokenStderr:
 def test_say_swallows_any_stderr_failure(monkeypatch, exc):
     monkeypatch.setattr(sys, "stderr", BrokenStderr(exc))
     cli._say("tidyfold: x\n")
+
+
+# ------------------------------------------------------------------ pins from the fix2 sweep
+
+
+class RecordingStderr:
+    def __init__(self):
+        self.calls = []
+
+    def write(self, text):
+        self.calls.append(("write", text))
+
+    def flush(self):
+        self.calls.append(("flush",))
+
+
+def test_stderr_writes_then_flushes(monkeypatch):
+    fake = RecordingStderr()
+    monkeypatch.setattr(sys, "stderr", fake)
+    cli._stderr("tidyfold: x\n")
+    assert fake.calls == [("write", "tidyfold: x\n"), ("flush",)]
+
+
+def test_private_names_help_text():
+    parser = cli.build_parser()
+    (action,) = [a for a in parser._actions if "--private-names" in a.option_strings]
+    assert action.help == "show placeholders instead of entry names (goes before the command)"
+
+
+@pytest.mark.parametrize("hook", ["_unraisable", "_thread_hook"])
+@pytest.mark.parametrize(
+    ("exc_type", "name"), [(ValueError, "ValueError"), (None, "unknown")], ids=["named", "no-type"]
+)
+def test_exception_hook_texts(capsys, hook, exc_type, name):
+    getattr(cli, hook)(argparse.Namespace(exc_type=exc_type))
+    assert capsys.readouterr().err == f"tidyfold: internal error ({name})\n"
+
+
+def test_handled_returns_zero_with_the_system_exit(monkeypatch):
+    def leave(args):
+        raise SystemExit(3)
+
+    monkeypatch.setattr(cli, "_execute", leave)
+    rc, exc = cli._handled(argparse.Namespace())
+    assert rc == 0
+    assert isinstance(exc, SystemExit)
+    assert exc.code == 3
+
+
+@pytest.mark.parametrize("flags", [[], ["--private-names"]], ids=["plain", "private"])
+def test_unsafe_data_dir_text(env, monkeypatch, capsys, flags):
+    folder, build = env
+    pkg, mod = build()
+
+    def unsafe():
+        raise paths.UnsafeDataRoot("not here" + chr(7))
+
+    monkeypatch.setattr(cli, "data_dir", unsafe)
+    assert main([*flags, "alpha", str(folder), "--confirm"], package=pkg) == 2
+    assert capsys.readouterr().err == "tidyfold: data directory unusable: not here\\u{0007}\n"
+    assert mod.RECORDS == []
+
+
+def test_busy_plain_text(env, capsys):
+    folder, build = env
+    pkg, _mod = build()
+    with lock.acquire(cli.data_dir(), folder):
+        assert main(["alpha", str(folder), "--confirm"], package=pkg) == 3
+    other = view.View(private=False).escape(os.path.realpath(folder))
+    assert capsys.readouterr().err == f"tidyfold: folder is in use by another run: {other}\n"

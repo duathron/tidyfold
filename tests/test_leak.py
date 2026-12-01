@@ -6,10 +6,12 @@ import os
 import re
 import shutil
 import signal
+import sys
 import textwrap
 import time
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from uuid import uuid4
 
 import leakfix
@@ -713,3 +715,369 @@ def test_reveal_guard_limits_are_in_the_docstring():
     assert GUARD_LIMITS
     for line in GUARD_LIMITS:
         assert line in reveal_violations.__doc__
+
+
+# ------------------------------------------------------------------ pins from the fix2 sweep
+
+TARGET_DIR_BODY = 'os.mkdir(target / (content + "-dir"))'
+WRITE_NAME_RUN = (
+    WRITE_RUN + 'datafs.atomic_write(root, PurePosixPath("runs/x/out.json"), n.encode())'
+)
+
+# the full violation line is read by a person fixing the leak: kind, command, mode, where
+FORMAT_CASES = {
+    "name-in-output": (fake("print(n)"), True, ["name-in-output: alpha (private)"]),
+    "content-in-output": (fake("print(content)"), False, ["content-in-output: alpha (plain)"]),
+    "name-in-home": (
+        fake('Path(os.environ["HOME"], "h.txt").write_text(n)'),
+        True,
+        ["name-in-file: alpha (private) home/h.txt"],
+    ),
+    "name-in-tmp": (
+        fake('Path(os.environ["TMPDIR"], "t.txt").write_text(n)'),
+        True,
+        ["name-in-file: alpha (private) tmp/t.txt"],
+    ),
+    "name-in-cwd": (
+        fake('Path("c.txt").write_text(n)'),
+        True,
+        ["name-in-file: alpha (private) cwd/c.txt"],
+    ),
+    "name-in-data": (
+        fake(WRITE_NAME_RUN),
+        True,
+        ["name-in-file: alpha (private) data/runs/x/out.json"],
+    ),
+    "name-in-data-path": (
+        fake(
+            WRITE_RUN
+            + 'datafs.atomic_write(root, PurePosixPath("runs/x/" + n + ".json"), b"harmless")'
+        ),
+        True,
+        [f"name-in-path: alpha (private) data/runs/x/{NAME}.txt.json"],
+    ),
+    "content-in-target": (
+        fake(TARGET_DIR_BODY, mutating=True),
+        True,
+        [f"content-in-path: alpha (private) target/{CONTENT}-dir"],
+    ),
+    "empty-sample": (
+        fake("pass", sample="lambda d: []"),
+        True,
+        ["sample-shape: alpha (private) sample is empty"],
+    ),
+    "wrong-first-token": (
+        fake("pass", sample='lambda d: [["other", str(d)]]'),
+        False,
+        ["sample-shape: alpha (plain) argv must start with the command name"],
+    ),
+    "no-confirm": (
+        fake("pass", mutating=True, sample=PLAIN_SAMPLE),
+        True,
+        ["sample-shape: alpha (private) mutating command needs one argv with --confirm"],
+    ),
+    "failing-sample": (
+        fake("pass", sample='lambda d: [["alpha", str(d), "--bogus"]]'),
+        True,
+        ["sample-failed: alpha (private) rc=2"],
+    ),
+    "lingering": (fake(LINGER), True, ["lingering-process: alpha (private)"]),
+    "blind": (fake('print("ok")', shows=True), False, ["sample-blind: alpha (plain)"]),
+    "raw-control": (
+        fake("for x in sorted(os.listdir(target)):\n    print(x)"),
+        False,
+        ["raw-control-in-output: alpha (plain)"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(FORMAT_CASES))
+def test_witness_violation_lines(tmp_path, monkeypatch, case):
+    source, private, expected = FORMAT_CASES[case]
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, source)
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=private)
+    assert v == expected
+
+
+# files under `runs/<run>/private/` are exempt only in the data dir, not in home, tmp or cwd
+PRIVATE_ELSEWHERE = (
+    "p = Path({where}, 'runs', 'x', 'private')\np.mkdir(parents=True)\n(p / 'n.txt').write_text(n)"
+)
+
+
+@pytest.mark.parametrize(
+    ("where", "label"),
+    [('os.environ["HOME"]', "home"), ('os.environ["TMPDIR"]', "tmp"), ('"."', "cwd")],
+    ids=["home", "tmp", "cwd"],
+)
+def test_private_folder_exemption_is_data_dir_only(tmp_path, monkeypatch, where, label):
+    source = fake(PRIVATE_ELSEWHERE.format(where=where))
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, source)
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert v == [f"name-in-file: alpha (private) {label}/runs/x/private/n.txt"]
+
+
+def test_witness_blind_check_needs_plain_mode_and_shows_names(tmp_path, monkeypatch):
+    for body, shows, private in [
+        ("pass", False, False),
+        ("print(args.view.for_claude(n))", True, True),
+    ]:
+        sub = tmp_path / f"{shows}-{private}"
+        sub.mkdir()
+        pkg_dir, pkg_name = make_package(sub, monkeypatch, fake(body, shows=shows))
+        _n, v = run_witness(sub, pkg_dir, pkg_name, private=private)
+        assert v == []
+
+
+SEEN_CASES = {
+    "output-name": "print(n)",
+    "file-content": WRITE_NAME_RUN,
+    "file-path": (
+        WRITE_RUN + 'datafs.atomic_write(root, PurePosixPath("runs/x/" + n + ".json"), b"harmless")'
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(SEEN_CASES))
+def test_witness_sees_the_name_in_any_one_place(tmp_path, monkeypatch, case):
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(SEEN_CASES[case], shows=True))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=False)
+    assert v == []
+
+
+# the extension token alone does not count as seeing the name (only the first token does)
+EXT_ONLY_CASES = {
+    "output": (
+        'ext = [x for x in os.listdir(target) if x.endswith(".zqxext")][0]\n'
+        'print(ext.rsplit(".", 1)[1])'
+    ),
+    "file-path": (
+        WRITE_RUN + 'datafs.atomic_write(root, PurePosixPath("runs/x/y.zqxext"), b"harmless")'
+    ),
+    "file-content": WRITE_RUN + 'datafs.atomic_write(root, PurePosixPath("runs/x/y"), b"zqxext")',
+}
+
+
+@pytest.mark.parametrize("case", sorted(EXT_ONLY_CASES))
+def test_witness_extension_alone_is_not_seeing_the_name(tmp_path, monkeypatch, case):
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(EXT_ONLY_CASES[case], shows=True))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=False)
+    assert v == ["sample-blind: alpha (plain)"]
+
+
+def test_witness_without_a_package_runs_the_real_entry_point(tmp_path, monkeypatch):
+    version = cli.Command("--version", "m", False, lambda d: [["--version"]], False)
+    monkeypatch.setattr(leakfix.cli, "iter_commands", lambda package=None: [version])
+    fixture = tmp_path / "fixture"
+    make_fixture(fixture)
+    data = tmp_path / "new" / "data"
+    home = tmp_path / "whome"
+    home.mkdir()
+    n, v = leak_violations(None, None, fixture, data, home, private=True)
+    assert (n, v) == (1, [])
+    assert (data / "--version").is_dir()
+
+
+# ---- helpers of the witness
+
+
+def test_walk_marks_files_and_directories(tmp_path):
+    root = tmp_path / "tree"
+    (root / "d").mkdir(parents=True)
+    (root / "d" / "f").write_text("x")
+    (root / "g").write_text("y")
+    assert sorted((rel, p.name, is_file) for rel, p, is_file in leakfix._walk(root)) == [
+        ("d", "d", False),
+        ("d/f", "f", True),
+        ("g", "g", True),
+    ]
+
+
+def test_file_bytes_cases(tmp_path):
+    (tmp_path / "f").write_bytes(b"abc")
+    (tmp_path / "d").mkdir()
+    (tmp_path / "ln").symlink_to("target-text")
+    assert leakfix._file_bytes(tmp_path / "f") == b"abc"
+    assert leakfix._file_bytes(tmp_path / "ln") == b"target-text"
+    assert leakfix._file_bytes(tmp_path / "d") == b""
+    assert leakfix._file_bytes(tmp_path / "missing") == b""
+
+
+@pytest.mark.timeout(20)
+def test_file_bytes_does_not_open_a_fifo(tmp_path):
+    os.mkfifo(tmp_path / "pipe")
+    assert leakfix._file_bytes(tmp_path / "pipe") == b""
+
+
+def test_file_bytes_unreadable_file_is_empty(tmp_path, monkeypatch):
+    (tmp_path / "f").write_bytes(b"abc")
+
+    def refuse(self):
+        raise PermissionError(13, "no")
+
+    monkeypatch.setattr(Path, "read_bytes", refuse)
+    assert leakfix._file_bytes(tmp_path / "f") == b""
+
+
+IMPORT_SOURCE = "import sys\nSEEN = list(sys.path)\n"
+
+
+def package_in(tmp_path):
+    name = f"fakepkg_{uuid4().hex}"
+    pkgs = tmp_path / "pkgs"
+    (pkgs / name).mkdir(parents=True)
+    (pkgs / name / "__init__.py").write_text(IMPORT_SOURCE)
+    return pkgs, name
+
+
+def test_import_package_inserts_first_and_restores(tmp_path):
+    pkgs, name = package_in(tmp_path)
+    before = list(sys.path)
+    try:
+        module = leakfix._import_package(pkgs, name)
+        assert module.__name__ == name
+        assert module.SEEN[0] == str(pkgs)
+        assert sys.path == before
+    finally:
+        sys.modules.pop(name, None)
+
+
+def test_import_package_keeps_a_dir_that_is_already_on_the_path(tmp_path, monkeypatch):
+    pkgs, name = package_in(tmp_path)
+    monkeypatch.syspath_prepend(str(pkgs))
+    before = list(sys.path)
+    try:
+        module = leakfix._import_package(pkgs, name)
+        assert module.SEEN == before
+        assert sys.path == before
+    finally:
+        sys.modules.pop(name, None)
+
+
+def test_import_package_without_dir_leaves_the_path_alone(tmp_path, monkeypatch):
+    pkgs, name = package_in(tmp_path)
+    monkeypatch.syspath_prepend(str(pkgs))
+    before = list(sys.path)
+    try:
+        module = leakfix._import_package(None, name)
+        assert module.SEEN == before
+        assert sys.path == before
+    finally:
+        sys.modules.pop(name, None)
+
+
+def test_import_package_without_name_is_none(tmp_path):
+    before = list(sys.path)
+    assert leakfix._import_package(tmp_path, None) is None
+    assert leakfix._import_package(None, None) is None
+    assert sys.path == before
+
+
+def test_import_package_sees_a_module_added_after_the_finder_looked(tmp_path):
+    pkgs = tmp_path / "pkgs"
+    pkgs.mkdir()
+    name = f"fakepkg_{uuid4().hex}"
+    sys.path.insert(0, str(pkgs))
+    try:
+        with pytest.raises(ModuleNotFoundError):
+            importlib.import_module(name)
+    finally:
+        sys.path.remove(str(pkgs))
+    stamp = os.stat(pkgs).st_mtime_ns
+    (pkgs / name).mkdir()
+    (pkgs / name / "__init__.py").write_text(IMPORT_SOURCE)
+    os.utime(pkgs, ns=(stamp, stamp))  # the finder cannot tell from the folder time
+    try:
+        assert leakfix._import_package(pkgs, name).__name__ == name
+    finally:
+        sys.modules.pop(name, None)
+        sys.path_importer_cache.pop(str(pkgs), None)
+
+
+def fake_ps(monkeypatch, stdout):
+    calls = []
+
+    def run(argv, **kwargs):
+        calls.append((argv, kwargs))
+        return SimpleNamespace(stdout=stdout)
+
+    monkeypatch.setattr(leakfix, "Path", lambda *a: SimpleNamespace(exists=lambda: False))
+    monkeypatch.setattr(leakfix, "subprocess", SimpleNamespace(run=run))
+    return calls
+
+
+def test_env_pids_reads_the_bsd_ps_listing(monkeypatch):
+    listing = (
+        b"  101 /bin/sh A=\xff TIDYFOLD_WITNESS=m1 B=2\n"
+        b" 202 other TIDYFOLD_WITNESS=m2\n"
+        b"30303 plain line\n"
+    )
+    calls = fake_ps(monkeypatch, listing)
+    assert leakfix._env_pids("m1") == [101]
+    assert leakfix._env_pids("m2") == [202]
+    assert leakfix._env_pids("m3") == []
+    argv, kwargs = calls[0]
+    assert argv == ["ps", "ewwaxo", "pid=,command="]
+    assert kwargs == {"capture_output": True, "timeout": 60, "check": True}
+
+
+def test_lingering_grace_ends_exactly_at_the_deadline(monkeypatch):
+    clock = iter([0.0, 1.0] + [9.0] * 20)
+    asked = []
+    kills = []
+    fake_time = SimpleNamespace(monotonic=lambda: next(clock), sleep=lambda seconds: None)
+    monkeypatch.setattr(leakfix, "time", fake_time)
+    monkeypatch.setattr(leakfix, "_env_pids", lambda marker: asked.append(marker) or [4242])
+    monkeypatch.setattr(leakfix.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    assert leakfix._lingering("m") == [4242]
+    assert asked == ["m"]
+    assert kills == [(4242, signal.SIGKILL)]
+
+
+# ---- the guard
+
+OWNER_FILES = {"view.py", "apply.py", "undo.py", "report.py"}
+
+
+def test_owner_files_are_exactly_these():
+    assert OWNERS == OWNER_FILES
+
+
+GUARD_TEXTS = {
+    "attribute": ("def f(v, p):\n    return v.reveal(p)\n", "x.py:2: attribute reveal"),
+    "dunder-call": ("def f(v):\n    return v.__getstate__()\n", "x.py:2: call __getstate__"),
+    "vars": ("def f(v):\n    return vars(v)\n", "x.py:2: call vars"),
+    "getattr": (
+        "def f(v, n):\n    return getattr(v, n)\n",
+        "x.py:2: call getattr with computed or private attribute",
+    ),
+    "setattr": (
+        "def f(v, n):\n    setattr(v, n, 1)\n",
+        "x.py:2: call setattr with computed or private attribute",
+    ),
+    "import": ("\nfrom tidyfold.view import reveal\n", "x.py:2: import reveal"),
+    "string": ('K = "reveal"\n', "x.py:1: string 'reveal'"),
+    "folded": ('K = "rev" + "eal"\n', "x.py:1: string 'reveal'"),
+    "bytes": ('K = b"reveal"\n', "x.py:1: bytes b'reveal'"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(GUARD_TEXTS))
+def test_reveal_guard_violation_text(case):
+    source, expected = GUARD_TEXTS[case]
+    assert reveal_violations(source, "x.py") == [expected]
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "K = f\"{'rev'}{'eal'!r}\"\n",
+        "K = f\"{'rev'}{'eal':>9}\"\n",
+        "from .lock import _helper\n",
+        "from view import _helper\n",
+        "from . import view\n",
+    ],
+    ids=["conversion", "format-spec", "relative-other-module", "absolute-view-module", "no-module"],
+)
+def test_reveal_guard_allows_more(tmp_path, source):
+    assert planted(tmp_path, source) == []
