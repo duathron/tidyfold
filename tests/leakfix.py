@@ -24,6 +24,30 @@ CONTENT_TOKENS = ("inhaltschnipsel", b"inhaltschnipsel".hex())
 
 # A second entry whose name carries a raw escape sequence and a bidi override.
 RAW_NAME = NAME + "\x1b[31m\u202e" + ".txt"
+
+# The one source of hostile characters: class id -> character. The fixture and the cells that
+# check the detector are both derived from it. Every character here is refused by
+# `names.safe_text`; newline and tab are exempt from `_raw_controls` as output layout.
+HOSTILE: dict[str, str] = {
+    "esc": "\x1b",
+    "bidi": chr(0x202E),
+    "bell": "\x07",
+    "cr": "\r",
+    "line-separator": chr(0x2028),
+    "paragraph-separator": chr(0x2029),
+    "no-break-space": chr(0x00A0),
+    "private-use": chr(0xE000),
+    "unassigned": chr(0x0378),
+    "lone-surrogate": b"\xff".decode("utf-8", "surrogateescape"),
+    "combining-only": chr(0x0301),
+    "newline": "\n",
+    "tab": "\t",
+    "lri": chr(0x2066),
+    "zwj": chr(0x200D),
+    "filler": chr(0x3164),
+}
+# A file system may refuse a name of these two classes: errno 92 on macOS, errno 1 in the sandbox.
+REFUSABLE = frozenset({"unassigned", "lone-surrogate"})
 MARKER_VAR = "TIDYFOLD_WITNESS"
 
 BOOT = (
@@ -87,7 +111,8 @@ def _docx(path: Path, text: str) -> None:
         zf.writestr("word/document.xml", doc)
 
 
-def make_fixture(folder: Path) -> None:
+def make_fixture(folder: Path) -> set[str]:
+    """Create the fixture; return the ids of the `HOSTILE` classes whose file was created."""
     folder.mkdir(parents=True, exist_ok=True)
     (folder / (NAME + ".txt")).write_text(CONTENT, encoding="utf-8")
     (folder / RAW_NAME).write_text(CONTENT, encoding="utf-8")
@@ -96,7 +121,17 @@ def make_fixture(folder: Path) -> None:
     (folder / (NAME + ".zqxext")).write_bytes(b"x")
     inner = folder / (NAME + "-dir")
     inner.mkdir()
-    (inner / "inner.txt").write_text(CONTENT, encoding="utf-8")
+    (inner / (NAME + "-inner.txt")).write_text(CONTENT, encoding="utf-8")
+    created: set[str] = set()
+    for class_id, char in HOSTILE.items():
+        try:
+            (folder / (NAME + char + "-" + class_id + ".txt")).write_text(CONTENT, encoding="utf-8")
+        except OSError:
+            if class_id not in REFUSABLE:
+                raise
+        else:
+            created.add(class_id)
+    return created
 
 
 def _low(raw: bytes) -> str:
@@ -122,6 +157,16 @@ def _wide(tokens: tuple[str, ...]) -> tuple[str, ...]:
 def _raw_controls(text: str) -> bool:
     """True for any character the product rule (`names.safe_text`) refuses, except newline, tab."""
     return any(c not in "\n\t" and not names.safe_text(c) for c in text)
+
+
+def _raw_names(fixture: Path) -> list[str]:
+    """Fixture entry names whose only characters refused by `names.safe_text` are newline or tab."""
+    found = []
+    for name in os.listdir(fixture):
+        refused = {c for c in name if not names.safe_text(c)}
+        if refused and refused <= {"\n", "\t"}:
+            found.append(name)
+    return found
 
 
 def _env_pids(marker: str, proc: Path = Path("/proc")) -> list[int]:
@@ -155,8 +200,9 @@ def _lingering(marker: str) -> list[int]:
     while pids and time.monotonic() < deadline:
         time.sleep(0.1)
         pids = _env_pids(marker)
-    # the test process never carries the marker, so its own pid in the list proves a broken filter
-    if os.getpid() in pids:
+    # neither the test process nor its parent carries the marker, and no pid <= 1 is ours to kill:
+    # any of them in the list proves a broken filter
+    if any(pid <= 1 or pid in (os.getpid(), os.getppid()) for pid in pids):
         raise RuntimeError("process filter matched the test process itself")
     for pid in pids:
         with contextlib.suppress(OSError):
@@ -236,16 +282,14 @@ def _shape_problems(command, argvs) -> list[str]:
 
 
 WITNESS_LIMITS = (
-    "writes to absolute paths outside the scanned dirs",
-    "encodings other than utf-8, utf-16 and hex",
-    "processes that outlive the run but hide the marker",
-    "direct stderr writers that bypass hooks",
-    "logging.basicConfig or own handlers",
-    "traceback.print_*, sys.__stderr__",
-    "inherited stderr of subprocesses and fork children",
-    "launchd or at jobs",
-    "extended attributes",
-    "pasteboard and syslog",
+    "only the stdout, stderr and files that the samples produce are checked",
+    "error exits that no sample reaches are not run",
+    "writes outside the scanned folders are not seen",
+    "other encodings than utf-8, utf-16 and hex, and split or wrapped tokens, are not found",
+    (
+        "process arguments, exit codes, extended attributes, system services and processes "
+        "that hide the marker are not checked"
+    ),
 )
 
 
@@ -263,22 +307,19 @@ def leak_violations(
     `fixture` is a template folder; `data` and `home` are scratch parents under which each
     command gets its own fresh data dir, HOME, TMPDIR, cwd and fixture copy (all scanned).
 
-    Remaining limits (a witness samples; it cannot prove absence):
-    - writes to absolute paths outside the scanned dirs
-    - encodings other than utf-8, utf-16 and hex (base64, compression, rot13, split tokens)
-    - processes that outlive the run but hide the marker (a detached child that replaces its
-      environment, and on macOS any system binary such as `/bin/sh`, whose environment `ps`
-      withholds)
-    - direct stderr writers that bypass hooks: logging.basicConfig or own handlers,
-      traceback.print_*, sys.__stderr__, inherited stderr of subprocesses and fork children
-    - launchd or at jobs
-    - extended attributes
-    - pasteboard and syslog
+    Limits (a witness samples; it cannot prove absence):
+    - only the stdout, stderr and files that the samples produce are checked
+    - error exits that no sample reaches are not run
+    - writes outside the scanned folders are not seen
+    - other encodings than utf-8, utf-16 and hex, and split or wrapped tokens, are not found
+    - process arguments, exit codes, extended attributes, system services and processes that hide the marker are not checked
+    anything else is not checked
     """
     package = _import_package(package_dir, package_name)
     commands = cli.iter_commands(package)
     violations: list[str] = []
     mode = "private" if private else "plain"
+    raw_names = _raw_names(fixture)
     for command in commands:
         work = home / command.name
         dirs = {n: work / n for n in ("home", "tmp", "cwd", "target")}
@@ -319,14 +360,22 @@ def leak_violations(
             violations.append(f"content-in-output: {command.name} ({mode})")
         if not private and _raw_controls(output):
             violations.append(f"raw-control-in-output: {command.name} ({mode})")
+        if not private and any(raw in output for raw in raw_names):
+            violations.append(f"raw-name-in-output: {command.name} ({mode})")
         found: list[tuple[str, str]] = []
         found += _scan("data", data_dir, private=private, data_root=True)
         found += _scan("home", dirs["home"], private=private, data_root=False)
         found += _scan("tmp", dirs["tmp"], private=private, data_root=False)
         found += _scan("cwd", dirs["cwd"], private=private, data_root=False)
-        for rel, _path, _is_file in _walk(dirs["target"]):
+        for rel, path, is_file in _walk(dirs["target"]):
             if _hit(rel.lower(), CONTENT_TOKENS):
                 found.append(("content-in-path", f"target/{rel}"))
+            if (
+                private
+                and (is_file or path.is_symlink())
+                and _hit(_low(_file_bytes(path)), _wide(NAME_TOKENS))
+            ):
+                found.append(("name-in-file", f"target/{rel}"))
         for kind, where in found:
             violations.append(f"{kind}: {command.name} ({mode}) {where}")
         if command.shows_names and not private:

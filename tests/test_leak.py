@@ -1,7 +1,9 @@
 """Subprocess leak witness derived from the command registry, and the reveal guard."""
 
 import ast
+import fcntl
 import importlib
+import inspect
 import os
 import re
 import shutil
@@ -16,7 +18,8 @@ from uuid import uuid4
 
 import leakfix
 import pytest
-from leakfix import CONTENT, NAME, leak_violations, make_fixture
+from leakfix import CONTENT, HOSTILE, NAME, leak_violations, make_fixture
+from subproc import child_env, run_group
 
 from tidyfold import cli, names
 from tidyfold.view import View
@@ -62,7 +65,7 @@ def test_fixture_valid(tmp_path):
     assert (tmp_path / "f" / leakfix.RAW_NAME).read_text() == CONTENT
     assert "\x1b" in leakfix.RAW_NAME
     assert "\u202e" in leakfix.RAW_NAME
-    assert (tmp_path / "f" / (NAME + "-dir") / "inner.txt").read_text() == CONTENT
+    assert (tmp_path / "f" / (NAME + "-dir") / (NAME + "-inner.txt")).read_text() == CONTENT
     if sh.which("pdftotext"):
         out = subprocess.run(
             ["pdftotext", str(tmp_path / "f" / (NAME + ".pdf")), "-"],
@@ -96,7 +99,8 @@ def register(sub):
     def func(args):
         target = Path(args.target)
         names = sorted(os.listdir(target))
-        n = [x for x in names if x.endswith(".txt") and x.isprintable()][0]
+        n = "zq" + "kanarie" + "name" + ".txt"
+        assert n in names
         content = (target / n).read_text()
         root = cli.data_dir()
 {body}
@@ -309,7 +313,7 @@ def test_witness_catches_raw_control_in_plain_output(tmp_path, monkeypatch):
     body = "for x in sorted(os.listdir(target)):\n    print(x)"
     pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
     _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=False)
-    assert kinds(v) == {"raw-control-in-output"}, v
+    assert kinds(v) == {"raw-control-in-output", "raw-name-in-output"}, v
 
 
 def test_witness_plain_mode_checks_controls_only_there(tmp_path, monkeypatch):
@@ -321,29 +325,22 @@ def test_witness_plain_mode_checks_controls_only_there(tmp_path, monkeypatch):
 
 # the product rule: output may hold only what `names.safe_text` accepts, plus newline and tab.
 # safe_text refuses U+2028, U+2029 and U+00A0 (Z*), so they count as raw characters now.
-RAW_CHARS = {
-    "esc": "\x1b",
-    "bidi": "\u202e",
-    "bell": "\x07",
-    "cr": "\r",
-    "line-separator": "\u2028",
-    "paragraph-separator": "\u2029",
-    "no-break-space": "\u00a0",
-    "private-use": "\ue000",
-    "unassigned": "\u0378",
-    "lone-surrogate": b"\xff".decode("utf-8", "surrogateescape"),
-    "combining-only": "\u0301",
-}
+LAYOUT = {"newline", "tab"}
+SOFT = {"unassigned", "lone-surrogate"}
 
 
-@pytest.mark.parametrize("char", sorted(RAW_CHARS))
+@pytest.mark.parametrize("char", sorted(set(HOSTILE) - LAYOUT))
 def test_raw_controls_flags(char):
-    assert leakfix._raw_controls("a" + RAW_CHARS[char] + "b")
+    assert leakfix._raw_controls("a" + HOSTILE[char] + "b")
 
 
-@pytest.mark.parametrize("char", sorted(RAW_CHARS))
+@pytest.mark.parametrize("char", sorted(HOSTILE))
 def test_raw_controls_agree_with_safe_text(char):
-    assert not names.safe_text(RAW_CHARS[char])
+    assert not names.safe_text(HOSTILE[char])
+
+
+def test_raw_controls_accepts_exactly_newline_and_tab():
+    assert {k for k, v in HOSTILE.items() if not leakfix._raw_controls(v)} == LAYOUT
 
 
 @pytest.mark.parametrize(
@@ -497,13 +494,7 @@ OWNERS = {"view.py", "apply.py", "undo.py", "report.py"}  # top-level files only
 
 FORMAT_PRIVATE = re.compile(r"\{[^}]*\._")
 
-GUARD_LIMITS = (
-    "names built at runtime from non-constant parts",
-    "operator.attrgetter or methodcaller with such names",
-    "aliases of getattr (g = getattr, builtins.getattr)",
-    "vars-like access through gc, inspect or sys.modules",
-    "rebinding self outside a method",
-)
+GUARD_LIMITS = ("anything that the Rules paragraph does not name is not detected",)
 
 
 def _dunder(attr: str) -> bool:
@@ -548,17 +539,13 @@ def reveal_violations(source: str, rel: str) -> list[str]:
 
     Scope: a tripwire against ACCIDENTAL reach by in-repo code written in good faith. In one
     Python process nothing can be sealed against reflection, so deliberate reflection is out of
-    scope; the gates of later parts review for it. NOT detected:
-    - names built at runtime from non-constant parts
-    - operator.attrgetter or methodcaller with such names
-    - aliases of getattr (g = getattr, builtins.getattr)
-    - vars-like access through gc, inspect or sys.modules
-    - rebinding self outside a method
+    scope; the gates of later parts review for it. Limits:
+    - anything that the Rules paragraph does not name is not detected
 
     Rules: the attributes `reveal` and `__dict__`; any attribute starting with `_` (other dunders
     excepted) unless its receiver is the bare name `self` or `cls`; any call of a dunder attribute
     except `super().__init__(...)`; calls to `vars`; `getattr`/`setattr` whose attribute argument
-    is not a str constant (after folding), or is a private-name str constant; str or bytes
+    is not a str constant (after folding), or is a str constant that starts with `_`; str or bytes
     constants equal to `reveal` or containing `names.json` or `view-key`; str constants holding a
     format field that reaches a private attribute; imports of `reveal`, `*` or private names from
     the view module. Before the str rules run, `+` of str constants and f-strings made only of
@@ -590,7 +577,7 @@ def reveal_violations(source: str, rel: str) -> list[str]:
                 what = "call vars"
             elif _bare(func, "getattr", "setattr") and len(node.args) >= 2:
                 folded = _fold(node.args[1])
-                if folded is None or _private_name(folded):
+                if folded is None or folded.startswith("_"):
                     what = f"call {func.id} with computed or private attribute"
         elif isinstance(node, ast.ImportFrom):
             from_view = node.module == "tidyfold.view" or (
@@ -647,6 +634,8 @@ CONTROLS = {
     "variable-getattr": "def f(v, n):\n    return getattr(v, n)\n",
     "variable-setattr": "def f(v, n):\n    setattr(v, n, 1)\n",
     "private-const-getattr": 'def f(v):\n    return getattr(v, "_map")\n',
+    "getattr-dunder-dict": 'def f(v):\n    return getattr(v, "__dict__")\n',
+    "setattr-dunder-class": 'def f(v, X):\n    setattr(v, "__class__", X)\n',
     "view-key-string": 'K = "private/view-key"\n',
     "reveal-string": 'K = "reveal"\n',
     "dunder-prefix-only": "def f(v):\n    return v.__secret\n",
@@ -828,7 +817,7 @@ FORMAT_CASES = {
     "raw-control": (
         fake("for x in sorted(os.listdir(target)):\n    print(x)"),
         False,
-        ["raw-control-in-output: alpha (plain)"],
+        ["raw-control-in-output: alpha (plain)", "raw-name-in-output: alpha (plain)"],
     ),
 }
 
@@ -1123,3 +1112,312 @@ def test_reveal_guard_violation_text(case):
 )
 def test_reveal_guard_allows_more(tmp_path, source):
     assert planted(tmp_path, source) == []
+
+
+# ------------------------------------------------------------------ rev 7: derived fixture, closed world
+
+EXPECTED_CLASSES = {
+    "esc",
+    "bidi",
+    "bell",
+    "cr",
+    "line-separator",
+    "paragraph-separator",
+    "no-break-space",
+    "private-use",
+    "unassigned",
+    "lone-surrogate",
+    "combining-only",
+    "newline",
+    "tab",
+    "lri",
+    "zwj",
+    "filler",
+}
+
+
+def test_hostile_table_has_every_class_once():
+    assert set(HOSTILE) == EXPECTED_CLASSES
+    assert len(set(HOSTILE.values())) == len(HOSTILE)
+    assert HOSTILE["lri"] == chr(0x2066)
+    assert HOSTILE["zwj"] == chr(0x200D)
+    assert HOSTILE["filler"] == chr(0x3164)
+    assert HOSTILE["newline"] == chr(10)
+    assert HOSTILE["tab"] == chr(9)
+
+
+def test_fixture_covers_every_class(tmp_path):
+    folder = tmp_path / "f"
+    created = leakfix.make_fixture(folder)
+    assert set(HOSTILE) - created <= SOFT
+    if sys.platform == "linux":
+        assert created == set(HOSTILE)
+    for class_id in created:
+        path = folder / (NAME + HOSTILE[class_id] + "-" + class_id + ".txt")
+        assert path.read_text(encoding="utf-8") == CONTENT
+
+
+def test_fixture_names_carry_the_token(tmp_path):
+    leakfix.make_fixture(tmp_path / "f")
+    parts = [
+        part
+        for _dirpath, dirnames, filenames in os.walk(tmp_path / "f")
+        for part in dirnames + filenames
+    ]
+    assert parts
+    assert all(NAME in part for part in parts)
+
+
+def picky_write(monkeypatch, failing: str):
+    real = Path.write_text
+
+    def write_text(self, *args, **kwargs):
+        if self.name.endswith(failing):
+            raise OSError(92, "refused")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+
+
+@pytest.mark.parametrize("class_id", sorted(SOFT))
+def test_fixture_allows_a_refused_name_for_two_classes(tmp_path, monkeypatch, class_id):
+    picky_write(monkeypatch, "-" + class_id + ".txt")
+    created = leakfix.make_fixture(tmp_path / "f")
+    assert class_id not in created
+    assert set(HOSTILE) - SOFT <= created <= set(HOSTILE) - {class_id}
+
+
+@pytest.mark.parametrize("class_id", sorted(set(HOSTILE) - SOFT))
+def test_fixture_error_fails_for_every_other_class(tmp_path, monkeypatch, class_id):
+    picky_write(monkeypatch, "-" + class_id + ".txt")
+    with pytest.raises(OSError, match="refused"):
+        leakfix.make_fixture(tmp_path / "f")
+
+
+RAW_NAME_CONTROLS = {
+    "strip-listed-ranges": (
+        (
+            "import re\n"
+            "for x in sorted(os.listdir(target)):\n"
+            '    print(re.sub("[\\\\x00-\\\\x1f" + chr(0x202A) + "-" + chr(0x202E) + "]", "", x))'
+        ),
+        {"raw-control-in-output"},
+    ),
+    "printable-or-repr": (
+        "for x in sorted(os.listdir(target)):\n    print(x if x.isprintable() else repr(x))",
+        {"raw-control-in-output"},
+    ),
+    "layout-names-only": (
+        'for x in sorted(os.listdir(target)):\n    if "\\n" in x or "\\t" in x:\n        print(x)',
+        {"raw-name-in-output"},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(RAW_NAME_CONTROLS))
+def test_witness_plain_mode_raw_name_controls(tmp_path, monkeypatch, case):
+    body, expected = RAW_NAME_CONTROLS[case]
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=False)
+    assert kinds(v) == expected, v
+
+
+def test_witness_raw_name_check_is_plain_mode_only(tmp_path, monkeypatch):
+    body = (
+        'for x in sorted(os.listdir(target)):\n    if "\\n" in x or "\\t" in x:\n        print(x)'
+    )
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert kinds(v) == {"name-in-output"}, v
+
+
+def test_raw_names_are_the_fixture_entries_with_only_layout_characters(tmp_path):
+    leakfix.make_fixture(tmp_path / "f")
+    found = leakfix._raw_names(tmp_path / "f")
+    assert sorted(found) == sorted(NAME + HOSTILE[k] + "-" + k + ".txt" for k in sorted(LAYOUT))
+
+
+TARGET_FILE_CASES = {
+    "target-file-content": (
+        'Path(target, "notes.log").write_text(n)',
+        ["name-in-file: alpha (private) target/notes.log"],
+    ),
+    "harmless-text": ('Path(target, "notes.log").write_text("harmless")', []),
+}
+
+
+@pytest.mark.parametrize("case", sorted(TARGET_FILE_CASES))
+def test_witness_scans_file_contents_in_the_target(tmp_path, monkeypatch, case):
+    body, expected = TARGET_FILE_CASES[case]
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert v == expected
+
+
+def test_witness_does_not_scan_target_paths_for_names(tmp_path, monkeypatch):
+    pkg_dir, pkg_name = make_package(
+        tmp_path, monkeypatch, fake('Path(target, n + ".bak").touch()')
+    )
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert v == []
+
+
+def test_witness_does_not_scan_target_files_for_content(tmp_path, monkeypatch):
+    body = 'Path(target, "notes.log").write_text(content)'
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert v == []
+
+
+WITNESS_LIMITS_NOW = (
+    "only the stdout, stderr and files that the samples produce are checked",
+    "error exits that no sample reaches are not run",
+    "writes outside the scanned folders are not seen",
+    "other encodings than utf-8, utf-16 and hex, and split or wrapped tokens, are not found",
+    (
+        "process arguments, exit codes, extended attributes, system services and processes "
+        "that hide the marker are not checked"
+    ),
+)
+
+
+def test_witness_limits_are_the_closed_world_statement():
+    assert leakfix.WITNESS_LIMITS == WITNESS_LIMITS_NOW
+    doc = leak_violations.__doc__
+    assert doc.rstrip().endswith("anything else is not checked")
+    assert doc.index(WITNESS_LIMITS_NOW[-1]) < doc.index("anything else is not checked")
+
+
+def test_guard_limits_are_the_closed_world_statement():
+    assert GUARD_LIMITS == ("anything that the Rules paragraph does not name is not detected",)
+
+
+# ------------------------------------------------------------------ rev 7: helper pins
+
+
+@pytest.mark.parametrize("bad", [0, 1, -1], ids=["zero", "init", "negative"])
+def test_lingering_refuses_a_pid_that_is_not_a_child(monkeypatch, bad):
+    kills = []
+    monkeypatch.setattr(leakfix, "_env_pids", lambda marker: [4242, bad])
+    monkeypatch.setattr(leakfix.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    with pytest.raises(RuntimeError) as info:
+        leakfix._lingering("m")
+    assert str(info.value) == "process filter matched the test process itself"
+    assert kills == []
+
+
+def test_lingering_refuses_the_parent_process(monkeypatch):
+    kills = []
+    monkeypatch.setattr(leakfix, "_env_pids", lambda marker: [4242, os.getppid()])
+    monkeypatch.setattr(leakfix.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    with pytest.raises(RuntimeError) as info:
+        leakfix._lingering("m")
+    assert str(info.value) == "process filter matched the test process itself"
+    assert kills == []
+
+
+def test_lingering_still_kills_one_ordinary_pid(monkeypatch):
+    kills = []
+    monkeypatch.setattr(leakfix, "_env_pids", lambda marker: [4242])
+    monkeypatch.setattr(leakfix.os, "kill", lambda pid, sig: kills.append((pid, sig)))
+    assert leakfix._lingering("m") == [4242]
+    assert kills == [(4242, signal.SIGKILL)]
+
+
+def test_env_pids_proc_branch_never_asks_ps(monkeypatch, tmp_path):
+    no_kill(monkeypatch)
+
+    def fail(*args, **kwargs):
+        pytest.fail("ps must not be called when /proc exists")
+
+    monkeypatch.setattr(leakfix, "subprocess", SimpleNamespace(run=fail))
+    marker = uuid4().hex
+    entry = f"{leakfix.MARKER_VAR}={marker}".encode()
+    (tmp_path / "self").mkdir()
+    (tmp_path / "self" / "environ").write_bytes(b"A=1\0")
+    (tmp_path / "100").mkdir()
+    (tmp_path / "100" / "environ").write_bytes(entry + b"\0")
+    assert leakfix._env_pids(marker, proc=tmp_path) == [100]
+
+
+def test_env_pids_proc_default_is_the_real_proc():
+    assert inspect.signature(leakfix._env_pids).parameters["proc"].default == Path("/proc")
+
+
+GROUP_CHILD = """\
+import fcntl, os, subprocess, sys, time
+
+lock_path, ready, seconds = sys.argv[1:4]
+f = open(lock_path, "w")
+fcntl.flock(f, fcntl.LOCK_EX)
+grand = (
+    "import os, sys, time\\n"
+    "os.fstat(int(sys.argv[1]))\\n"
+    "with open(sys.argv[2], 'w') as g:\\n"
+    "    g.write('ready')\\n"
+    "time.sleep(float(sys.argv[3]))\\n"
+)
+subprocess.Popen(
+    [sys.executable, "-c", grand, str(f.fileno()), ready, seconds],
+    pass_fds=[f.fileno()],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+)
+deadline = time.monotonic() + 10
+while not os.path.exists(ready) and time.monotonic() < deadline:
+    time.sleep(0.05)
+sys.exit(0 if os.path.exists(ready) else 7)
+"""
+
+
+def lock_is_free(path, seconds):
+    """True once this process gets the lock, trying for up to `seconds`."""
+    deadline = time.monotonic() + seconds
+    with open(path, "w") as f:
+        while True:
+            try:
+                fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.05)
+            else:
+                return True
+
+
+def group_child(tmp_path):
+    script = tmp_path / "child.py"
+    script.write_text(GROUP_CHILD)
+    return script, tmp_path / "lock", tmp_path / "ready"
+
+
+def test_run_group_kills_the_whole_group(tmp_path):
+    script, lock, ready = group_child(tmp_path)
+    argv = [sys.executable, str(script), str(lock), str(ready), "20"]
+    rc, _out, _err = run_group(argv, env=child_env())
+    assert rc == 0
+    assert ready.read_text() == "ready"
+    assert lock_is_free(lock, 5)
+
+
+def test_grandchild_keeps_the_lock_without_the_group_kill(tmp_path):
+    import subprocess
+
+    script, lock, ready = group_child(tmp_path)
+    try:
+        done = subprocess.run(
+            [sys.executable, str(script), str(lock), str(ready), "5"],
+            env=child_env(),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            timeout=20,
+            check=False,
+        )
+        assert done.returncode == 0
+        assert ready.exists()
+        assert not lock_is_free(lock, 0)
+    finally:
+        assert lock_is_free(lock, 10)
