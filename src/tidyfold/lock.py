@@ -9,7 +9,7 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import Self
 
-from tidyfold import datafs, paths
+from tidyfold import datafs, paths, strictjson
 
 _NAME = re.compile(r"lock-(-?[0-9]+)-([0-9]+)")
 _MAX_RECORD = 65536
@@ -110,7 +110,7 @@ def _record_path(fd: int, hkey: tuple[int, int]) -> str | None:
         data = os.pread(fd, _MAX_RECORD + 1, 0)
         if len(data) > _MAX_RECORD:
             return None
-        rec = json.loads(data.decode("utf-8"))
+        rec = strictjson.loads(data)
         if not isinstance(rec, dict):
             return None
         path = rec.get("path")

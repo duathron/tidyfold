@@ -2,6 +2,7 @@ import http.server
 import json
 import os
 import socket
+import socketserver
 import subprocess
 import threading
 import time
@@ -23,9 +24,18 @@ def free_port() -> int:
     return port
 
 
+class _NoLookupServer(http.server.ThreadingHTTPServer):
+    """No reverse DNS at bind time (the stock `server_bind` calls `socket.getfqdn`)."""
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "127.0.0.1"
+        self.server_port = self.server_address[1]
+
+
 class Srv:
     def __init__(self, handler):
-        self.httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.httpd = _NoLookupServer(("127.0.0.1", 0), handler)
         self.httpd.daemon_threads = True
         self.port = self.httpd.server_address[1]
         self.t = threading.Thread(target=self.httpd.serve_forever, daemon=True)
@@ -125,6 +135,15 @@ def drip(c, srv, data: bytes, gap=0.3, total=30.0):
 def test_spec_from():
     eff = config.effective(None, {"ollama_port": 12345})
     assert backend.spec_from(eff) == BackendSpec("pplx-decider", 12345, "30m")
+
+
+def test_test_server_does_no_reverse_lookup(monkeypatch):
+    def boom(*a, **k):
+        raise AssertionError("socket.getfqdn called while binding the test server")
+
+    monkeypatch.setattr(socket, "getfqdn", boom)
+    with Srv(fixed(ver_body("9.9.9"))) as s:
+        assert backend.version(spec_for(s.port)) == Probe("ok", "9.9.9")
 
 
 # ---- version ---------------------------------------------------------------

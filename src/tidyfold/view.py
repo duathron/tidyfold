@@ -15,7 +15,7 @@ import stat
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
-from tidyfold import datafs, names
+from tidyfold import datafs, names, strictjson
 
 PLACEHOLDER_RE = re.compile(r"entry-[0-9a-f]{12}")
 _KEY_RE = re.compile(r"[0-9a-f]{64}")
@@ -69,7 +69,7 @@ def _load_names(root: Path, run_rel: PurePosixPath, key: bytes) -> dict[str, str
     if got is None:
         return {}
     try:
-        obj = json.loads(got[0].decode("utf-8"))
+        obj = strictjson.loads(got[0])
     except (ValueError, RecursionError) as e:
         raise ValueError("placeholder map unreadable") from e
     if not isinstance(obj, dict):

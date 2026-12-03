@@ -9,6 +9,7 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import ClassVar
 
+from tidyfold import strictjson
 from tidyfold.view import UserError
 
 
@@ -85,7 +86,7 @@ def _validate(key: str, spec: Spec, v: object) -> object:
 def _read_file(user_file: Path) -> dict:
     try:
         raw = user_file.read_bytes()
-        obj = json.loads(raw.decode("utf-8"))
+        obj = strictjson.loads(raw)
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, RecursionError) as e:
