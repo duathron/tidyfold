@@ -157,6 +157,62 @@ def test_non_ascii_name_is_not_quoted(tmp_path, monkeypatch, capsys, _git_env):
     assert capsys.readouterr().out.splitlines() == ["LIGHT"]
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md", "sub/CLAUDE.md", "sub/dir/AGENTS.md"],
+)
+def test_agent_docs_are_high(path):
+    level, why = tier.classify([path])
+    assert level == "HIGH"
+    assert [p for p, _ in why] == [path]
+
+
+@pytest.mark.parametrize(
+    "path", ["Skills/x/SKILL.md", ".Claude-Plugin/commands/run.md", "claude.MD"]
+)
+def test_overrides_ignore_case(path):
+    assert tier.classify([path])[0] == "HIGH"
+
+
+def test_plain_docs_stay_light():
+    assert tier.classify(["docs/notes.md"]) == ("LIGHT", [])
+
+
+def test_option_injection_via_base_is_refused(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert tier.main(["--output=" + str(tmp_path / "pwn")]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert cap.err.strip()
+    assert list(tmp_path.glob("pwn*")) == []
+
+
+def test_symlink_change_is_high(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    (repo / "notes.md").symlink_to("src/tidyfold/x.py")
+    commit_all(repo)
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "HIGH"
+    assert lines[1] == "notes.md  (symlink or submodule)"
+
+
+def test_non_utf8_name_does_not_raise(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    (repo / "blob.txt").write_text("a")
+    sha = git(repo, "hash-object", "-w", "blob.txt").stdout.decode().strip()
+    name = b"src/\xff.py"
+    git(repo, "update-index", "--add", "--cacheinfo", b"100644," + sha.encode() + b"," + name)
+    git(repo, "commit", "-q", "-m", "odd")
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[0] == "HIGH"
+    assert out[1].endswith("  (not on the LIGHT list)")
+
+
 def test_main_bad_base_exits_2(tmp_path, monkeypatch, capsys, _git_env):
     repo = make_repo(tmp_path)
     monkeypatch.chdir(repo)
