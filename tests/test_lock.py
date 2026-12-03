@@ -463,15 +463,15 @@ def test_lock_dir_refuses_a_link_planted_during_mkdir(root, tmp_path, monkeypatc
     real = os.mkdir
 
     def planting(path, *args, **kw):
-        if Path(path) == locks:
-            os.symlink(elsewhere, path)
+        if path == "locks" and kw.get("dir_fd") is not None:
+            os.symlink(elsewhere, path, dir_fd=kw["dir_fd"])
             raise FileExistsError(17, "exists")
         return real(path, *args, **kw)
 
     monkeypatch.setattr(lock.os, "mkdir", planting)
     with pytest.raises(lock.LockError) as e:
         lock.lock_dir(root)
-    assert str(e.value) == f"lock folder unusable: {locks}"
+    assert str(e.value).startswith(f"lock folder unusable: {locks}: ")
     assert os.listdir(elsewhere) == []
 
 
@@ -656,9 +656,9 @@ def test_new_lock_folders_are_created_with_0700(root, monkeypatch):
         with monkeypatch.context() as m:
 
             def no_chmod(*args, **kwargs):
-                pytest.fail("lock_dir must not need chmod for new folders")
+                pytest.fail("lock_dir must not need fchmod for new folders")
 
-            m.setattr(lock.os, "chmod", no_chmod)
+            m.setattr(lock.os, "fchmod", no_chmod)
             lock.lock_dir(root)
         assert mode_of(root / "runs" / "locks") == 0o700
         assert mode_of(root / "runs" / "locks" / "private") == 0o700
@@ -732,3 +732,190 @@ def test_acquire_states_the_moved_lock_limit():
         "Limit: if a held lock file, or any folder it is in, is moved or deleted, "
         "a second run can take the same folder or one above or below it."
     ) in doc
+
+
+def current_umask():
+    value = os.umask(0)
+    os.umask(value)
+    return value
+
+
+@pytest.mark.parametrize(
+    "error", [OSError(errno.EIO, "io error"), KeyboardInterrupt()], ids=["eio", "interrupt"]
+)
+def test_interrupted_creation_leaves_a_usable_lock_file(root, tmp_path, monkeypatch, error):
+    x, y = mk(tmp_path, "x", "y")
+    real = lock.datafs.durable_fsync
+
+    def failing(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            raise error
+        return real(fd)
+
+    try:
+        old = os.umask(0o277)
+        try:
+            with monkeypatch.context() as m:
+                m.setattr(lock.datafs, "durable_fsync", failing)
+                expected = lock.LockError if isinstance(error, OSError) else KeyboardInterrupt
+                with pytest.raises(expected):
+                    lock.acquire(root, x)
+            assert current_umask() == 0o277
+        finally:
+            os.umask(old)
+        old = os.umask(0o022)
+        try:
+            lock.acquire(root, x).release()
+            lock.acquire(root, y).release()
+        finally:
+            os.umask(old)
+        assert mode_of(lock_file(root, x)) == 0o600
+    finally:
+        restore_modes(root)
+
+
+@pytest.mark.parametrize("part", ["locks", "private"])
+def test_lock_dir_never_follows_a_swapped_folder(root, tmp_path, monkeypatch, part):
+    lock.lock_dir(root)
+    elsewhere = mk(tmp_path, "elsewhere")
+    os.chmod(elsewhere, 0o755)
+    folder = root / "runs" / "locks"
+    if part == "private":
+        folder = folder / "private"
+    real = os.open
+    state = {"done": False}
+
+    def swapping(path, flags, mode=0o777, *, dir_fd=None):
+        if path == part and dir_fd is not None and not state["done"]:
+            state["done"] = True
+            os.rename(folder, tmp_path / "old")
+            os.symlink(elsewhere, folder)
+        return real(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(lock.os, "open", swapping)
+    with pytest.raises(lock.LockError) as e:
+        lock.lock_dir(root)
+    assert state["done"]
+    assert str(e.value).startswith("lock folder unusable: ")
+    assert os.listdir(elsewhere) == []
+    assert mode_of(elsewhere) == 0o755
+
+
+@pytest.mark.parametrize("mask", [0o022, 0o277], ids=oct)
+def test_umask_is_restored(root, tmp_path, mask):
+    x, y = mk(tmp_path, "x", "y")
+    other = tmp_path / "root2"
+    ensure_data_root(other)
+    (other / "runs" / "locks").write_text("f")
+    try:
+        old = os.umask(mask)
+        try:
+            lock.acquire(root, x).release()
+            assert current_umask() == mask
+            with pytest.raises(lock.LockError):
+                lock.acquire(other, x)
+            assert current_umask() == mask
+            lock_file(root, y).symlink_to(tmp_path / "nowhere")
+            with pytest.raises(lock.LockError):
+                lock.acquire(root, y)
+            assert current_umask() == mask
+        finally:
+            os.umask(old)
+    finally:
+        restore_modes(root)
+
+
+@pytest.mark.parametrize("case", ["success", "error"])
+def test_lock_dir_closes_its_fds(root, monkeypatch, case):
+    if case == "error":
+        (root / "runs" / "locks").mkdir()
+        (root / "runs" / "locks" / "private").write_text("f")
+    fds = []
+    real = os.open
+
+    def spy(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real(path, flags, mode, dir_fd=dir_fd)
+        fds.append(fd)
+        return fd
+
+    with monkeypatch.context() as m:
+        m.setattr(lock.os, "open", spy)
+        if case == "error":
+            with pytest.raises(lock.LockError):
+                lock.lock_dir(root)
+        else:
+            lock.lock_dir(root)
+    assert fds
+    for fd in fds:
+        assert_closed(fd)
+
+
+@pytest.mark.parametrize("key", [(1, 2), (0, 0), (-5, 7), (-(2**31), 2**63)], ids=str)
+def test_scan_pattern_accepts_every_lock_name(key):
+    m = lock._NAME.fullmatch(lock.lock_name(key).name)
+    assert m is not None
+    assert (int(m.group(1)), int(m.group(2))) == key
+
+
+class ShiftedDevice:
+    """os with stat() results whose st_dev is shifted for paths below base."""
+
+    def __init__(self, base, shift):
+        self._base = str(base)
+        self._shift = shift
+
+    def __getattr__(self, name):
+        return getattr(os, name)
+
+    def stat(self, path, *args, **kw):
+        r = os.stat(path, *args, **kw)
+        if isinstance(path, (str, Path)) and (str(path) + "/").startswith(self._base + "/"):
+            values = list(r)
+            values[2] = r.st_dev + self._shift
+            return os.stat_result(values)
+        return r
+
+
+@pytest.mark.parametrize("shift", [0, -(2**31)], ids=["normal", "negative"])
+@pytest.mark.parametrize("case", ["child", "parent"])
+def test_negative_device_number_conflicts(root, tmp_path, monkeypatch, case, shift):
+    parent, child = mk(tmp_path / "t", "p", "p/child")
+    held_folder, wanted = (parent, child) if case == "child" else (child, parent)
+    monkeypatch.setattr(lock, "os", ShiftedDevice(tmp_path / "t", shift))
+    holder = lock.acquire(root, held_folder)
+    try:
+        with pytest.raises(lock.LockBusy):
+            lock.acquire(root, wanted)
+    finally:
+        holder.release()
+
+
+def test_lock_dir_repairs_the_opened_folder_not_its_path(root, tmp_path, monkeypatch):
+    lock.lock_dir(root)
+    private = root / lock.LOCK_DIR
+    os.chmod(private, 0o755)
+    elsewhere = mk(tmp_path, "elsewhere")
+    os.chmod(elsewhere, 0o755)
+    ino = os.lstat(private).st_ino
+    old = tmp_path / "old"
+    real_fstat = os.fstat
+    state = {"done": False}
+
+    class Proxy:
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+        def fstat(self, fd):
+            r = real_fstat(fd)
+            if not state["done"] and stat.S_ISDIR(r.st_mode) and r.st_ino == ino:
+                state["done"] = True
+                os.rename(private, old)
+                private.symlink_to(elsewhere)
+            return r
+
+    monkeypatch.setattr(lock, "os", Proxy())
+    lock.lock_dir(root)
+    assert state["done"]
+    assert mode_of(elsewhere) == 0o755
+    assert os.listdir(elsewhere) == []
+    assert mode_of(old) == 0o700

@@ -1,5 +1,6 @@
 """Folder lock (D12): one flock per target folder; ancestors and descendants conflict."""
 
+import contextlib
 import fcntl
 import json
 import os
@@ -10,7 +11,7 @@ from typing import Self
 
 from tidyfold import datafs, paths
 
-_NAME = re.compile(r"lock-([0-9]+)-([0-9]+)")
+_NAME = re.compile(r"lock-(-?[0-9]+)-([0-9]+)")
 _MAX_RECORD = 65536
 LOCK_DIR = PurePosixPath("runs/locks/private")
 
@@ -44,27 +45,45 @@ def lock_name(key: tuple[int, int]) -> PurePosixPath:
     return LOCK_DIR / f"lock-{key[0]}-{key[1]}"
 
 
+@contextlib.contextmanager
+def _owner_only():
+    """Create things with no rights for group or others; the umask is put back afterwards."""
+    old = os.umask(0o077)
+    try:
+        yield
+    finally:
+        os.umask(old)
+
+
+_DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
 def lock_dir(root: Path) -> Path:
     """The lock folder under root, created if missing; LockError if any part is unsafe."""
-    path = root
+    path, fd = root, -1
     try:
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
         for part in ("runs", "locks", "private"):
             path = path / part
             try:
-                st = os.lstat(path)
+                child = os.open(part, _DIR, dir_fd=fd)
             except FileNotFoundError:
-                try:
-                    os.mkdir(path, 0o700)
-                except FileExistsError:
-                    pass
-                st = os.lstat(path)
-            if not stat.S_ISDIR(st.st_mode):
-                raise LockError(f"lock folder unusable: {path}")
-            if stat.S_IMODE(st.st_mode) != 0o700:
-                os.chmod(path, 0o700)
+                with _owner_only():
+                    try:
+                        os.mkdir(part, 0o700, dir_fd=fd)
+                    except FileExistsError:
+                        pass
+                child = os.open(part, _DIR, dir_fd=fd)
+            parent, fd = fd, child
+            os.close(parent)
+            if stat.S_IMODE(os.fstat(fd).st_mode) != 0o700:
+                os.fchmod(fd, 0o700)
     except OSError as e:
         raise LockError(f"lock folder unusable: {path}: {e}") from e
-    return path
+    finally:
+        if fd >= 0:
+            os.close(fd)
+    return root / LOCK_DIR
 
 
 class Lock:
@@ -166,11 +185,11 @@ def acquire(root: Path, target: Path) -> Lock:
     rel = lock_name(key)
     lock_dir(root)
     try:
-        fd = datafs.open_fd(root, rel, create=True)
+        with _owner_only():
+            fd = datafs.open_fd(root, rel, create=True)
     except (ValueError, OSError) as e:
         raise LockError(f"lock file unusable: {root / rel}: {e}") from e
     try:
-        os.fchmod(fd, 0o600)
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         try:
