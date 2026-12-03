@@ -9,6 +9,7 @@ import conftest
 import pytest
 
 CONFTEST_TEXT = Path(conftest.__file__).read_text()
+JSONTRAP_TEXT = (Path(conftest.__file__).parent / "jsontrap.py").read_text()  # conftest imports it
 REPO = Path(conftest.__file__).resolve().parents[1]
 
 
@@ -42,6 +43,7 @@ def fake(tmp_path, monkeypatch):
 
 def _run(pytester, body):
     pytester.makeconftest(CONFTEST_TEXT)
+    pytester.makepyfile(jsontrap=JSONTRAP_TEXT)
     pytester.makepyfile(test_planted=textwrap.dedent(body))
     return pytester.runpytest_subprocess(timeout=45)
 
@@ -202,6 +204,7 @@ def test_broken_symlink_created(pytester, fake):
 
 def test_missing_start_snapshot_fails(pytester, fake):
     pytester.makeconftest(CONFTEST_TEXT + "\n\ndef pytest_sessionstart(session):\n    pass\n")
+    pytester.makepyfile(jsontrap=JSONTRAP_TEXT)
     pytester.makepyfile(test_planted="def test_x():\n    pass\n")
     res = pytester.runpytest_subprocess(timeout=45)
     assert res.ret != 0

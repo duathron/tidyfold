@@ -1,5 +1,6 @@
 import ast
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -112,6 +113,10 @@ def test_max_depth_parameter():
     assert strictjson.loads(b"[]", max_depth=1) == []
 
 
+def test_strictjson_exposes_no_json_name():
+    assert not hasattr(strictjson, "json")
+
+
 def test_max_depth_constant():
     assert strictjson.MAX_DEPTH == 32
 
@@ -120,7 +125,7 @@ def test_recursion_error_converted(monkeypatch):
     def boom(*a, **k):
         raise RecursionError("x")
 
-    monkeypatch.setattr(strictjson.json, "loads", boom)
+    monkeypatch.setattr(strictjson._json, "loads", boom)
     with pytest.raises(ValueError) as ei:
         strictjson.loads(b"[1]")
     assert isinstance(ei.value.__cause__, RecursionError)
@@ -128,16 +133,42 @@ def test_recursion_error_converted(monkeypatch):
 
 _JSON_MODULES = {"json", "_json"}
 
+# Regression guard only. What this static scan does NOT see (the runtime trap in conftest.py
+# covers code the tests execute; code no test executes is covered by neither):
+GUARD_LIMITS = [
+    "sys.modules['json']",
+    "json.dumps.__globals__",
+    "getattr / eval / exec on a computed name",
+    "builtins.__import__",
+    "pkgutil.resolve_name",
+    "_json / json.scanner used directly under another spelling",
+]
 
-def json_violations(source: str, import_module_allowed: int = 0) -> list[str]:
-    """Allow-list: a bare `import json` and the name `json` only as the value of `.dumps`.
 
-    `import_module_allowed` = how many `importlib.import_module` uses this file may have.
-    """
+def _import_module_ok(call: ast.Call) -> bool:
+    """Only `import_module(f"{package.__name__}...")` (or an f-string led by a safe constant)."""
+    if len(call.args) != 1 or call.keywords:
+        return False
+    arg = call.args[0]
+    if not isinstance(arg, ast.JoinedStr) or not arg.values:
+        return False
+    first = arg.values[0]
+    if isinstance(first, ast.Constant):
+        return isinstance(first.value, str) and not first.value.lstrip("_").startswith("json")
+    return (
+        isinstance(first, ast.FormattedValue)
+        and isinstance(first.value, ast.Attribute)
+        and first.value.attr == "__name__"
+        and isinstance(first.value.value, ast.Name)
+        and first.value.value.id == "package"
+    )
+
+
+def json_violations(source: str) -> list[str]:
+    """Allow-list: a bare `import json` and the name `json` only as the value of `.dumps`."""
     tree = ast.parse(source)
     allowed: set[int] = set()
     out: list[str] = []
-    import_module_seen = 0
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Attribute)
@@ -146,12 +177,13 @@ def json_violations(source: str, import_module_allowed: int = 0) -> list[str]:
             and node.value.id == "json"
         ):
             allowed.add(id(node.value))
-        if isinstance(node, ast.Attribute) and node.attr == "import_module":
-            import_module_seen += 1
-            if import_module_seen > import_module_allowed:
+        if isinstance(node, ast.Call):
+            f = node.func
+            name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
+            if name == "import_module" and not _import_module_ok(node):
                 out.append(f"line {node.lineno}: import_module")
-        if isinstance(node, ast.Name) and node.id in ("__import__", "import_module"):
-            out.append(f"line {node.lineno}: {node.id}")
+        if isinstance(node, ast.Name) and node.id == "__import__":
+            out.append(f"line {node.lineno}: __import__")
         if isinstance(node, ast.Import):
             for a in node.names:
                 root = a.name.split(".")[0]
@@ -182,6 +214,9 @@ PLANTED = [
     'import json\nvars(json)["loads"]',
     "import json\njson.JSONDecoder()",
     "import json\njson.loads(x)",
+    'import importlib\nimportlib.import_module("json").loads(x)',
+    'import importlib\nimportlib.import_module(f"json{x}")',
+    "import importlib\nimportlib.import_module(name)",
 ]
 
 
@@ -191,34 +226,53 @@ def test_json_violations_catches_each_bypass(source):
 
 
 @pytest.mark.parametrize(
-    "source", ["import json\njson.dumps(x)", "import json\n", "import json\nx = json.dumps(1)"]
+    "source",
+    [
+        "import json\njson.dumps(x)",
+        "import json\n",
+        "import json\nx = json.dumps(1)",
+        'import importlib\nimportlib.import_module(f"{package.__name__}.{info.name}")',
+    ],
 )
-def test_json_violations_allows_dumps(source):
+def test_json_violations_allows(source):
     assert json_violations(source) == []
 
 
-def test_json_violations_import_module_budget():
-    two = "import importlib\nimportlib.import_module(a)\nimportlib.import_module(b)"
-    assert len(json_violations(two, import_module_allowed=1)) == 1
-    assert json_violations(two, import_module_allowed=2) == []
+def scan_tree(src_dir: Path) -> tuple[list[str], dict[str, list[str]]]:
+    scanned = sorted(p.relative_to(src_dir).as_posix() for p in src_dir.rglob("*.py"))
+    offenders = {}
+    for rel in scanned:
+        if rel == "strictjson.py":
+            continue
+        found = json_violations((src_dir / rel).read_text(encoding="utf-8"))
+        if found:
+            offenders[rel] = found
+    return scanned, offenders
 
 
-# cli.py loads its own sub-modules by f-string name (`_register_all`); it reads no JSON.
-IMPORT_MODULE_BUDGET = {"cli.py": 1}
+def derived_py_files(src_dir: Path) -> list[str]:
+    out = []
+    for dirpath, _dirs, files in os.walk(src_dir):
+        for f in files:
+            if f.endswith(".py"):
+                out.append((Path(dirpath) / f).relative_to(src_dir).as_posix())
+    return sorted(out)
+
+
+def test_planted_subpackage_file_is_flagged(tmp_path):
+    (tmp_path / "sub" / "deep").mkdir(parents=True)
+    (tmp_path / "ok.py").write_text("import json\njson.dumps(1)\n")
+    (tmp_path / "sub" / "deep" / "bad.py").write_text("import json as j\nj.loads(x)\n")
+    scanned, offenders = scan_tree(tmp_path)
+    assert scanned == ["ok.py", "sub/deep/bad.py"]
+    assert list(offenders) == ["sub/deep/bad.py"]
 
 
 def test_no_other_json_reader():
     src_dir = Path(__file__).resolve().parents[1] / "src" / "tidyfold"
-    scanned = []
-    offenders = {}
-    for p in sorted(src_dir.glob("*.py")):
-        if p.name == "strictjson.py":
-            continue
-        scanned.append(p.name)
-        found = json_violations(p.read_text(encoding="utf-8"), IMPORT_MODULE_BUDGET.get(p.name, 0))
-        if found:
-            offenders[p.name] = found
-    assert {"ledger.py", "config.py", "view.py", "lock.py", "backend.py"} <= set(scanned)
+    scanned, offenders = scan_tree(src_dir)
+    assert scanned == derived_py_files(src_dir)
+    assert {"ledger.py", "config.py", "view.py", "lock.py", "backend.py", "cli.py"} <= set(scanned)
     assert offenders == {}
 
 

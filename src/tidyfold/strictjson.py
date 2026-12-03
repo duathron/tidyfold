@@ -4,7 +4,7 @@ Raises ValueError only (RecursionError anywhere in decode, parse or depth walk i
 Depth is checked after parsing, iteratively.
 """
 
-import json
+import json as _json
 
 MAX_DEPTH = 32
 
@@ -38,7 +38,7 @@ def _depth(value: object) -> int:
 
 def loads(raw: bytes, *, max_depth: int = MAX_DEPTH) -> object:
     try:
-        value = json.loads(raw.decode("utf-8"), parse_constant=_reject, parse_float=_finite)
+        value = _json.loads(raw.decode("utf-8"), parse_constant=_reject, parse_float=_finite)
         too_deep = _depth(value) > max_depth
     except RecursionError as e:
         raise ValueError("JSON nested too deeply") from e

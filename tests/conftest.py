@@ -6,6 +6,7 @@ import stat
 from pathlib import Path
 
 import pytest
+from jsontrap import make_trap
 
 pytest_plugins = ["pytester"]
 
@@ -70,3 +71,14 @@ def _isolate(tmp_path, monkeypatch):
     data.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("TIDYFOLD_DATA_DIR", str(data))
+
+
+@pytest.fixture(autouse=True, scope="session")
+def _json_trap():
+    import json.decoder
+
+    src_dir = Path(__file__).resolve().parents[1] / "src" / "tidyfold"
+    real = json.decoder.JSONDecoder.raw_decode
+    json.decoder.JSONDecoder.raw_decode = make_trap(real, src_dir)
+    yield
+    json.decoder.JSONDecoder.raw_decode = real
