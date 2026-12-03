@@ -4,6 +4,7 @@ import importlib
 import json
 import json.decoder
 import os
+import re
 import sys
 import threading
 from pathlib import Path
@@ -233,3 +234,39 @@ def test_trap_over_eager_case_test_callback_through_a_src_frame_is_blamed(pkg, m
     src = "def call(f):\n    return f()\nresult = call(CB)"
     with pytest.raises(pytest.fail.Exception, match="JSON parsed outside strictjson"):
         run_planted(pkg, monkeypatch, src, extra={"CB": lambda: json.loads("[1]")})
+
+
+# ---- pins from the part-end mutation run ------------------------------------------------------
+
+
+def test_trap_message_is_exact(pkg, monkeypatch):
+    rp = os.path.realpath(pkg / "bad.py")
+    with pytest.raises(
+        pytest.fail.Exception, match=rf"^JSON parsed outside strictjson: {re.escape(rp)}:2$"
+    ):
+        run_planted(pkg, monkeypatch, PLANTED["json.loads"])
+
+
+def test_trap_sees_a_direct_raw_decode_call_from_src(pkg, monkeypatch):
+    """The caller of raw_decode itself (frame 1) is a src frame."""
+    src = "import json\nresult = json.JSONDecoder().raw_decode('[1]')"
+    with pytest.raises(pytest.fail.Exception, match="JSON parsed outside strictjson"):
+        run_planted(pkg, monkeypatch, src)
+
+
+def test_trap_wrapper_keeps_raw_decode_default_idx(pkg, monkeypatch):
+    monkeypatch.setattr(
+        json.decoder.JSONDecoder, "raw_decode", make_trap(jsontrap.ORIGINAL_RAW_DECODE, pkg)
+    )
+    assert json.JSONDecoder().raw_decode("[1]") == ([1], 3)
+
+
+def test_trap_skips_pseudo_files_even_with_cwd_inside_the_package(pkg, monkeypatch):
+    """`<string>`-style frames are skipped, not resolved against the working directory."""
+    monkeypatch.chdir(pkg)
+    monkeypatch.setattr(
+        json.decoder.JSONDecoder, "raw_decode", make_trap(jsontrap.ORIGINAL_RAW_DECODE, pkg)
+    )
+    ns: dict = {}
+    exec(compile("import json\nresult = json.loads('[1]')", "<planted-pseudo-file>", "exec"), ns)  # noqa: S102
+    assert ns["result"] == [1]

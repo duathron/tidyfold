@@ -375,3 +375,33 @@ def test_loads_near_recursion_limit_only_value_error_or_result():
     assert sum(out.values()) == 40
     # witness: the edge was really reached inside loads (converted), not just far from it
     assert out["value_error"] >= 1
+
+
+@pytest.mark.parametrize(
+    ("raw", "message"),
+    [
+        (b"NaN", "non-finite constant NaN"),
+        (b"-Infinity", "non-finite constant -Infinity"),
+        (b"1e999", "float overflow"),
+        (b"[[1]]", None),
+    ],
+)
+def test_error_messages_are_exact(raw, message):
+    if message is None:
+        with pytest.raises(ValueError) as e:
+            strictjson.loads(raw, max_depth=1)
+        assert str(e.value) == "JSON depth exceeds 1"
+    else:
+        with pytest.raises(ValueError) as e:
+            strictjson.loads(raw)
+        assert str(e.value) == message
+
+
+def test_recursion_message_is_exact(monkeypatch):
+    def boom(*a, **k):
+        raise RecursionError("x")
+
+    monkeypatch.setattr(strictjson._json, "loads", boom)
+    with pytest.raises(ValueError) as e:
+        strictjson.loads(b"[1]")
+    assert str(e.value) == "JSON nested too deeply"

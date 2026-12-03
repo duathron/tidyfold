@@ -254,8 +254,9 @@ def test_ledger_encode_recursion_error_is_value_error(lroot, monkeypatch):
         raise RecursionError("x")
 
     monkeypatch.setattr(ledger.json, "dumps", boom)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError) as e:
         lg.append({"a": 1})
+    assert str(e.value) == "ledger record nested too deeply"
     monkeypatch.undo()
     assert (lroot / REL).read_bytes() == before
     assert not lg._broken
