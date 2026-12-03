@@ -20,7 +20,10 @@ LIGHT_RULES: tuple[tuple[str, str], ...] = (
     (".github/PULL_REQUEST_TEMPLATE.md", "PR template"),
 )
 # Checked first: these never count as LIGHT even if a LIGHT rule would match.
-HIGH_OVERRIDES: tuple[tuple[str, str], ...] = (("skills/*", "skills/ steers Bash in the plugin"),)
+HIGH_OVERRIDES: tuple[tuple[str, str], ...] = (
+    ("skills/*", "skills/ steers Bash in the plugin"),
+    (".claude-plugin/*", ".claude-plugin/ steers the plugin"),
+)
 HIGH_DEFAULT = "not on the LIGHT list"
 
 
@@ -42,13 +45,13 @@ def classify(paths: list[str]) -> tuple[str, list[tuple[str, str]]]:
 
 def changed_paths(base: str) -> list[str]:
     out = subprocess.run(
-        ["git", "diff", "--name-only", f"{base}...HEAD"],
+        ["git", "diff", "--name-only", "--no-renames", "-z", f"{base}...HEAD"],
         check=True,
         capture_output=True,
         text=True,
         timeout=60,
     ).stdout
-    return [line for line in out.splitlines() if line]
+    return [name for name in out.split("\0") if name]
 
 
 def main(argv: list[str]) -> int:

@@ -105,6 +105,58 @@ def test_main_git_path_light(tmp_path, monkeypatch, capsys, _git_env):
     assert capsys.readouterr().out.splitlines() == ["LIGHT"]
 
 
+def commit_all(repo, msg="change"):
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", msg)
+
+
+def test_plugin_markdown_is_high():
+    level, why = tier.classify([".claude-plugin/commands/run.md"])
+    assert level == "HIGH"
+    assert [p for p, _ in why] == [".claude-plugin/commands/run.md"]
+
+
+def test_rename_lists_old_high_path(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    (repo / "src" / "tidyfold").mkdir(parents=True)
+    (repo / "src" / "tidyfold" / "datafs.py").write_text("x = 1\n" * 20)
+    git(repo, "checkout", "-q", "main")
+    commit_all(repo, "add datafs")
+    git(repo, "checkout", "-q", "-b", "ren")
+    git(repo, "mv", "src/tidyfold/datafs.py", "notes.md")
+    commit_all(repo, "rename")
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "HIGH"
+    assert any(line.startswith("src/tidyfold/datafs.py  (") for line in lines[1:])
+
+
+def test_delete_only_high_file(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    (repo / "x.py").write_text("print(1)")
+    git(repo, "checkout", "-q", "main")
+    commit_all(repo, "add x")
+    git(repo, "checkout", "-q", "-b", "del")
+    git(repo, "rm", "-q", "x.py")
+    commit_all(repo, "delete")
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "HIGH"
+    assert lines[1].startswith("x.py  (")
+
+
+def test_non_ascii_name_is_not_quoted(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    (repo / "tests").mkdir()
+    (repo / "tests" / (chr(0xE4) + ".md")).write_text("a")
+    commit_all(repo)
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["LIGHT"]
+
+
 def test_main_bad_base_exits_2(tmp_path, monkeypatch, capsys, _git_env):
     repo = make_repo(tmp_path)
     monkeypatch.chdir(repo)
