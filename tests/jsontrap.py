@@ -13,6 +13,10 @@ import sys
 
 import pytest
 
+# Set by the session fixture in conftest.py (the dir is derived from the imported package).
+SESSION_SRC_DIR = None
+ORIGINAL_RAW_DECODE = None
+
 
 @functools.lru_cache(maxsize=4096)
 def _real(filename: str) -> str:

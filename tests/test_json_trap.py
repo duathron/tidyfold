@@ -5,7 +5,10 @@ import json
 import json.decoder
 import os
 import sys
+import threading
+from pathlib import Path
 
+import jsontrap
 import pytest
 from jsontrap import make_trap
 
@@ -27,11 +30,11 @@ def pkg(tmp_path):
     return d
 
 
-def run_planted(pkg, monkeypatch, source, filename="bad.py"):
+def run_planted(pkg, monkeypatch, source, filename="bad.py", extra=None):
     monkeypatch.setattr(
         json.decoder.JSONDecoder, "raw_decode", make_trap(json.decoder.JSONDecoder.raw_decode, pkg)
     )
-    ns: dict = {}
+    ns: dict = dict(extra or {})
     exec(compile(source, str(pkg / filename), "exec"), ns)  # noqa: S102
     return ns["result"]
 
@@ -66,9 +69,147 @@ def test_trap_ignores_test_code(pkg, monkeypatch):
     assert sys.modules["json"].loads("[3]") == [3]
 
 
+def test_session_trap_watches_the_derived_package_dir():
+    """(a) the session trap's dir is derived from the imported package, not a path literal."""
+    import tidyfold
+
+    assert jsontrap.SESSION_SRC_DIR == Path(tidyfold.__file__).resolve().parent
+
+
+def _route_config_past_strictjson(monkeypatch, tmp_path):
+    from tidyfold import config
+
+    class Bypass:
+        @staticmethod
+        def loads(raw):
+            return json.loads(raw.decode("utf-8"))
+
+    monkeypatch.setattr(config, "strictjson", Bypass)
+    f = tmp_path / "settings.json"
+    f.write_text('{"model": "f"}')
+    return config, f
+
+
+def test_real_src_module_past_strictjson_fails_under_the_session_trap(monkeypatch, tmp_path):
+    """(b) config.py parses JSON itself (via a bypass object): the SESSION trap fails it."""
+    config, f = _route_config_past_strictjson(monkeypatch, tmp_path)
+    with pytest.raises(pytest.fail.Exception, match=r"config\.py"):
+        config.effective(f, {})
+
+
+def test_null_control_wrong_dir_trap_does_not_fire(monkeypatch, tmp_path):
+    config, f = _route_config_past_strictjson(monkeypatch, tmp_path)
+    wrong = tmp_path / "elsewhere"
+    wrong.mkdir()
+    monkeypatch.setattr(
+        json.decoder.JSONDecoder, "raw_decode", make_trap(jsontrap.ORIGINAL_RAW_DECODE, wrong)
+    )
+    assert config.effective(f, {}).values["model"] == "f"
+
+
 def test_session_trap_is_installed_on_the_real_src():
     from tidyfold import strictjson
 
     assert json.decoder.JSONDecoder.raw_decode.__name__ == "raw_decode"
     assert json.decoder.JSONDecoder.raw_decode.__module__ == "jsontrap"
     assert strictjson.loads(b"[1]") == [1]
+
+
+# ---- what the runtime trap does NOT see: each example is pinned as still MISSED ----------------
+
+
+class _T(threading.Thread):
+    """Test-side thread (no src frame) that records the outcome of its target."""
+
+    def __init__(self, *, target, args):
+        super().__init__()
+        self._target_, self._args_ = target, args
+        self.out = self.err = None
+
+    def run(self):
+        try:
+            self.out = self._target_(*self._args_)
+        except BaseException as e:  # noqa: BLE001
+            self.err = e
+
+
+def _thread_case(pkg, monkeypatch):
+    src = "t = T(target=json.loads, args=('[1]',))\nt.start()\nt.join()\nresult = t"
+    t = run_planted(pkg, monkeypatch, "import json\n" + src, extra={"T": _T})
+    assert t.err is None
+    return t.out
+
+
+def _partial_case(pkg, monkeypatch):
+    src = "import json, functools\nresult = functools.partial(json.loads, '[1]')"
+    return run_planted(pkg, monkeypatch, src)()
+
+
+def _map_case(pkg, monkeypatch):
+    return list(run_planted(pkg, monkeypatch, "import json\nresult = map(json.loads, ['[1]'])"))
+
+
+def _scan_once_case(pkg, monkeypatch):
+    src = "import json\nresult = json.JSONDecoder().scan_once('[1]', 0)"
+    return run_planted(pkg, monkeypatch, src)
+
+
+def _c_scanner_case(pkg, monkeypatch):
+    src = "import json, json.scanner\nresult = json.scanner.c_make_scanner(json.JSONDecoder())('[1]', 0)"
+    return run_planted(pkg, monkeypatch, src)
+
+
+def _py_scanner_case(pkg, monkeypatch):
+    src = "import json, json.scanner\nresult = json.scanner.py_make_scanner(json.JSONDecoder())('[1]', 0)"
+    return run_planted(pkg, monkeypatch, src)
+
+
+def _spoof_case(pkg, monkeypatch):
+    src = (
+        "import os\n"
+        "inner = compile('import json\\nr = json.loads(\"[1]\")', os.path.join(PKG, 'strictjson.py'), 'exec')\n"
+        "ns = {}\nexec(inner, ns)\nresult = ns['r']"
+    )
+    return run_planted(pkg, monkeypatch, src, extra={"PKG": str(pkg)})
+
+
+def _subprocess_case(pkg, monkeypatch):
+    src = (
+        "import subprocess, sys\n"
+        "p = subprocess.run([sys.executable, '-I', '-c', 'import json; print(json.loads(\"[1]\"))'],"
+        " capture_output=True, text=True)\n"
+        "result = p.stdout.strip()"
+    )
+    return run_planted(pkg, monkeypatch, src)
+
+
+def _never_executed_case(pkg, monkeypatch):
+    src = (
+        "import json\ndef never():\n    return json.loads('[1]')\nresult = 'defined, never called'"
+    )
+    return run_planted(pkg, monkeypatch, src)
+
+
+TRAP_LIMITS = {
+    "parse in a thread without a src frame": (_thread_case, [1]),
+    "functools.partial returned to the caller": (_partial_case, [1]),
+    "map returned to the caller": (_map_case, [[1]]),
+    "JSONDecoder().scan_once (C scanner, skips raw_decode)": (_scan_once_case, ([1], 3)),
+    "json.scanner.c_make_scanner": (_c_scanner_case, ([1], 3)),
+    "json.scanner.py_make_scanner": (_py_scanner_case, ([1], 3)),
+    "compile() with a spoofed strictjson.py filename": (_spoof_case, [1]),
+    "subprocess": (_subprocess_case, "[1]"),
+    "code no test executes": (_never_executed_case, "defined, never called"),
+}
+
+
+@pytest.mark.parametrize("name", TRAP_LIMITS)
+def test_trap_limit_example_is_still_missed(pkg, monkeypatch, name):
+    case, want = TRAP_LIMITS[name]
+    assert case(pkg, monkeypatch) == want
+
+
+def test_trap_over_eager_case_test_callback_through_a_src_frame_is_blamed(pkg, monkeypatch):
+    src = "def call(f):\n    return f()\nresult = call(CB)"
+    with pytest.raises(pytest.fail.Exception, match="JSON parsed outside strictjson"):
+        run_planted(pkg, monkeypatch, src, extra={"CB": lambda: json.loads("[1]")})

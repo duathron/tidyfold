@@ -133,16 +133,27 @@ def test_recursion_error_converted(monkeypatch):
 
 _JSON_MODULES = {"json", "_json"}
 
-# Regression guard only. What this static scan does NOT see (the runtime trap in conftest.py
-# covers code the tests execute; code no test executes is covered by neither):
-GUARD_LIMITS = [
-    "sys.modules['json']",
-    "json.dumps.__globals__",
-    "getattr / eval / exec on a computed name",
-    "builtins.__import__",
-    "pkgutil.resolve_name",
-    "_json / json.scanner used directly under another spelling",
-]
+# Regression guard only. What this static scan does NOT see: each entry has one concrete example,
+# and `test_guard_limit_example_is_still_missed` pins that the scan still misses it (so the list
+# stays honest when someone hardens the guard). The runtime trap (conftest.py, jsontrap.py) covers
+# code the tests execute; its own limits are TRAP_LIMITS in test_json_trap.py.
+GUARD_LIMITS = {
+    "sys.modules": 'import sys\nsys.modules["json"].loads(x)',
+    "__globals__": "import json\njson.dumps.__globals__['loads'](x)",
+    "getattr on a computed name": 'import sys\ngetattr(sys.modules["js" + "on"], "loads")(x)',
+    "vars": 'import sys\nvars(sys.modules["js" + "on"])["loads"](x)',
+    "eval": "eval(\"__import__('js' + 'on')\")",
+    "exec": 'exec("import json; json.loads(x)")',
+    "builtins.__import__": 'import builtins\nbuiltins.__import__("json")',
+    "pkgutil.resolve_name": 'import pkgutil\npkgutil.resolve_name("json.loads")(x)',
+    "split-constant f-string": 'import importlib\nimportlib.import_module(f"j{x}")',
+}
+# Not JSON readers, so not goals of the guard.
+GUARD_NON_GOALS = {
+    "ast.literal_eval": "import ast\nast.literal_eval(x)",
+    "marshal": "import marshal\nmarshal.loads(x)",
+    "pickle": "import pickle\npickle.loads(x)",
+}
 
 
 def _import_module_ok(call: ast.Call) -> bool:
@@ -168,7 +179,11 @@ def json_violations(source: str) -> list[str]:
     """Allow-list: a bare `import json` and the name `json` only as the value of `.dumps`."""
     tree = ast.parse(source)
     allowed: set[int] = set()
+    ok_import_module: set[int] = set()
     out: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and _import_module_ok(node):
+            ok_import_module.add(id(node.func))
     for node in ast.walk(tree):
         if (
             isinstance(node, ast.Attribute)
@@ -177,11 +192,14 @@ def json_violations(source: str) -> list[str]:
             and node.value.id == "json"
         ):
             allowed.add(id(node.value))
-        if isinstance(node, ast.Call):
-            f = node.func
-            name = f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
-            if name == "import_module" and not _import_module_ok(node):
+        # every reference to import_module must be the `func` of an allowed call
+        # (catches `f = importlib.import_module` and `partial(importlib.import_module, ...)`)
+        if isinstance(node, ast.Attribute | ast.Name) and id(node) not in ok_import_module:
+            ref = node.attr if isinstance(node, ast.Attribute) else node.id
+            if ref == "import_module":
                 out.append(f"line {node.lineno}: import_module")
+        if isinstance(node, ast.Attribute) and node.attr == "_json":
+            out.append(f"line {node.lineno}: ._json")
         if isinstance(node, ast.Name) and node.id == "__import__":
             out.append(f"line {node.lineno}: __import__")
         if isinstance(node, ast.Import):
@@ -193,6 +211,8 @@ def json_violations(source: str) -> list[str]:
             root = (node.module or "").split(".")[0]
             if node.level == 0 and root in _JSON_MODULES:
                 out.append(f"line {node.lineno}: from {node.module}")
+            if any(a.name == "_json" for a in node.names):
+                out.append(f"line {node.lineno}: import of the name _json")
             if node.level == 0 and any(a.name == "import_module" for a in node.names):
                 out.append(f"line {node.lineno}: from {node.module} import import_module")
     for node in ast.walk(tree):
@@ -217,6 +237,11 @@ PLANTED = [
     'import importlib\nimportlib.import_module("json").loads(x)',
     'import importlib\nimportlib.import_module(f"json{x}")',
     "import importlib\nimportlib.import_module(name)",
+    "import importlib\nf = importlib.import_module\nf('json')",
+    "import importlib, functools\nfunctools.partial(importlib.import_module, 'json')",
+    "from tidyfold.strictjson import _json",
+    "from tidyfold import strictjson\nstrictjson._json.loads(x)",
+    "from importlib import import_module as im",
 ]
 
 
@@ -236,6 +261,16 @@ def test_json_violations_catches_each_bypass(source):
 )
 def test_json_violations_allows(source):
     assert json_violations(source) == []
+
+
+@pytest.mark.parametrize("name", GUARD_LIMITS)
+def test_guard_limit_example_is_still_missed(name):
+    assert json_violations(GUARD_LIMITS[name]) == []
+
+
+@pytest.mark.parametrize("name", GUARD_NON_GOALS)
+def test_guard_non_goal_is_clean(name):
+    assert json_violations(GUARD_NON_GOALS[name]) == []
 
 
 def scan_tree(src_dir: Path) -> tuple[list[str], dict[str, list[str]]]:

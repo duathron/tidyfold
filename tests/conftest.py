@@ -77,8 +77,14 @@ def _isolate(tmp_path, monkeypatch):
 def _json_trap():
     import json.decoder
 
-    src_dir = Path(__file__).resolve().parents[1] / "src" / "tidyfold"
+    import jsontrap
+
+    import tidyfold
+
+    src_dir = Path(tidyfold.__file__).resolve().parent
     real = json.decoder.JSONDecoder.raw_decode
+    jsontrap.SESSION_SRC_DIR = src_dir
+    jsontrap.ORIGINAL_RAW_DECODE = real
     json.decoder.JSONDecoder.raw_decode = make_trap(real, src_dir)
     yield
     json.decoder.JSONDecoder.raw_decode = real
