@@ -220,3 +220,69 @@ def test_no_other_json_reader():
             offenders[p.name] = found
     assert {"ledger.py", "config.py", "view.py", "lock.py", "backend.py"} <= set(scanned)
     assert offenders == {}
+
+
+def _nest(n: int) -> str:
+    return "[" * (n - 1) + "1" + "]" * (n - 1)
+
+
+@pytest.mark.parametrize(
+    ("text", "ok"),
+    [
+        ("[1," + _nest(33) + "]", False),
+        ("[" + _nest(32) + "," + _nest(33) + "]", False),
+        ("[1," + _nest(31) + "]", True),
+        ("[" + _nest(31) + ",1]", True),
+    ],
+)
+def test_list_non_first_element_depth(text, ok):
+    if ok:
+        assert strictjson.loads(text.encode()) == json.loads(text)
+    else:
+        with pytest.raises(ValueError, match="depth"):
+            strictjson.loads(text.encode())
+
+
+def _recurse(k: int, fn):
+    import inspect
+    import sys
+
+    def go(n):
+        return fn() if n <= 0 else go(n - 1)
+
+    # leave k frames of headroom below the limit
+    return go(sys.getrecursionlimit() - len(inspect.stack(0)) - k)
+
+
+def _escaped_from_loads(e: BaseException) -> bool:
+    tb = e.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == "loads" and tb.tb_frame.f_code.co_filename.endswith(
+            "strictjson.py"
+        ):
+            return True
+        tb = tb.tb_next
+    return False
+
+
+def _edge_outcomes(raw: bytes) -> dict[str, int]:
+    out = {"result": 0, "value_error": 0, "recursion_before_loads": 0}
+    for k in range(40):
+        try:
+            _recurse(k, lambda: strictjson.loads(raw))
+            out["result"] += 1
+        except ValueError:
+            out["value_error"] += 1
+        except RecursionError as e:
+            # raised in the caller before `loads` ran its body is a test-stack artefact
+            assert not _escaped_from_loads(e), "RecursionError escaped strictjson.loads"
+            out["recursion_before_loads"] += 1
+    return out
+
+
+def test_loads_near_recursion_limit_only_value_error_or_result():
+    raw = ("[" * 25 + "1" + "]" * 25).encode()
+    out = _edge_outcomes(raw)
+    assert sum(out.values()) == 40
+    # witness: the edge was really reached inside loads (converted), not just far from it
+    assert out["value_error"] >= 1

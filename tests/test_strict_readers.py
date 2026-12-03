@@ -244,3 +244,20 @@ def test_backend_depth_32_is_ok():
     assert depth_of(json.loads(body)) == 32
     with Srv(fixed(body)) as s:
         assert backend.version(spec_for(s.port)) == backend.Probe("ok", "1.2.3")
+
+
+def test_ledger_encode_recursion_error_is_value_error(lroot, monkeypatch):
+    lg = ledger.open(lroot, REL, "B")
+    before = (lroot / REL).read_bytes()
+
+    def boom(*a, **k):
+        raise RecursionError("x")
+
+    monkeypatch.setattr(ledger.json, "dumps", boom)
+    with pytest.raises(ValueError):
+        lg.append({"a": 1})
+    monkeypatch.undo()
+    assert (lroot / REL).read_bytes() == before
+    assert not lg._broken
+    lg.append({"ok": 1})
+    assert ledger.read(lroot, REL).entries == [{"ok": 1}]
