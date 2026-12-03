@@ -30,12 +30,12 @@ def pkg(tmp_path):
     return d
 
 
-def run_planted(pkg, monkeypatch, source, filename="bad.py", extra=None):
+def run_planted(pkg, monkeypatch, source, filename="bad.py", extra=None, file_dir=None):
     monkeypatch.setattr(
         json.decoder.JSONDecoder, "raw_decode", make_trap(json.decoder.JSONDecoder.raw_decode, pkg)
     )
     ns: dict = dict(extra or {})
-    exec(compile(source, str(pkg / filename), "exec"), ns)  # noqa: S102
+    exec(compile(source, str((file_dir or pkg) / filename), "exec"), ns)  # noqa: S102
     return ns["result"]
 
 
@@ -69,11 +69,31 @@ def test_trap_ignores_test_code(pkg, monkeypatch):
     assert sys.modules["json"].loads("[3]") == [3]
 
 
-def test_session_trap_watches_the_derived_package_dir():
-    """(a) the session trap's dir is derived from the imported package, not a path literal."""
+def test_session_trap_watches_the_checkout_src_the_guard_scans():
+    """(a) the imported package IS the checkout's src/tidyfold, and the trap watches it.
+
+    Red under a non-editable install (the imported code is then a copy in site-packages that
+    the static guard never scans).
+    """
     import tidyfold
 
-    assert jsontrap.SESSION_SRC_DIR == Path(tidyfold.__file__).resolve().parent
+    checkout_src = Path(__file__).resolve().parents[1] / "src" / "tidyfold"
+    assert Path(tidyfold.__file__).resolve().parent == checkout_src
+    assert jsontrap.SESSION_SRC_DIR == checkout_src
+
+
+@pytest.mark.parametrize("trap_dir_via_link", [True, False])
+def test_trap_normalises_symlinked_paths(tmp_path, monkeypatch, trap_dir_via_link):
+    """Trap dir and module file may name the same folder through different symlinked paths."""
+    real = tmp_path / "real"
+    (real / "tidyfold").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    trap_dir = (link if trap_dir_via_link else real) / "tidyfold"
+    file_dir = (real if trap_dir_via_link else link) / "tidyfold"
+    assert trap_dir != file_dir
+    with pytest.raises(pytest.fail.Exception, match="JSON parsed outside strictjson"):
+        run_planted(trap_dir, monkeypatch, PLANTED["json.loads"], extra=None, file_dir=file_dir)
 
 
 def _route_config_past_strictjson(monkeypatch, tmp_path):
