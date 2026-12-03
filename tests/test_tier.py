@@ -1,0 +1,114 @@
+"""Tests for scripts/tier.py (pure classify() plus the git path on a tiny temp repo)."""
+
+import importlib.util
+import subprocess
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+_spec = importlib.util.spec_from_file_location("tier", ROOT / "scripts" / "tier.py")
+tier = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(tier)
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "README.md",
+        "docs/notes.md",
+        "tests/test_x.py",
+        "tests/sub/deep/helper.py",
+        "src/tidyfold/view.py",
+        "src/tidyfold/__main__.py",
+        "LICENSE",
+        ".github/PULL_REQUEST_TEMPLATE.md",
+    ],
+)
+def test_light_rule(path):
+    assert tier.classify([path]) == ("LIGHT", [])
+
+
+def test_markdown_under_skills_is_high():
+    level, why = tier.classify(["skills/x.md"])
+    assert level == "HIGH"
+    assert [p for p, _ in why] == ["skills/x.md"]
+
+
+def test_unknown_new_file_is_high():
+    level, why = tier.classify(["brand_new_thing.txt"])
+    assert level == "HIGH"
+    assert [p for p, _ in why] == ["brand_new_thing.txt"]
+
+
+def test_datafs_is_high():
+    assert tier.classify(["src/tidyfold/datafs.py"])[0] == "HIGH"
+
+
+def test_mixed_lists_only_the_high_file():
+    level, why = tier.classify(["README.md", "src/tidyfold/datafs.py", "tests/test_a.py"])
+    assert level == "HIGH"
+    assert [p for p, _ in why] == ["src/tidyfold/datafs.py"]
+    assert all(reason for _, reason in why)
+
+
+def test_empty_is_light():
+    assert tier.classify([]) == ("LIGHT", [])
+
+
+@pytest.fixture
+def _git_env(monkeypatch):
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_SYSTEM", "/dev/null")
+
+
+def git(repo, *args):
+    return subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(repo), *args],
+        check=True,
+        capture_output=True,
+        timeout=30,
+    )
+
+
+def make_repo(tmp_path):
+    repo = tmp_path / "r"
+    repo.mkdir()
+    git(repo, "init", "-q", "-b", "main")
+    (repo / "README.md").write_text("a")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "base")
+    git(repo, "checkout", "-q", "-b", "side")
+    return repo
+
+
+def test_main_git_path_high(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    (repo / "README.md").write_text("b")
+    (repo / "x.py").write_text("print(1)")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "change")
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "HIGH"
+    assert len(lines) == 2 and lines[1].startswith("x.py  (")
+
+
+def test_main_git_path_light(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    (repo / "README.md").write_text("b")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "change")
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["LIGHT"]
+
+
+def test_main_bad_base_exits_2(tmp_path, monkeypatch, capsys, _git_env):
+    repo = make_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert tier.main(["no-such-ref"]) == 2
+    cap = capsys.readouterr()
+    assert cap.out == ""
+    assert cap.err.strip()
