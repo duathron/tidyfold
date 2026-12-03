@@ -919,3 +919,26 @@ def test_lock_dir_repairs_the_opened_folder_not_its_path(root, tmp_path, monkeyp
     assert mode_of(elsewhere) == 0o755
     assert os.listdir(elsewhere) == []
     assert mode_of(old) == 0o700
+
+
+def test_lock_dir_refuses_a_data_root_that_is_a_file(tmp_path):
+    other = tmp_path / "root-file"
+    other.write_text("f")
+    with pytest.raises(lock.LockError) as e:
+        lock.lock_dir(other)
+    assert str(e.value).startswith(f"lock folder unusable: {other}: ")
+
+
+def test_lock_dir_closes_fd_zero(tmp_path):
+    other = tmp_path / "root0"
+    other.mkdir()
+    (other / "runs").write_text("f")
+    saved = os.dup(0)
+    try:
+        os.close(0)
+        with pytest.raises(lock.LockError):
+            lock.lock_dir(other)
+        assert_closed(0)
+    finally:
+        os.dup2(saved, 0)
+        os.close(saved)
