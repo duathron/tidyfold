@@ -1,6 +1,5 @@
 """Local Ollama decision-model backend: probes, the "model is local" check and validated calls."""
 
-import json
 import os
 import re
 import socket
@@ -9,7 +8,7 @@ import time
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from . import config
+from . import config, strictjson
 
 _MAX_BODY = 1024 * 1024
 _MAX_RECV = _MAX_BODY + 16 * 1024
@@ -99,7 +98,7 @@ def _get(spec: BackendSpec, path: str, timeout: float) -> tuple[str, object]:
             return ("not_ollama", None)
         if len(body) > _MAX_BODY:
             return ("not_ollama", None)
-        return ("ok", json.loads(body.decode("utf-8")))
+        return ("ok", strictjson.loads(body))
     except (OSError, ValueError, RecursionError):
         return ("not_ollama", None)
     finally:

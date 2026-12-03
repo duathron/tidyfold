@@ -1,4 +1,6 @@
+import ast
 import json
+from pathlib import Path
 
 import pytest
 
@@ -122,3 +124,99 @@ def test_recursion_error_converted(monkeypatch):
     with pytest.raises(ValueError) as ei:
         strictjson.loads(b"[1]")
     assert isinstance(ei.value.__cause__, RecursionError)
+
+
+_JSON_MODULES = {"json", "_json"}
+
+
+def json_violations(source: str, import_module_allowed: int = 0) -> list[str]:
+    """Allow-list: a bare `import json` and the name `json` only as the value of `.dumps`.
+
+    `import_module_allowed` = how many `importlib.import_module` uses this file may have.
+    """
+    tree = ast.parse(source)
+    allowed: set[int] = set()
+    out: list[str] = []
+    import_module_seen = 0
+    for node in ast.walk(tree):
+        if (
+            isinstance(node, ast.Attribute)
+            and node.attr == "dumps"
+            and isinstance(node.value, ast.Name)
+            and node.value.id == "json"
+        ):
+            allowed.add(id(node.value))
+        if isinstance(node, ast.Attribute) and node.attr == "import_module":
+            import_module_seen += 1
+            if import_module_seen > import_module_allowed:
+                out.append(f"line {node.lineno}: import_module")
+        if isinstance(node, ast.Name) and node.id in ("__import__", "import_module"):
+            out.append(f"line {node.lineno}: {node.id}")
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                root = a.name.split(".")[0]
+                if root in _JSON_MODULES and not (a.name == "json" and a.asname is None):
+                    out.append(f"line {node.lineno}: import {a.name}")
+        if isinstance(node, ast.ImportFrom):
+            root = (node.module or "").split(".")[0]
+            if node.level == 0 and root in _JSON_MODULES:
+                out.append(f"line {node.lineno}: from {node.module}")
+            if node.level == 0 and any(a.name == "import_module" for a in node.names):
+                out.append(f"line {node.lineno}: from {node.module} import import_module")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Name) and node.id == "json" and id(node) not in allowed:
+            out.append(f"line {node.lineno}: name json")
+    return out
+
+
+PLANTED = [
+    "from json import loads\nloads(x)",
+    "import json as j\nj.loads(x)",
+    "from json.decoder import JSONDecoder",
+    "import _json",
+    "import json.decoder",
+    '__import__("json")',
+    'import importlib\nimportlib.import_module("json")',
+    "from importlib import import_module",
+    'import json\ngetattr(json, "loads")',
+    'import json\nvars(json)["loads"]',
+    "import json\njson.JSONDecoder()",
+    "import json\njson.loads(x)",
+]
+
+
+@pytest.mark.parametrize("source", PLANTED)
+def test_json_violations_catches_each_bypass(source):
+    assert json_violations(source) != []
+
+
+@pytest.mark.parametrize(
+    "source", ["import json\njson.dumps(x)", "import json\n", "import json\nx = json.dumps(1)"]
+)
+def test_json_violations_allows_dumps(source):
+    assert json_violations(source) == []
+
+
+def test_json_violations_import_module_budget():
+    two = "import importlib\nimportlib.import_module(a)\nimportlib.import_module(b)"
+    assert len(json_violations(two, import_module_allowed=1)) == 1
+    assert json_violations(two, import_module_allowed=2) == []
+
+
+# cli.py loads its own sub-modules by f-string name (`_register_all`); it reads no JSON.
+IMPORT_MODULE_BUDGET = {"cli.py": 1}
+
+
+def test_no_other_json_reader():
+    src_dir = Path(__file__).resolve().parents[1] / "src" / "tidyfold"
+    scanned = []
+    offenders = {}
+    for p in sorted(src_dir.glob("*.py")):
+        if p.name == "strictjson.py":
+            continue
+        scanned.append(p.name)
+        found = json_violations(p.read_text(encoding="utf-8"), IMPORT_MODULE_BUDGET.get(p.name, 0))
+        if found:
+            offenders[p.name] = found
+    assert {"ledger.py", "config.py", "view.py", "lock.py", "backend.py"} <= set(scanned)
+    assert offenders == {}

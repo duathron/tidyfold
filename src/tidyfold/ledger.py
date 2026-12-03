@@ -5,26 +5,11 @@ import json
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
-from tidyfold import config, datafs
+from tidyfold import config, datafs, strictjson
 
 
 class LedgerError(Exception):
     pass
-
-
-def _reject(name: str) -> None:
-    raise ValueError(f"non-finite constant {name}")
-
-
-def _finite(s: str) -> float:
-    f = float(s)
-    if f in (float("inf"), float("-inf")):
-        raise ValueError("float overflow")
-    return f
-
-
-def _loads(raw: bytes) -> object:
-    return json.loads(raw.decode("utf-8"), parse_constant=_reject, parse_float=_finite)
 
 
 def code_hash(pkg_dir: Path | None = None) -> str:
@@ -48,12 +33,13 @@ def binding(effective: config.Effective, scope: str, code: str | None = None) ->
 
 
 def _encode(obj: dict) -> bytes:
-    return (
-        json.dumps(
+    try:
+        text = json.dumps(
             obj, ensure_ascii=True, sort_keys=True, separators=(",", ":"), allow_nan=False
-        ).encode("ascii")
-        + b"\n"
-    )
+        )
+    except RecursionError as e:
+        raise ValueError("ledger record nested too deeply") from e
+    return text.encode("ascii") + b"\n"
 
 
 def _header(binding: str) -> bytes:
@@ -68,7 +54,7 @@ def _parse(rel: PurePosixPath, data: bytes) -> tuple[dict | None, list[dict], in
         return None, [], good_len
     header: dict | None
     try:
-        h = _loads(data[:first])
+        h = strictjson.loads(data[:first])
     except (ValueError, RecursionError):
         h = None
     if (
@@ -84,7 +70,7 @@ def _parse(rel: PurePosixPath, data: bytes) -> tuple[dict | None, list[dict], in
     lines = data[first + 1 : good_len].split(b"\n")[:-1] if good_len > first + 1 else []
     for n, raw in enumerate(lines, start=2):
         try:
-            obj = _loads(raw)
+            obj = strictjson.loads(raw)
         except (ValueError, RecursionError):
             obj = None
         if not isinstance(obj, dict):
@@ -109,6 +95,7 @@ class Ledger:
         line = _encode(record)
         if self._broken:
             raise LedgerError("ledger needs reopen")
+        parsed = strictjson.loads(line)
         try:
             datafs.append(self.root, self.rel, line, expect=self.identity)
         except datafs.IdentityChanged as e:
@@ -118,7 +105,7 @@ class Ledger:
         except BaseException:
             self._broken = True
             raise
-        self.entries.append(json.loads(line))
+        self.entries.append(parsed)
 
 
 @dataclass(frozen=True)
