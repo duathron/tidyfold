@@ -1294,3 +1294,8 @@ def test_emit_utf8_regardless_of_locale():
     # null control: the same environment cannot print the character, so it is really non-UTF-8
     rc, _out, _err = run_python("print(chr(0xE4))", env=env)
     assert rc != 0
+
+
+def test_emit_bytes_exact(capfdbinary):
+    cli.emit({"b": 1, "a": chr(0xE4)})
+    assert capfdbinary.readouterr().out == b'{"a": "\xc3\xa4", "b": 1}\n'

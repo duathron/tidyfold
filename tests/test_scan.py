@@ -1,7 +1,9 @@
 """Tests for tidyfold.scan: raw inventory and anomaly check (S1)."""
 
+import dataclasses
 import json
 import os
+import re
 import stat
 import sys
 from pathlib import Path
@@ -9,7 +11,7 @@ from pathlib import Path
 import pytest
 from subproc import child_env, run_group
 
-from tidyfold import cli, icloud, scan, view
+from tidyfold import cli, icloud, lock, scan, view
 
 
 def _folder(tmp_path: Path) -> Path:
@@ -540,3 +542,39 @@ def test_inventory_closes_fd(tmp_path, monkeypatch):
     with pytest.raises(PermissionError):
         scan.inventory(str(d))
     assert _open_fds() == before
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["plain", "private"])
+def test_scan_error_fallback(tmp_path, capfdbinary, monkeypatch, private):
+    d = _folder(tmp_path)
+
+    def refuse(target):
+        raise lock.BadTarget("x")
+
+    monkeypatch.setattr(scan.lock, "resolve", refuse)
+    argv = (["--private-names"] if private else []) + ["scan", str(d)]
+    rc, out, err = _scan(capfdbinary, *argv)
+    text = "target folder unusable" if private else "cannot read target folder"
+    assert rc == 2
+    assert out == b""
+    assert err == f"tidyfold: {text}\n".encode()
+
+
+def test_entry_is_frozen():
+    e = scan.Entry(name="a", kind="file", size=1, cloud=False, hidden=False)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        e.name = "x"
+    assert isinstance(hash(e), int)
+
+
+def test_scan_help_text(capsys, monkeypatch):
+    monkeypatch.setenv("COLUMNS", "200")
+    with pytest.raises(SystemExit) as info:
+        cli.main(["--help"])
+    assert info.value.code == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert [
+        ln
+        for ln in lines
+        if re.fullmatch(r"\s+scan\s+list the entries of a folder \(read-only\)", ln)
+    ]
