@@ -5,6 +5,7 @@ import contextlib
 import contextvars
 import fcntl
 import importlib
+import json
 import os
 import pkgutil
 import sys
@@ -111,6 +112,17 @@ def build_parser(package: ModuleType | None = None) -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
     _register_all(package or tidyfold, sub)
     return parser
+
+
+def emit(payload: dict) -> None:
+    """The one stdout writer: JSON as UTF-8 bytes, whatever the locale says.
+
+    `ensure_ascii=False` is deliberate: escaping of every char above U+001F is decided once by
+    `view` (D8/D9), not by JSON.
+    """
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+    sys.stdout.buffer.write(text.encode("utf-8"))
+    sys.stdout.buffer.flush()
 
 
 def data_dir() -> Path:

@@ -3,11 +3,13 @@
 Only `os.scandir` and `lstat` are used: no entry is opened, followed or changed.
 """
 
+import argparse
 import os
 import stat
 from dataclasses import dataclass
+from pathlib import Path
 
-from tidyfold import icloud, names
+from tidyfold import cli, icloud, lock, names, view
 
 
 @dataclass(frozen=True)
@@ -77,3 +79,63 @@ def anomalies(name: str) -> bool:
         return True
     folded = names.key(name)
     return any(word in folded for word in _IMPERATIVE)
+
+
+class ScanError(view.UserError):
+    private_text = "target folder unusable"
+
+
+def register(reg) -> None:
+    p = reg.add(
+        "scan",
+        mutating=False,
+        help="list the entries of a folder (read-only)",
+        sample=lambda d: [["scan", str(d)]],
+        shows_names=True,
+    )
+    p.add_argument("target", type=Path)
+    p.set_defaults(func=_run)
+
+
+def _target_error(target: Path) -> ScanError:
+    if not os.path.lexists(target):
+        return ScanError("target folder not found")
+    if not os.path.isdir(target):
+        return ScanError("target is not a folder")
+    return ScanError("cannot read target folder")
+
+
+def _run(args: argparse.Namespace) -> int:
+    try:
+        real, _key = lock.resolve(args.target)
+    except lock.BadTarget as e:
+        raise _target_error(args.target) from e
+    try:
+        entries, vanished = inventory(real)
+    except OSError as e:
+        raise ScanError("cannot read target folder") from e
+    rows = [
+        {
+            "name": args.view.for_claude(e.name),
+            "kind": e.kind,
+            "size": e.size,
+            "cloud": e.cloud,
+            "hidden": e.hidden,
+            "anomaly": anomalies(e.name),
+        }
+        for e in entries
+    ]
+    rows.sort(key=lambda r: r["name"])
+    counts = {
+        "entries": len(rows),
+        "files": sum(r["kind"] == "file" for r in rows),
+        "dirs": sum(r["kind"] == "dir" for r in rows),
+        "links": sum(r["kind"] == "link" for r in rows),
+        "other": sum(r["kind"] == "other" for r in rows),
+        "cloud": sum(r["cloud"] for r in rows),
+        "hidden": sum(r["hidden"] for r in rows),
+        "anomalies": sum(r["anomaly"] for r in rows),
+        "vanished": vanished,
+    }
+    cli.emit({"entries": rows, "counts": counts})
+    return 0

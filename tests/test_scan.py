@@ -1,5 +1,6 @@
 """Tests for tidyfold.scan: raw inventory and anomaly check (S1)."""
 
+import json
 import os
 import stat
 import sys
@@ -8,7 +9,7 @@ from pathlib import Path
 import pytest
 from subproc import child_env, run_group
 
-from tidyfold import icloud, scan
+from tidyfold import cli, icloud, scan, view
 
 
 def _folder(tmp_path: Path) -> Path:
@@ -198,3 +199,165 @@ def test_anomalies_keywords(word):
 def test_anomalies_twins():
     assert scan.anomalies("Rechnung 2024.pdf") is False
     assert scan.anomalies("Anweisungen.pdf") is True
+
+
+# ---------------------------------------------------------------- the scan command
+
+
+def _scan(capfdbinary, *argv):
+    rc = cli.main(list(argv))
+    cap = capfdbinary.readouterr()
+    return rc, cap.out, cap.err
+
+
+def _rows(out: bytes):
+    return json.loads(out.decode("utf-8"))
+
+
+def test_scan_plain_lists_entries(tmp_path, capfdbinary):
+    d = _folder(tmp_path)
+    (d / "Steuer.pdf").write_bytes(b"x")
+    (d / "Fotos").mkdir()
+    (d / ".x").write_bytes(b"")
+    rc, out, err = _scan(capfdbinary, "scan", str(d))
+    assert rc == 0
+    assert err == b""
+    doc = _rows(out)
+    rows = doc["entries"]
+    assert [r["name"] for r in rows] == [".x", "Fotos", "Steuer.pdf"]
+    assert [r["name"] for r in rows] == sorted(r["name"] for r in rows)
+    assert doc["counts"] == {
+        "entries": len(rows),
+        "files": sum(r["kind"] == "file" for r in rows),
+        "dirs": sum(r["kind"] == "dir" for r in rows),
+        "links": sum(r["kind"] == "link" for r in rows),
+        "other": sum(r["kind"] == "other" for r in rows),
+        "cloud": sum(r["cloud"] for r in rows),
+        "hidden": sum(r["hidden"] for r in rows),
+        "anomalies": sum(r["anomaly"] for r in rows),
+        "vanished": 0,
+    }
+    assert doc["counts"]["files"] == 2
+    assert doc["counts"]["dirs"] == 1
+    assert doc["counts"]["hidden"] == 1
+
+
+def test_scan_plain_escapes_hostile_name(tmp_path, capfdbinary):
+    d = _folder(tmp_path)
+    raw = "a" + chr(0x1B) + "[31m" + chr(0x202E) + "b"
+    (d / raw).write_bytes(b"")
+    rc, out, _err = _scan(capfdbinary, "scan", str(d))
+    assert rc == 0
+    (row,) = _rows(out)["entries"]
+    assert row["name"] == view.View(private=False).escape(raw)
+    assert b"\x1b" not in out
+    assert chr(0x202E).encode("utf-8") not in out
+    assert row["anomaly"] is True
+
+
+def test_scan_private_shows_placeholders(tmp_path, capfdbinary):
+    d = _folder(tmp_path)
+    canary = "zqkanarie" + "name"
+    (d / (canary + ".txt")).write_bytes(b"")
+    (d / "other").write_bytes(b"")
+    rc, out, err = _scan(capfdbinary, "--private-names", "scan", str(d))
+    assert rc == 0
+    rows = _rows(out)["entries"]
+    assert len(rows) == 2
+    assert all(view.PLACEHOLDER_RE.fullmatch(r["name"]) for r in rows)
+    assert canary.encode() not in out + err
+
+
+def test_scan_private_order_is_placeholder_order(tmp_path, capfdbinary):
+    d = _folder(tmp_path)
+    for i in range(12):
+        (d / f"n{i:02d}").write_bytes(b"")
+    rc, out, _err = _scan(capfdbinary, "--private-names", "scan", str(d))
+    assert rc == 0
+    names = [r["name"] for r in _rows(out)["entries"]]
+    assert len(names) == 12
+    assert names == sorted(names)
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["plain", "private"])
+@pytest.mark.parametrize("case", ["missing", "file", "unreadable"])
+def test_scan_errors(tmp_path, capfdbinary, case, private):
+    d = tmp_path / "zqfolder"
+    if case == "file":
+        d.write_bytes(b"x")
+    elif case == "unreadable":
+        if os.geteuid() == 0:
+            pytest.skip("root reads everything")
+        d.mkdir()
+        d.chmod(0)
+    plain = {
+        "missing": "target folder not found",
+        "file": "target is not a folder",
+        "unreadable": "cannot read target folder",
+    }[case]
+    expected = "target folder unusable" if private else plain
+    argv = (["--private-names"] if private else []) + ["scan", str(d)]
+    try:
+        rc, out, err = _scan(capfdbinary, *argv)
+    finally:
+        if case == "unreadable":
+            d.chmod(0o700)
+    assert rc == 2
+    assert out == b""
+    assert err == f"tidyfold: {expected}\n".encode()
+    assert b"zqfolder" not in err
+
+
+def test_scan_registered_read_only():
+    (cmd,) = [c for c in cli.iter_commands() if c.name == "scan"]
+    assert cmd.mutating is False
+    assert cmd.shows_names is True
+
+
+def _snapshot(places: dict[str, Path]) -> dict[str, dict[str, int]]:
+    snap: dict[str, dict[str, int]] = {}
+    for label, root in places.items():
+        entries: dict[str, int] = {}
+        if os.path.lexists(root):
+            entries["."] = os.lstat(root).st_mtime_ns
+            for here, dirs, files in os.walk(root):
+                for n in dirs + files:
+                    p = os.path.join(here, n)
+                    entries[os.path.relpath(p, root)] = os.lstat(p).st_mtime_ns
+        else:
+            entries["<missing>"] = 0
+        snap[label] = entries
+    return snap
+
+
+def _changes(before, after) -> list[str]:
+    return [label for label in before if before[label] != after[label]]
+
+
+def test_scan_writes_nothing(tmp_path):
+    d = _folder(tmp_path)
+    (d / "a.txt").write_bytes(b"abc")
+    (d / "sub").mkdir()
+    home = tmp_path / "h"
+    tmp = tmp_path / "tmp"
+    home.mkdir()
+    tmp.mkdir()
+    data = tmp_path / "newdata" / "data"
+    places = {"data": data, "home": home, "tmp": tmp, "target": d}
+    env = child_env(HOME=str(home), TMPDIR=str(tmp), TIDYFOLD_DATA_DIR=str(data))
+    before = _snapshot(places)
+    rc, out, err = run_group([sys.executable, "-m", "tidyfold", "scan", str(d)], env=env)
+    assert rc == 0, err
+    assert json.loads(out)["counts"]["entries"] == 2
+    assert _changes(before, _snapshot(places)) == []
+    # null control: a child that does touch the data folder and TMPDIR is seen
+    code = (
+        "import os; from pathlib import Path; from tidyfold import cli; cli.data_dir();"
+        "Path(os.environ['TMPDIR'], 'f').write_bytes(b'x')"
+    )
+    before = _snapshot(places)
+    rc, _out, err = run_group([sys.executable, "-c", code], env=env)
+    assert rc == 0, err
+    changed = _changes(before, _snapshot(places))
+    assert "data" in changed
+    assert "tmp" in changed
