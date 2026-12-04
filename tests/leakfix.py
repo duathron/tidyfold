@@ -3,11 +3,13 @@
 import contextlib
 import importlib
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
 import time
+import unicodedata
 import zipfile
 from collections import Counter
 from collections.abc import Iterator
@@ -53,7 +55,38 @@ REFUSABLE = frozenset({"unassigned", "lone-surrogate"})
 MARKER_VAR = "TIDYFOLD_WITNESS"
 # Newline and tab are exempt from `_raw_controls`; a raw one in plain output is found by the class
 # marker that follows it in the fixture name, so a changed name still carries the mark.
-LAYOUT_MARKS = tuple(c + "-" + k for k, c in HOSTILE.items() if c in "\n\t")
+LAYOUT_RE = re.compile(r"kanarie\w*[\n\t]|[\n\t][^a-z0-9]*zqlayout", re.IGNORECASE)
+
+
+def class_name(class_id: str) -> str:
+    char = HOSTILE[class_id]
+    mid = "zqlayout" if char in "\n\t" else "-"
+    return NAME + char + mid + class_id + ".txt"
+
+
+def _batch() -> tuple[str, ...]:
+    cats = {"Cc", "Cf", "Zs", "Zl", "Zp"}
+    skip = {0x00, 0x09, 0x0A, 0x20, 0x2F}
+    pts = [
+        c
+        for c in range(0x110000)
+        if not 0xD800 <= c <= 0xDFFF
+        and c not in skip
+        and (unicodedata.category(chr(c)) in cats or c in names._INVISIBLE)
+    ]
+    out, chunk, i = [], "", 0
+    for c in pts:
+        trial = chunk + chr(c)
+        if len((NAME + "-batch" + str(i) + "-" + trial + ".txt").encode("utf-8")) > 200:
+            out.append(NAME + "-batch" + str(i) + "-" + chunk + ".txt")
+            i += 1
+            trial = chr(c)
+        chunk = trial
+    out.append(NAME + "-batch" + str(i) + "-" + chunk + ".txt")
+    return tuple(out)
+
+
+BATCH = _batch()
 
 BOOT = (
     "import sys, importlib\n"
@@ -131,14 +164,16 @@ def make_fixture(folder: Path) -> set[str]:
     inner.mkdir()
     (inner / (NAME + "-inner.txt")).write_text(CONTENT, encoding="utf-8")
     created: set[str] = set()
-    for class_id, char in HOSTILE.items():
+    for class_id in HOSTILE:
         try:
-            (folder / (NAME + char + "-" + class_id + ".txt")).write_text(CONTENT, encoding="utf-8")
+            (folder / class_name(class_id)).write_text(CONTENT, encoding="utf-8")
         except OSError:
             if class_id not in REFUSABLE:
                 raise
         else:
             created.add(class_id)
+    for batch_name in BATCH:
+        (folder / batch_name).write_text(CONTENT, encoding="utf-8")
     return created
 
 
@@ -322,6 +357,10 @@ WITNESS_LIMITS = (
         "directory and target"
     ),
     "error exits that no sample reaches are not run",
+    (
+        "one character per class and the batch categories Cc, Cf, Zs, Zl, Zp and the "
+        "visible-blank set are planted; other refused characters only through those"
+    ),
     "names in target paths are not checked, because real names belong there",
     (
         "as many target files with the content of an original as there were originals with it "
@@ -355,6 +394,7 @@ def leak_violations(
     Limits (a witness samples; it cannot prove absence):
     - only the stdout and stderr of the samples are checked, plus the files that exist after them in the command's data folder and in the folder that holds its HOME, TMPDIR, working directory and target
     - error exits that no sample reaches are not run
+    - one character per class and the batch categories Cc, Cf, Zs, Zl, Zp and the visible-blank set are planted; other refused characters only through those
     - names in target paths are not checked, because real names belong there
     - as many target files with the content of an original as there were originals with it are not checked for names or content
     - other encodings than utf-8, utf-16 and hex, compressed data, and split, wrapped, cut or altered tokens are not found
@@ -406,7 +446,7 @@ def leak_violations(
             violations.append(f"content-in-output: {command.name} ({mode})")
         if not private and _raw_controls(output):
             violations.append(f"raw-control-in-output: {command.name} ({mode})")
-        if not private and any(m in low_out for m in LAYOUT_MARKS):
+        if not private and LAYOUT_RE.search(output):
             violations.append(f"raw-name-in-output: {command.name} ({mode})")
         found = _scan("data/", data_dir, private=private, data_root=True)
         found += _scan("", work, private=private, skip=dirs["target"])

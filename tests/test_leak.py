@@ -1222,7 +1222,7 @@ def test_fixture_covers_every_class(tmp_path):
     if sys.platform == "linux":
         assert created == set(HOSTILE)
     for class_id in created:
-        path = folder / (NAME + HOSTILE[class_id] + "-" + class_id + ".txt")
+        path = folder / leakfix.class_name(class_id)
         assert path.read_text(encoding="utf-8") == CONTENT
 
 
@@ -1250,7 +1250,7 @@ def picky_write(monkeypatch, failing: str):
 
 @pytest.mark.parametrize("class_id", sorted(SOFT))
 def test_fixture_allows_a_refused_name_for_two_classes(tmp_path, monkeypatch, class_id):
-    picky_write(monkeypatch, "-" + class_id + ".txt")
+    picky_write(monkeypatch, leakfix.class_name(class_id)[len(NAME) + 1 :])
     created = leakfix.make_fixture(tmp_path / "f")
     assert class_id not in created
     assert set(HOSTILE) - SOFT <= created <= set(HOSTILE) - {class_id}
@@ -1258,7 +1258,7 @@ def test_fixture_allows_a_refused_name_for_two_classes(tmp_path, monkeypatch, cl
 
 @pytest.mark.parametrize("class_id", sorted(set(HOSTILE) - SOFT))
 def test_fixture_error_fails_for_every_other_class(tmp_path, monkeypatch, class_id):
-    picky_write(monkeypatch, "-" + class_id + ".txt")
+    picky_write(monkeypatch, leakfix.class_name(class_id)[len(NAME) + 1 :])
     with pytest.raises(OSError, match="refused"):
         leakfix.make_fixture(tmp_path / "f")
 
@@ -1480,14 +1480,11 @@ def test_blind_check_ignores_unreadable_data(tmp_path, monkeypatch):
     assert kinds(v) == {"unreadable-path", "sample-blind"}, v
 
 
-def test_layout_marks_occur_only_in_the_layout_names(tmp_path):
-    assert leakfix.LAYOUT_MARKS == (chr(10) + "-newline", chr(9) + "-tab")
+def test_layout_re_matches_only_the_layout_names(tmp_path):
     folder = tmp_path / "f"
     make_fixture(folder)
-    names_here = os.listdir(folder)
-    for mark in leakfix.LAYOUT_MARKS:
-        own = NAME + mark + ".txt"
-        assert [x for x in names_here if mark in x] == [own]
+    matching = sorted(x for x in os.listdir(folder) if leakfix.LAYOUT_RE.search(x))
+    assert matching == sorted(leakfix.class_name(c) for c in ("newline", "tab"))
 
 
 LAYOUT_BODY = (
@@ -1501,11 +1498,11 @@ LAYOUT_CHANGED = {
     "upper": "print(x.upper())",
     "stem": "print(os.path.splitext(x)[0])",
     "slice": "print(x[3:-2])",
-}
-LAYOUT_CLEAN = {
     "cut-after-the-control-character": (
         "print(x[: min(i for i in (x.find(chr(10)), x.find(chr(9))) if i >= 0) + 1])"
     ),
+}
+LAYOUT_CLEAN = {
     "for-claude": "print(args.view.for_claude(x))",
 }
 
@@ -1530,6 +1527,10 @@ WITNESS_LIMITS_NOW = (
         "directory and target"
     ),
     "error exits that no sample reaches are not run",
+    (
+        "one character per class and the batch categories Cc, Cf, Zs, Zl, Zp and the "
+        "visible-blank set are planted; other refused characters only through those"
+    ),
     "names in target paths are not checked, because real names belong there",
     (
         "as many target files with the content of an original as there were originals with it "
@@ -1788,3 +1789,85 @@ def test_kill_helpers_state_the_pid_reuse_limit():
         "Limit: pids come from a snapshot. If the system reuses a pid before the kill, "
         "a foreign process can be hit." in lingering_doc
     )
+
+
+# ---------------------------------------------------------------- F1 layout and F5 batch (S1)
+
+_NL_NAME = "nl = [x for x in names if chr(10) in x][0]\n"
+
+
+@pytest.mark.parametrize("prefix", ["  ", "\t", "> ", "- "])
+def test_witness_catches_indented_layout(tmp_path, monkeypatch, prefix):
+    body = _NL_NAME + "print(nl.replace(chr(10), chr(10) + " + repr(prefix) + "))"
+    v = run_body(tmp_path, monkeypatch, body, private=False)
+    assert kinds(v) == {"raw-name-in-output"}, v
+
+
+def test_witness_catches_name_then_raw_layout(tmp_path, monkeypatch):
+    body = 'print(n[:-4] + chr(10) + "other")'
+    v = run_body(tmp_path, monkeypatch, body, private=False)
+    assert kinds(v) == {"raw-name-in-output"}, v
+
+
+def test_witness_catches_tail_only_layout(tmp_path, monkeypatch):
+    body = _NL_NAME + "tok = n[:-4]\nprint(nl[nl.index(tok) + len(tok) - 4 :])"
+    v = run_body(tmp_path, monkeypatch, body, private=False)
+    assert kinds(v) == {"raw-name-in-output"}, v
+
+
+@pytest.mark.parametrize("point", [0x7F, 0x9B, 0xAD, 0x200B, 0xFEFF])
+def test_witness_catches_single_unescaped_char(tmp_path, monkeypatch, point):
+    body = (
+        "from tidyfold import names as nm\n"
+        "for x in names:\n"
+        "    print(''.join(c if nm.safe_text(c) or ord(c) == POINT else '\\\\u{%04x}' % ord(c)"
+        " for c in x))"
+    ).replace("POINT", str(point))
+    v = run_body(tmp_path, monkeypatch, body, private=False)
+    assert kinds(v) == {"raw-control-in-output"}, v
+
+
+_BATCH_CATEGORIES = {"Cc", "Cf", "Zs", "Zl", "Zp"}
+_BATCH_EXCLUDED = {0x00, 0x09, 0x0A, 0x20, 0x2F}
+
+
+def _batch_chunks():
+    head = NAME + "-batch"
+    chunks = []
+    for name in leakfix.BATCH:
+        m = re.fullmatch(r"(\d+)-(.*)\.txt", name[len(head) :], re.DOTALL)
+        assert name.startswith(head) and m, name
+        chunks.append(m.group(2))
+    return chunks
+
+
+def test_batch_covers_categories():
+    expected = {
+        c
+        for c in range(0x110000)
+        if not 0xD800 <= c <= 0xDFFF
+        and c not in _BATCH_EXCLUDED
+        and (unicodedata.category(chr(c)) in _BATCH_CATEGORIES or c in names._INVISIBLE)
+    }
+    assert len(expected) > 200
+    packed = Counter(ord(c) for chunk in _batch_chunks() for c in chunk)
+    assert set(packed) == expected
+    assert set(packed.values()) == {1}
+    assert all(len(name.encode("utf-8")) <= 200 for name in leakfix.BATCH)
+
+
+def test_fixture_batch_error_is_raised(tmp_path, monkeypatch):
+    real = Path.write_text
+    refused = []
+
+    def write_text(self, *args, **kwargs):
+        if "-batch" in self.name:
+            refused.append(self.name)
+            raise OSError(92, "refused")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "write_text", write_text)
+    with pytest.raises(OSError, match="refused"):
+        leakfix.make_fixture(tmp_path / "f")
+    assert refused
+    assert all("-batch" in name for name in refused)
