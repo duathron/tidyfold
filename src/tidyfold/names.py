@@ -8,9 +8,30 @@ import re
 import unicodedata
 from collections.abc import Sequence
 
-# Invisible letters/symbols the L/N/P/S allow-list would otherwise admit:
-# Hangul fillers (Lo) U+115F, U+1160, U+3164, U+FFA0 and braille blank (So) U+2800.
-_INVISIBLE = frozenset({0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800})
+# Visible-blank code points the L/N/P/S allow-list would otherwise admit (letters, punctuation
+# and symbols that render as nothing). Each entry is named in `unicodedata.name`:
+_INVISIBLE = frozenset(
+    {
+        0x115F,  # HANGUL CHOSEONG FILLER
+        0x1160,  # HANGUL JUNGSEONG FILLER
+        0x1361,  # ETHIOPIC WORDSPACE
+        0x2422,  # BLANK SYMBOL
+        0x2800,  # BRAILLE PATTERN BLANK
+        0x303F,  # IDEOGRAPHIC HALF FILL SPACE
+        0x3164,  # HANGUL FILLER
+        0xA8F9,  # DEVANAGARI GAP FILLER
+        0xFFA0,  # HALFWIDTH HANGUL FILLER
+        0x10AF6,  # MANICHAEAN PUNCTUATION LINE FILLER
+        0x1144E,  # NEWA GAP FILLER
+        0x11945,  # DIVES AKURU GAP FILLER
+        0x11C44,  # BHAIKSUKI GAP FILLER-1
+        0x11C45,  # BHAIKSUKI GAP FILLER-2
+        0x11F48,  # KAWI PUNCTUATION SPACE FILLER
+        0x13441,  # EGYPTIAN HIEROGLYPH FULL BLANK
+        0x13442,  # EGYPTIAN HIEROGLYPH HALF BLANK
+        0x1D159,  # MUSICAL SYMBOL NULL NOTEHEAD
+    }
+)
 
 
 def key(name: str) -> str:
@@ -22,8 +43,8 @@ def key(name: str) -> str:
 def safe_text(s: str) -> bool:
     """True iff every char is U+0020 or a visible letter, number, punctuation or symbol.
 
-    Allow-list on `unicodedata.category`: L*, N*, P*, S* plus U+0020, minus five invisible
-    fillers. Everything else (M*, C*, Z* but U+0020, unassigned Cn) is refused.
+    Allow-list on `unicodedata.category`: L*, N*, P*, S* plus U+0020, minus the visible-blank
+    code points in `_INVISIBLE`. Everything else (M*, C*, Z* but U+0020, unassigned Cn) is refused.
     Conservative by design: names that need combining marks (Devanagari, Thai, decomposed
     accents) are refused as tidyfold-created category folder names; NFC-composed Latin
     accents (a-umlaut, e-acute) are single L* chars and stay allowed. `safe_dir` only

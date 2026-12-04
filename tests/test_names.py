@@ -160,7 +160,26 @@ def test_safe_dir_rejects(name):
     assert safe_dir(name) is False
 
 
-_INVISIBLE_LS = {0x115F, 0x1160, 0x3164, 0xFFA0, 0x2800}
+_INVISIBLE_LS = {
+    0x115F,
+    0x1160,
+    0x1361,
+    0x2422,
+    0x2800,
+    0x303F,
+    0x3164,
+    0xA8F9,
+    0xFFA0,
+    0x10AF6,
+    0x1144E,
+    0x11945,
+    0x11C44,
+    0x11C45,
+    0x11F48,
+    0x13441,
+    0x13442,
+    0x1D159,
+}
 
 
 def _char_ok(c: str) -> bool:
@@ -370,3 +389,51 @@ def test_labels_truncation_trailing_underscore_stripped():
         assert "__" not in v
     assert out[name] == "a" * 23
     assert out[name + "!"] == "a" * 22 + "_2"
+
+
+_BLANK_NAME = re.compile(r"FILLER|BLANK|FILL SPACE|WORDSPACE|NULL NOTEHEAD")
+
+_VISIBLE_BLANK = (
+    0x115F,
+    0x1160,
+    0x1361,
+    0x2422,
+    0x2800,
+    0x303F,
+    0x3164,
+    0xA8F9,
+    0xFFA0,
+    0x10AF6,
+    0x1144E,
+    0x11945,
+    0x11C44,
+    0x11C45,
+    0x11F48,
+    0x13441,
+    0x13442,
+    0x1D159,
+)
+
+
+def test_blank_set_is_the_name_derivation():
+    derived = {
+        c
+        for c in range(0x110000)
+        if not 0xD800 <= c <= 0xDFFF
+        and unicodedata.category(chr(c))[0] in "LNPS"
+        and _BLANK_NAME.search(unicodedata.name(chr(c), ""))
+    }
+    from tidyfold import names
+
+    assert derived == names._INVISIBLE
+
+
+@pytest.mark.parametrize("point", _VISIBLE_BLANK)
+def test_safe_text_refuses_visible_blank(point):
+    assert safe_text(chr(point)) is False
+    assert safe_text("a" + chr(point) + "b") is False
+
+
+def test_safe_text_still_allows_plain_names():
+    assert safe_text("Steuern 2024") is True
+    assert safe_text(cp("", A_UML, "-", SZ, "_", U_UML)) is True
