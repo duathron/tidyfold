@@ -637,21 +637,26 @@ if pid == 0:
     code = "from tidyfold import cli; cli.emit({'x': 'a' * (400 * 1024)})"
     os.execv(sys.executable, [sys.executable, "-c", code])
 os.close(w)
-time.sleep(1)
+time.sleep(2)
 chunks = []
 while True:
     block = os.read(r, 65536)
     if not block:
         break
     chunks.append(block)
-_, status = os.waitpid(pid, 0)
+_, status, usage = os.wait4(pid, 0)
 data = b"".join(chunks)
 ok = len(json.loads(data)["x"]) == 400 * 1024
-print(os.waitstatus_to_exitcode(status), len(data), ok)
+print(os.waitstatus_to_exitcode(status), len(data), ok, usage.ru_utime + usage.ru_stime)
 """
 
 
 def test_emit_waits_on_nonblocking_stdout():
     rc, out, err = run_group([sys.executable, "-c", _NONBLOCK_WRAPPER], env=child_env())
     assert rc == 0, err
-    assert out.split() == ["0", str(400 * 1024 + len('{"x": ""}\n')), "True"], (out, err)
+    code, size, ok, cpu = out.split()
+    assert [code, size, ok] == ["0", str(400 * 1024 + len('{"x": ""}\n')), "True"], (out, err)
+    # a sleeping select costs well under 0.5 s (interpreter start included); a busy retry spins
+    # for the whole 2 s the reader is away
+    print("child cpu seconds:", cpu)
+    assert float(cpu) < 1.0, cpu
