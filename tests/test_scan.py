@@ -578,3 +578,20 @@ def test_scan_help_text(capsys, monkeypatch):
         for ln in lines
         if re.fullmatch(r"\s+scan\s+list the entries of a folder \(read-only\)", ln)
     ]
+
+
+def test_scan_broken_pipe(tmp_path):
+    d = _folder(tmp_path)
+    (d / "a.txt").write_bytes(b"x")
+    code = (
+        "import os, sys\n"
+        "r, w = os.pipe()\n"
+        "os.close(r)\n"
+        "os.dup2(w, 1)\n"
+        "os.close(w)\n"
+        "os.execv(sys.executable, [sys.executable, '-m', 'tidyfold', 'scan', sys.argv[1]])\n"
+    )
+    rc, out, err = run_group([sys.executable, "-c", code, str(d)], env=child_env())
+    assert out == ""
+    assert err == "tidyfold: internal error (BrokenPipeError)\n"
+    assert rc == 1
