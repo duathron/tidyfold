@@ -1274,3 +1274,28 @@ def test_private_text_is_read_from_the_class(env, capsys):
     folder, pkg = hook_raising(env, make)
     assert main(["--private-names", "alpha", str(folder)], package=pkg) == 2
     assert capsys.readouterr().err == "tidyfold: the command was refused\n"
+
+
+_NON_UTF8_ENV = {
+    "LC_ALL": "C",
+    "LANG": "C",
+    "PYTHONCOERCECLOCALE": "0",
+    "PYTHONUTF8": "0",
+}
+
+
+def test_emit_utf8_regardless_of_locale():
+    env = child_env(**_NON_UTF8_ENV)
+    env.pop("PYTHONIOENCODING", None)
+    a_uml = chr(0xE4)
+    rc, out, err = run_python("from tidyfold import cli; cli.emit({'n': chr(0xE4)})", env=env)
+    assert rc == 0, err
+    assert a_uml.encode("utf-8") in out.encode("utf-8", "surrogateescape")
+    # null control: the same environment cannot print the character, so it is really non-UTF-8
+    rc, _out, _err = run_python("print(chr(0xE4))", env=env)
+    assert rc != 0
+
+
+def test_emit_bytes_exact(capfdbinary):
+    cli.emit({"b": 1, "a": chr(0xE4)})
+    assert capfdbinary.readouterr().out == b'{"a": "\xc3\xa4", "b": 1}\n'

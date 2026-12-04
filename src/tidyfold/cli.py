@@ -5,8 +5,10 @@ import contextlib
 import contextvars
 import fcntl
 import importlib
+import json
 import os
 import pkgutil
+import select
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -113,6 +115,32 @@ def build_parser(package: ModuleType | None = None) -> argparse.ArgumentParser:
     return parser
 
 
+def _write_all(fd: int, data: bytes) -> None:
+    """Write every byte to `fd`: a short write continues, a full non-blocking fd is waited on.
+
+    Any other error propagates.
+    """
+    while data:
+        try:
+            written = os.write(fd, data)
+        except BlockingIOError:
+            select.select([], [fd], [])
+            continue
+        data = data[written:]
+
+
+def emit(payload: dict) -> None:
+    """The one stdout writer: JSON as UTF-8 bytes on fd 1, whatever the locale says.
+
+    No `sys.stdout` buffer is filled, so a failed write leaves nothing for the exit-time flush.
+
+    `ensure_ascii=False` is deliberate: escaping of every char above U+001F is decided once by
+    `view` (D8/D9), not by JSON.
+    """
+    text = json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n"
+    _write_all(1, text.encode("utf-8"))
+
+
 def data_dir() -> Path:
     return paths.ensure_data_root(paths.data_root(os.environ, CODE_ROOT, Path.home()))
 
@@ -158,8 +186,8 @@ def _stderr(text: str) -> None:
         sys.stderr.flush()
         return
     data = text.encode("utf-8", "backslashreplace")
-    while data and _real_err >= 0:
-        data = data[os.write(_real_err, data) :]
+    if _real_err >= 0:
+        _write_all(_real_err, data)
 
 
 def _say(text: str) -> None:
