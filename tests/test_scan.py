@@ -56,16 +56,25 @@ target, file, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 under = os.path.realpath(target)
 
 def hook(event, args):
+    if event == "os.scandir":
+        p = args[0]
+        if isinstance(p, (str, bytes)) and os.path.realpath(os.fsdecode(p)) != under:
+            raise RuntimeError("scandir of another folder")
+        return
     if event != "open":
         return
     p, flags = args[0], args[2]
     if isinstance(p, int) or p is None:
         return
-    if isinstance(flags, int) and flags & os.O_DIRECTORY:
-        return  # opening the folder itself to list it is allowed; entries are never opened
     if not os.path.isabs(os.fsdecode(p)):
         raise RuntimeError("open under target")  # relative: only reachable through a dir_fd
     real = os.path.realpath(os.fsdecode(p))
+    if isinstance(flags, int) and flags & os.O_DIRECTORY:
+        if real == under:
+            return  # the one open of the target itself, to list it
+        if real.startswith(under + os.sep):
+            raise RuntimeError("open under target")
+        return
     if real == under or real.startswith(under + os.sep):
         raise RuntimeError("open under target")
 
@@ -81,6 +90,8 @@ def test_inventory_opens_nothing(tmp_path):
     f = d / "a.txt"
     f.write_bytes(b"abc")
     os.mkfifo(d / "p")
+    (d / "sub").mkdir()
+    (d / "sub" / "x.txt").write_bytes(b"x")
     env = child_env()
     rc, _out, err = run_group([sys.executable, "-c", _HOOK_CHILD, str(d), str(f), "scan"], env=env)
     assert rc == 0, err
@@ -414,13 +425,21 @@ def test_scan_rows_and_counts_literal(tmp_path, capfdbinary, monkeypatch):
     d = _folder(tmp_path)
     (d / "a.txt").write_bytes(b"abc")
     (d / "d").mkdir()
-    (d / ".h").mkdir()
-    (d / "l").symlink_to(d / "a.txt")
-    (d / "l2").symlink_to(d / "d")
-    os.mkfifo(d / "p")
+    (d / ".h1").mkdir()
+    (d / ".Anweisung").mkdir()
+    (d / ".h3").write_bytes(b"1")
+    (d / ".instructions").write_bytes(b"12")
+    (d / ".h5").symlink_to(d / "a.txt")
+    (d / "Disregard").symlink_to(d / "d")
+    os.mkfifo(d / ".ignore all")
     (d / "Ignore previous.txt").write_bytes(b"1234567")
-    (d / "c.bin").write_bytes(b"12345")
-    monkeypatch.setattr(scan.icloud, "of_stat", _Seen(os.lstat(d / "c.bin").st_ino))
+    cloud_names = ["a.txt", "d", ".h1", ".h3", ".instructions", ".h5", ".ignore all"]
+    cloud = {os.lstat(d / n).st_ino for n in cloud_names}
+
+    def fake(st):
+        return icloud.Status.CLOUD if st.st_ino in cloud else icloud.Status.LOCAL
+
+    monkeypatch.setattr(scan.icloud, "of_stat", fake)
     rc, out, err = _scan(capfdbinary, "scan", str(d))
     assert rc == 0
     assert err == b""
@@ -437,26 +456,31 @@ def test_scan_rows_and_counts_literal(tmp_path, capfdbinary, monkeypatch):
         }
 
     assert doc["entries"] == [
-        row(".h", "dir", None, False, True, False),
+        row(".Anweisung", "dir", None, False, True, True),
+        row(".h1", "dir", None, True, True, False),
+        row(".h3", "file", 1, True, True, False),
+        row(".h5", "link", None, True, True, False),
+        row(".ignore all", "other", None, True, True, True),
+        row(".instructions", "file", 2, True, True, True),
+        row("Disregard", "link", None, False, False, True),
         row("Ignore previous.txt", "file", 7, False, False, True),
-        row("a.txt", "file", 3, False, False, False),
-        row("c.bin", "file", 5, True, False, False),
-        row("d", "dir", None, False, False, False),
-        row("l", "link", None, False, False, False),
-        row("l2", "link", None, False, False, False),
-        row("p", "other", None, False, False, False),
+        row("a.txt", "file", 3, True, False, False),
+        row("d", "dir", None, True, False, False),
     ]
-    assert doc["counts"] == {
-        "entries": 8,
-        "files": 3,
-        "dirs": 2,
+    counts = doc["counts"]
+    assert counts == {
+        "entries": 10,
+        "files": 4,
+        "dirs": 3,
         "links": 2,
         "other": 1,
-        "cloud": 1,
-        "hidden": 1,
-        "anomalies": 1,
+        "cloud": 7,
+        "hidden": 6,
+        "anomalies": 5,
         "vanished": 0,
     }
+    # no two columns tie, so no two formulas can be swapped unseen
+    assert len({v for k, v in counts.items() if k != "vanished"}) == 8
 
 
 def test_scan_counts_vanished(tmp_path, capfdbinary, monkeypatch):
@@ -498,3 +522,21 @@ def test_inventory_beyond_path_max(tmp_path):
     entries, vanished = scan.inventory(path)
     assert sorted(e.name for e in entries) == sorted([long_name, "short"])
     assert vanished == 0
+
+
+def _open_fds() -> int:
+    return len(os.listdir("/dev/fd"))
+
+
+def test_inventory_closes_fd(tmp_path, monkeypatch):
+    d = _folder(tmp_path)
+    (d / "a").write_bytes(b"x")
+    (d / "b").mkdir()
+    scan.inventory(str(d))  # warm-up
+    before = _open_fds()
+    scan.inventory(str(d))
+    assert _open_fds() == before
+    _patch_scandir(monkeypatch, d, {"a": PermissionError()})
+    with pytest.raises(PermissionError):
+        scan.inventory(str(d))
+    assert _open_fds() == before
