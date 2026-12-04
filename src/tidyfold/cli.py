@@ -8,6 +8,7 @@ import importlib
 import json
 import os
 import pkgutil
+import select
 import sys
 import threading
 from collections.abc import Callable, Iterator
@@ -115,9 +116,17 @@ def build_parser(package: ModuleType | None = None) -> argparse.ArgumentParser:
 
 
 def _write_all(fd: int, data: bytes) -> None:
-    """Write every byte to `fd` (a short write continues); errors propagate."""
+    """Write every byte to `fd`: a short write continues, a full non-blocking fd is waited on.
+
+    Any other error propagates.
+    """
     while data:
-        data = data[os.write(fd, data) :]
+        try:
+            written = os.write(fd, data)
+        except BlockingIOError:
+            select.select([], [fd], [])
+            continue
+        data = data[written:]
 
 
 def emit(payload: dict) -> None:

@@ -50,40 +50,64 @@ def test_inventory_never_follows_links(tmp_path):
 
 
 _HOOK_CHILD = """
-import os, sys
+import json, os, sys
 from pathlib import Path
 from tidyfold import scan
 
 target, file, mode = sys.argv[1], sys.argv[2], sys.argv[3]
 under = os.path.realpath(target)
+PREFIXES = ("os.", "shutil.", "glob.", "pathlib.", "subprocess.", "socket.", "fcntl.")
+armed = False
+busy = False
+seen = []
+
+
+def classify(event, args):
+    if event == "open":
+        p, flags = args[0], args[2]
+        if (
+            isinstance(p, (str, bytes))
+            and os.path.isabs(os.fsdecode(p))
+            and isinstance(flags, int)
+            and flags & os.O_DIRECTORY
+            and os.path.realpath(os.fsdecode(p)) == under
+        ):
+            return "dir-target"
+    elif event == "os.scandir":
+        p = args[0]
+        if isinstance(p, int):
+            return "fd"
+        if isinstance(p, (str, bytes)) and os.path.realpath(os.fsdecode(p)) == under:
+            return "target"
+    return None
+
 
 def hook(event, args):
-    if event == "os.scandir":
-        p = args[0]
-        if isinstance(p, (str, bytes)) and os.path.realpath(os.fsdecode(p)) != under:
-            raise RuntimeError("scandir of another folder")
+    global busy
+    if not armed or busy:
         return
-    if event != "open":
+    if not (event == "open" or event.startswith(PREFIXES)):
         return
-    p, flags = args[0], args[2]
-    if isinstance(p, int) or p is None:
-        return
-    if not os.path.isabs(os.fsdecode(p)):
-        raise RuntimeError("open under target")  # relative: only reachable through a dir_fd
-    real = os.path.realpath(os.fsdecode(p))
-    if isinstance(flags, int) and flags & os.O_DIRECTORY:
-        if real == under:
-            return  # the one open of the target itself, to list it
-        if real.startswith(under + os.sep):
-            raise RuntimeError("open under target")
-        return
-    if real == under or real.startswith(under + os.sep):
-        raise RuntimeError("open under target")
+    busy = True
+    try:
+        kind = classify(event, args)
+        if kind is None:
+            raise RuntimeError("forbidden event: " + event)
+        seen.append([event, kind])
+    finally:
+        busy = False
+
 
 sys.addaudithook(hook)
-scan.inventory(target)
+armed = True
+try:
+    scan.inventory(target)
+finally:
+    armed = False
 if mode == "control":
+    armed = True
     Path(file).read_bytes()
+print(json.dumps(seen))
 """
 
 
@@ -95,13 +119,17 @@ def test_inventory_opens_nothing(tmp_path):
     (d / "sub").mkdir()
     (d / "sub" / "x.txt").write_bytes(b"x")
     env = child_env()
-    rc, _out, err = run_group([sys.executable, "-c", _HOOK_CHILD, str(d), str(f), "scan"], env=env)
+    rc, out, err = run_group([sys.executable, "-c", _HOOK_CHILD, str(d), str(f), "scan"], env=env)
     assert rc == 0, err
+    seen = {tuple(pair) for pair in json.loads(out)}
+    allowed = {("open", "dir-target"), ("os.scandir", "fd")}
+    assert seen <= allowed
+    assert seen == allowed  # both listed events really fired, so the hook was armed
     rc, _out, err = run_group(
         [sys.executable, "-c", _HOOK_CHILD, str(d), str(f), "control"], env=env
     )
     assert rc != 0
-    assert "open under target" in err
+    assert "forbidden event: open" in err
 
 
 class _Seen:
@@ -595,3 +623,35 @@ def test_scan_broken_pipe(tmp_path):
     assert out == ""
     assert err == "tidyfold: internal error (BrokenPipeError)\n"
     assert rc == 1
+
+
+_NONBLOCK_WRAPPER = """
+import fcntl, json, os, sys, time
+r, w = os.pipe()
+fcntl.fcntl(w, fcntl.F_SETFL, fcntl.fcntl(w, fcntl.F_GETFL) | os.O_NONBLOCK)
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    os.dup2(w, 1)
+    os.close(w)
+    code = "from tidyfold import cli; cli.emit({'x': 'a' * (400 * 1024)})"
+    os.execv(sys.executable, [sys.executable, "-c", code])
+os.close(w)
+time.sleep(1)
+chunks = []
+while True:
+    block = os.read(r, 65536)
+    if not block:
+        break
+    chunks.append(block)
+_, status = os.waitpid(pid, 0)
+data = b"".join(chunks)
+ok = len(json.loads(data)["x"]) == 400 * 1024
+print(os.waitstatus_to_exitcode(status), len(data), ok)
+"""
+
+
+def test_emit_waits_on_nonblocking_stdout():
+    rc, out, err = run_group([sys.executable, "-c", _NONBLOCK_WRAPPER], env=child_env())
+    assert rc == 0, err
+    assert out.split() == ["0", str(400 * 1024 + len('{"x": ""}\n')), "True"], (out, err)
