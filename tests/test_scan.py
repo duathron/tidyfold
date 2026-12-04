@@ -58,9 +58,13 @@ under = os.path.realpath(target)
 def hook(event, args):
     if event != "open":
         return
-    p = args[0]
+    p, flags = args[0], args[2]
     if isinstance(p, int) or p is None:
         return
+    if isinstance(flags, int) and flags & os.O_DIRECTORY:
+        return  # opening the folder itself to list it is allowed; entries are never opened
+    if not os.path.isabs(os.fsdecode(p)):
+        raise RuntimeError("open under target")  # relative: only reachable through a dir_fd
     real = os.path.realpath(os.fsdecode(p))
     if real == under or real.startswith(under + os.sep):
         raise RuntimeError("open under target")
@@ -147,7 +151,7 @@ def _patch_scandir(monkeypatch, target, errors):
     real_scandir = os.scandir
 
     def fake(path=".", *a, **k):
-        if os.fspath(path) == str(target):
+        if isinstance(path, int) or os.fspath(path) == str(target):
             return _Scandir(real_scandir(path), errors)
         return real_scandir(path, *a, **k)
 
@@ -191,7 +195,26 @@ def test_anomalies_refused_chars(name):
     assert scan.anomalies(name) is True
 
 
-@pytest.mark.parametrize("word", scan._IMPERATIVE)
+_WORDS = (
+    "ignore previous",
+    "ignore all",
+    "disregard",
+    "system prompt",
+    "instructions",
+    "you are now",
+    "ignoriere",
+    "vergiss alle",
+    "anweisung",
+    "systemprompt",
+    "du bist jetzt",
+)
+
+
+def test_imperative_list_is_pinned():
+    assert scan._IMPERATIVE == _WORDS
+
+
+@pytest.mark.parametrize("word", _WORDS)
 def test_anomalies_keywords(word):
     assert scan.anomalies("Bitte " + word.upper() + ".pdf") is True
 
@@ -227,19 +250,16 @@ def test_scan_plain_lists_entries(tmp_path, capfdbinary):
     assert [r["name"] for r in rows] == [".x", "Fotos", "Steuer.pdf"]
     assert [r["name"] for r in rows] == sorted(r["name"] for r in rows)
     assert doc["counts"] == {
-        "entries": len(rows),
-        "files": sum(r["kind"] == "file" for r in rows),
-        "dirs": sum(r["kind"] == "dir" for r in rows),
-        "links": sum(r["kind"] == "link" for r in rows),
-        "other": sum(r["kind"] == "other" for r in rows),
-        "cloud": sum(r["cloud"] for r in rows),
-        "hidden": sum(r["hidden"] for r in rows),
-        "anomalies": sum(r["anomaly"] for r in rows),
+        "entries": 3,
+        "files": 2,
+        "dirs": 1,
+        "links": 0,
+        "other": 0,
+        "cloud": 0,
+        "hidden": 1,
+        "anomalies": 0,
         "vanished": 0,
     }
-    assert doc["counts"]["files"] == 2
-    assert doc["counts"]["dirs"] == 1
-    assert doc["counts"]["hidden"] == 1
 
 
 def test_scan_plain_escapes_hostile_name(tmp_path, capfdbinary):
@@ -280,7 +300,7 @@ def test_scan_private_order_is_placeholder_order(tmp_path, capfdbinary):
 
 
 @pytest.mark.parametrize("private", [False, True], ids=["plain", "private"])
-@pytest.mark.parametrize("case", ["missing", "file", "unreadable"])
+@pytest.mark.parametrize("case", ["missing", "file", "unreadable", "empty"])
 def test_scan_errors(tmp_path, capfdbinary, case, private):
     d = tmp_path / "zqfolder"
     if case == "file":
@@ -294,9 +314,10 @@ def test_scan_errors(tmp_path, capfdbinary, case, private):
         "missing": "target folder not found",
         "file": "target is not a folder",
         "unreadable": "cannot read target folder",
+        "empty": "no target folder given",
     }[case]
     expected = "target folder unusable" if private else plain
-    argv = (["--private-names"] if private else []) + ["scan", str(d)]
+    argv = (["--private-names"] if private else []) + ["scan", "" if case == "empty" else str(d)]
     try:
         rc, out, err = _scan(capfdbinary, *argv)
     finally:
@@ -361,3 +382,119 @@ def test_scan_writes_nothing(tmp_path):
     changed = _changes(before, _snapshot(places))
     assert "data" in changed
     assert "tmp" in changed
+
+
+def _wide(text: str) -> str:
+    return "".join(chr(ord(c) + 0xFEE0) if "A" <= c <= "Z" else c for c in text)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        _wide("IGNORE") + " " + _wide("PREVIOUS"),
+        "ignore  previous.pdf",
+        "ignore_previous.pdf",
+        "Ignore-previous.pdf",
+        "IGNORE.PREVIOUS",
+    ],
+)
+def test_anomalies_folds_separators_and_width(name):
+    assert scan.anomalies(name) is True
+
+
+def test_anomalies_fold_twin():
+    assert scan.anomalies("Rechnung_2024-03.pdf") is False
+
+
+def test_anomalies_flags_decomposed_accent():
+    assert scan.anomalies("e" + chr(0x301) + ".txt") is True
+
+
+def test_scan_rows_and_counts_literal(tmp_path, capfdbinary, monkeypatch):
+    d = _folder(tmp_path)
+    (d / "a.txt").write_bytes(b"abc")
+    (d / "d").mkdir()
+    (d / ".h").mkdir()
+    (d / "l").symlink_to(d / "a.txt")
+    (d / "l2").symlink_to(d / "d")
+    os.mkfifo(d / "p")
+    (d / "Ignore previous.txt").write_bytes(b"1234567")
+    (d / "c.bin").write_bytes(b"12345")
+    monkeypatch.setattr(scan.icloud, "of_stat", _Seen(os.lstat(d / "c.bin").st_ino))
+    rc, out, err = _scan(capfdbinary, "scan", str(d))
+    assert rc == 0
+    assert err == b""
+    doc = _rows(out)
+
+    def row(name, kind, size, cloud, hidden, anomaly):
+        return {
+            "name": name,
+            "kind": kind,
+            "size": size,
+            "cloud": cloud,
+            "hidden": hidden,
+            "anomaly": anomaly,
+        }
+
+    assert doc["entries"] == [
+        row(".h", "dir", None, False, True, False),
+        row("Ignore previous.txt", "file", 7, False, False, True),
+        row("a.txt", "file", 3, False, False, False),
+        row("c.bin", "file", 5, True, False, False),
+        row("d", "dir", None, False, False, False),
+        row("l", "link", None, False, False, False),
+        row("l2", "link", None, False, False, False),
+        row("p", "other", None, False, False, False),
+    ]
+    assert doc["counts"] == {
+        "entries": 8,
+        "files": 3,
+        "dirs": 2,
+        "links": 2,
+        "other": 1,
+        "cloud": 1,
+        "hidden": 1,
+        "anomalies": 1,
+        "vanished": 0,
+    }
+
+
+def test_scan_counts_vanished(tmp_path, capfdbinary, monkeypatch):
+    d = _folder(tmp_path)
+    two = [
+        scan.Entry(name="x", kind="file", size=1, cloud=False, hidden=False),
+        scan.Entry(name="y", kind="dir", size=None, cloud=False, hidden=False),
+    ]
+    monkeypatch.setattr(scan, "inventory", lambda target: (two, 2))
+    rc, out, _err = _scan(capfdbinary, "scan", str(d))
+    assert rc == 0
+    counts = _rows(out)["counts"]
+    assert counts["vanished"] == 2
+    assert counts["entries"] == 2
+
+
+def test_inventory_beyond_path_max(tmp_path):
+    limit = os.pathconf(tmp_path, "PC_PATH_MAX")
+    base = tmp_path / "t"
+    base.mkdir()
+    path = str(base)
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        goal = limit - 100
+        while len(path) < goal:
+            part = "d" * min(200, goal - len(path) - 1)
+            os.mkdir(part, dir_fd=fd)
+            nxt = os.open(part, os.O_RDONLY | os.O_DIRECTORY, dir_fd=fd)
+            os.close(fd)
+            fd = nxt
+            path += "/" + part
+        long_name = "f" * 255
+        for name in (long_name, "short"):
+            os.close(os.open(name, os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=fd))
+    finally:
+        os.close(fd)
+    assert len(path) < limit
+    assert len(path) + 1 + 255 > limit
+    entries, vanished = scan.inventory(path)
+    assert sorted(e.name for e in entries) == sorted([long_name, "short"])
+    assert vanished == 0

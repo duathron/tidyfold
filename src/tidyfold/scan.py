@@ -5,7 +5,9 @@ Only `os.scandir` and `lstat` are used: no entry is opened, followed or changed.
 
 import argparse
 import os
+import re
 import stat
+import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -53,31 +55,46 @@ def inventory(target: str) -> tuple[list[Entry], int]:
     """
     entries: list[Entry] = []
     vanished = 0
-    with os.scandir(target) as it:
-        for e in it:
-            try:
-                st = e.stat(follow_symlinks=False)
-            except FileNotFoundError:
-                vanished += 1
-                continue
-            kind = _kind(st.st_mode)
-            entries.append(
-                Entry(
-                    name=e.name,
-                    kind=kind,
-                    size=st.st_size if kind == "file" else None,
-                    cloud=icloud.of_stat(st).cloud,
-                    hidden=e.name.startswith("."),
+    fd = os.open(target, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        with os.scandir(fd) as it:
+            for e in it:
+                try:
+                    st = e.stat(follow_symlinks=False)
+                except FileNotFoundError:
+                    vanished += 1
+                    continue
+                kind = _kind(st.st_mode)
+                entries.append(
+                    Entry(
+                        name=e.name,
+                        kind=kind,
+                        size=st.st_size if kind == "file" else None,
+                        cloud=icloud.of_stat(st).cloud,
+                        hidden=e.name.startswith("."),
+                    )
                 )
-            )
+    finally:
+        os.close(fd)
     return entries, vanished
 
 
+_SEPARATORS = re.compile(r"[\s_.-]+")
+
+
+def _fold(name: str) -> str:
+    """Compare form: NFKC, `names.key`, every run of whitespace, `_`, `-`, `.` as one space."""
+    return _SEPARATORS.sub(" ", names.key(unicodedata.normalize("NFKC", name)))
+
+
 def anomalies(name: str) -> bool:
-    """True iff the name has a char `safe_text` refuses or contains an imperative keyword."""
+    """True iff the name has a char `safe_text` refuses or contains an imperative keyword.
+
+    The keywords are looked up in `_fold(name)`; other evasions (S-R7) are not covered.
+    """
     if not names.safe_text(name):
         return True
-    folded = names.key(name)
+    folded = _fold(name)
     return any(word in folded for word in _IMPERATIVE)
 
 
@@ -93,11 +110,11 @@ def register(reg) -> None:
         sample=lambda d: [["scan", str(d)]],
         shows_names=True,
     )
-    p.add_argument("target", type=Path)
+    p.add_argument("target")
     p.set_defaults(func=_run)
 
 
-def _target_error(target: Path) -> ScanError:
+def _target_error(target: str) -> ScanError:
     if not os.path.lexists(target):
         return ScanError("target folder not found")
     if not os.path.isdir(target):
@@ -106,8 +123,10 @@ def _target_error(target: Path) -> ScanError:
 
 
 def _run(args: argparse.Namespace) -> int:
+    if args.target == "":
+        raise ScanError("no target folder given")
     try:
-        real, _key = lock.resolve(args.target)
+        real, _key = lock.resolve(Path(args.target))
     except lock.BadTarget as e:
         raise _target_error(args.target) from e
     try:
