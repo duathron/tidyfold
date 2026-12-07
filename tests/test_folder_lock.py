@@ -149,7 +149,7 @@ def test_changed_target_is_refused(tmp_path):
     os.rename(x, tmp_path / "x_old")
     x.mkdir()
     before = open_fds()
-    with pytest.raises(lock.LockError, match="target folder changed"):
+    with pytest.raises(lock.LockError, match=r"^target folder changed: "):
         lock._hold_folders(real, key)
     assert open_fds() == before
 
@@ -183,7 +183,7 @@ def test_search_only_folder_above(tmp_path):
     real, key = lock.resolve(x)
     p.chmod(0o100)
     try:
-        if sys.platform == "darwin":
+        if hasattr(os, "O_SEARCH"):
             lock._close_all(lock._hold_folders(real, key))
         else:
             with pytest.raises(lock.LockError) as e:
@@ -431,7 +431,7 @@ def test_target_identity_checks_device(tmp_path, monkeypatch):
 
     monkeypatch.setattr(lock.os, "fstat", fake)
     before = open_fds()
-    with pytest.raises(lock.LockError, match="target folder changed"):
+    with pytest.raises(lock.LockError, match=r"^target folder changed: "):
         lock._hold_folders(real, key)
     assert open_fds() == before
 
