@@ -363,15 +363,16 @@ def test_order_and_race(root, tmp_path, monkeypatch):
 
 
 @pytest.mark.file_layer
-def test_unexpected_exception_releases(root, tmp_path, monkeypatch):
+@pytest.mark.parametrize("exc", [RuntimeError, KeyboardInterrupt])
+def test_unexpected_exception_releases(root, tmp_path, monkeypatch, exc):
     p, child = mk(tmp_path, "p", "p/child")
     holder = lock.acquire(root, child)
 
     def boom(inner, outer):
-        raise RuntimeError("boom")
+        raise exc("boom")
 
     monkeypatch.setattr(lock.paths, "is_within", boom)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(exc):
         lock.acquire(root, p)
     assert is_free(lock_file(root, p))
     holder.release()

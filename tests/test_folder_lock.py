@@ -225,6 +225,72 @@ def test_fifo_in_place_of_a_folder(tmp_path):
         lock._hold_folders(str(f), key_of(tmp_path))
 
 
+def _chain(real):
+    """Every folder from `/` down to real, as (path, identity), derived from real itself."""
+    parts = [p for p in real.split("/") if p]
+    paths = ["/"] + ["/" + "/".join(parts[: i + 1]) for i in range(len(parts))]
+    return [(path, key_of(path)) for path in paths]
+
+
+def test_every_folder_gets_exactly_its_lock(tmp_path, monkeypatch):
+    x = mk(tmp_path, "a/b/c/d/x")
+    real, key = lock.resolve(x)
+    chain = _chain(real)
+    assert len(chain) >= 6
+    ops = []
+
+    def record(fd, op):
+        st = os.fstat(fd)
+        ops.append(((st.st_dev, st.st_ino), op))
+
+    monkeypatch.setattr(lock.fcntl, "flock", record)
+    before = open_fds()
+    fds = lock._hold_folders(real, key)
+    assert [i for i, _ in ops] == [ident for _, ident in chain]
+    assert [op for _, op in ops[:-1]] == [SH] * (len(chain) - 1)
+    assert ops[-1][1] == EX
+    assert len(fds) == len(chain)
+    lock._close_all(fds)
+    assert open_fds() == before
+
+
+def _fail_at(monkeypatch, ident, exc):
+    def fake(fd, op):
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) == ident:
+            raise exc
+
+    monkeypatch.setattr(lock.fcntl, "flock", fake)
+
+
+def test_busy_at_any_position_names_that_folder(tmp_path, monkeypatch):
+    x = mk(tmp_path, "a/b/c/d/x")
+    real, key = lock.resolve(x)
+    chain = _chain(real)
+    before = open_fds()
+    for i, (folder, ident) in enumerate(chain):
+        _fail_at(monkeypatch, ident, BlockingIOError(errno.EWOULDBLOCK, "busy"))
+        with pytest.raises(lock.LockBusy) as e:
+            lock._hold_folders(real, key)
+        assert e.value.other == folder, f"index {i}"
+        assert open_fds() == before, f"index {i}"
+        monkeypatch.undo()
+
+
+def test_unlockable_at_any_position_names_that_folder(tmp_path, monkeypatch):
+    x = mk(tmp_path, "a/b/c/d/x")
+    real, key = lock.resolve(x)
+    chain = _chain(real)
+    before = open_fds()
+    for i, (folder, ident) in enumerate(chain):
+        _fail_at(monkeypatch, ident, OSError(errno.ENOTSUP, "no flock here"))
+        with pytest.raises(lock.LockError) as e:
+            lock._hold_folders(real, key)
+        assert str(e.value).startswith(f"cannot lock folder {folder}:"), f"index {i}"
+        assert open_fds() == before, f"index {i}"
+        monkeypatch.undo()
+
+
 def test_root_target_takes_one_exclusive_lock(monkeypatch):
     ops = []
 
