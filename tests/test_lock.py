@@ -284,12 +284,33 @@ def test_foreign_hard_link(root, tmp_path):
     assert e.value.other.startswith("unknown")
 
 
-def test_odd_lock_entry_refuses(root, tmp_path):
-    # known-open (A3e): a folder named like a lock file refuses every later run as unknown
+def _odd_dir(path, tmp_path):
+    path.mkdir()
+
+
+def _odd_symlink(path, tmp_path):
+    real = tmp_path / "real_file"
+    real.write_text("{}")
+    path.symlink_to(real)
+
+
+def _odd_mode_000(path, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores file modes")
+    path.write_text("{}")
+    path.chmod(0)
+
+
+@pytest.mark.parametrize(
+    "make", [_odd_dir, _odd_symlink, _odd_mode_000], ids=["folder", "symlink", "mode-000"]
+)
+def test_odd_lock_entry_refuses(root, tmp_path, make):
+    # known-open (A3e): an entry named like a lock file that is not a plain readable file
+    # refuses every later run as unknown
     x, other = mk(tmp_path, "x", "other")
     lock.lock_dir(root)
     st = os.stat(other)
-    (root / lock.lock_name((st.st_dev, st.st_ino))).mkdir()
+    make(root / lock.lock_name((st.st_dev, st.st_ino)), tmp_path)
     with pytest.raises(lock.LockBusy) as e:
         lock.acquire(root, x)
     assert e.value.other.startswith("unknown (lock-")

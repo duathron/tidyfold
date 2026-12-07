@@ -120,6 +120,29 @@ def test_unlockable_folder_is_refused(tmp_path, monkeypatch, where):
     assert open_fds() == before
 
 
+def test_interrupt_in_the_walk_closes_every_fd(tmp_path, monkeypatch):
+    x = mk(tmp_path, "g/p/x")
+    real, key = lock.resolve(x)
+    real_flock = fcntl.flock
+    calls = []
+
+    def fake(fd, op):
+        calls.append(op)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(lock.fcntl, "flock", fake)
+    before = open_fds()
+    with pytest.raises(KeyboardInterrupt):
+        lock._hold_folders(real, key)
+    assert len(calls) == 2
+    assert open_fds() == before
+    monkeypatch.undo()
+    lock._close_all(lock._hold_folders(real, key))
+    assert open_fds() == before
+
+
 def test_changed_target_is_refused(tmp_path):
     x = mk(tmp_path, "x")
     real, key = lock.resolve(x)
@@ -388,6 +411,55 @@ def test_moved_target_other_data_root(tmp_path):
         lock.acquire(root_b, q).release()
         with pytest.raises(lock.LockBusy):
             lock.acquire(root_b, q / "x2")
+
+
+def _move(src, dst):
+    os.rename(src, dst)
+
+
+def _target_moved(w):
+    (w / "q").mkdir()
+    _move(w / "a" / "b" / "c", w / "q" / "c")
+    return w / "q"
+
+
+def _ancestor_moved(w):
+    (w / "q").mkdir()
+    _move(w / "a", w / "q" / "a")
+    return w / "q"
+
+
+def _target_replaced(w):
+    _move(w / "a" / "b" / "c", w / "old_c")
+    (w / "a" / "b" / "c").mkdir()
+    return w / "a" / "b" / "c"
+
+
+def _ancestor_replaced(w):
+    _move(w / "a", w / "old_a")
+    (w / "a" / "b" / "c").mkdir(parents=True)
+    return w / "a"
+
+
+@pytest.mark.parametrize(
+    "act",
+    [_target_moved, _ancestor_moved, _target_replaced, _ancestor_replaced],
+    ids=["target-moved", "ancestor-moved", "target-replaced", "ancestor-replaced"],
+)
+def test_repointed_path_is_seen_only_by_the_lock_file(tmp_path, act):
+    # residual A3e-R6: what lies behind a path changes during the run
+    mk(tmp_path, "w/a/b/c")
+    w = tmp_path / "w"
+    root_a, root_b = tmp_path / "root_a", tmp_path / "root_b"
+    ensure_data_root(root_a)
+    ensure_data_root(root_b)
+    with lock.acquire(root_a, w / "a" / "b" / "c"):
+        new_place = act(w)
+        # another data root: the folder locks do not cover the new place (R6 as signed)
+        lock.acquire(root_b, new_place).release()
+        # the same data root: the lock file of the holder is still there and refuses
+        with pytest.raises(lock.LockBusy):
+            lock.acquire(root_a, new_place)
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="firmlinks are a macOS feature")
