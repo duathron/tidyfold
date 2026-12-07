@@ -121,15 +121,20 @@ def _hold_folders(real: str, key: tuple[int, int]) -> list[int]:
 
 
 class Lock:
-    def __init__(self, target: str, key: tuple[int, int], fd: int) -> None:
+    def __init__(self, target: str, key: tuple[int, int], fd: int, folders: list[int]) -> None:
         self.target = target
         self.key = key
         self._fd: int | None = fd
+        self._folders = folders
 
     def release(self) -> None:
         fd, self._fd = self._fd, None
-        if fd is not None:
-            os.close(fd)
+        folders, self._folders = self._folders, []
+        try:
+            if fd is not None:
+                os.close(fd)
+        finally:
+            _close_all(folders)
 
     def __enter__(self) -> Self:
         return self
@@ -210,12 +215,21 @@ def _scan(root: Path, real: str, own_name: str) -> str | None:
 
 
 def acquire(root: Path, target: Path) -> Lock:
-    """Take the lock of target.
+    """Take the lock of target: folder locks first, then the lock file.
 
-    Limit: if a held lock file, or any folder it is in, is moved or deleted, a second run
-    can take the same folder or one above or below it.
+    Limit: the folder locks hold only on this computer.
     """
     real, key = resolve(target)
+    folders = _hold_folders(real, key)
+    try:
+        fd = _take_file(root, real, key)
+    except BaseException:
+        _close_all(folders)
+        raise
+    return Lock(real, key, fd, folders)
+
+
+def _take_file(root: Path, real: str, key: tuple[int, int]) -> int:
     rel = lock_name(key)
     lock_dir(root)
     try:
@@ -245,7 +259,6 @@ def acquire(root: Path, target: Path) -> Lock:
     except BaseException:
         os.close(fd)
         raise
-    lk = Lock(real, key, fd)
     try:
         record = json.dumps({"path": real, "pid": os.getpid()}).encode() + b"\n"
         os.ftruncate(fd, 0)
@@ -253,9 +266,9 @@ def acquire(root: Path, target: Path) -> Lock:
         datafs.durable_fsync(fd)
         other = _scan(root, real, rel.name)
     except BaseException:
-        lk.release()
+        os.close(fd)
         raise
     if other is not None:
-        lk.release()
+        os.close(fd)
         raise LockBusy(other)
-    return lk
+    return fd

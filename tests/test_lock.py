@@ -41,6 +41,19 @@ def held(root):
         os.close(fd)
 
 
+def pytest_generate_tests(metafunc):
+    """Every test runs with both lock layers, or with the file layer only (marker file_layer)."""
+    only_file = metafunc.definition.get_closest_marker("file_layer") is not None
+    metafunc.parametrize("layers", ["file"] if only_file else ["both", "file"], indirect=True)
+
+
+@pytest.fixture(autouse=True)
+def layers(request, monkeypatch):
+    """ "file": an old holder without folder locks, so the lock-file checks are reached."""
+    if request.param == "file":
+        monkeypatch.setattr(lock, "_hold_folders", lambda real, key: [])
+
+
 def mk(tmp_path, *names):
     out = []
     for n in names:
@@ -317,6 +330,7 @@ def test_order_and_race(root, tmp_path, monkeypatch):
     assert state["nested"] == "busy"
 
 
+@pytest.mark.file_layer
 def test_unexpected_exception_releases(root, tmp_path, monkeypatch):
     p, child = mk(tmp_path, "p", "p/child")
     holder = lock.acquire(root, child)
@@ -331,6 +345,7 @@ def test_unexpected_exception_releases(root, tmp_path, monkeypatch):
     holder.release()
 
 
+@pytest.mark.file_layer
 def test_is_within_oserror_is_unknown(root, tmp_path, monkeypatch):
     p, child = mk(tmp_path, "p", "p/child")
     holder = lock.acquire(root, child)
@@ -502,6 +517,7 @@ def test_scan_releases_other_lock_files(root, tmp_path):
             ly.release()
 
 
+@pytest.mark.file_layer
 def test_other_flock_error_is_raised_and_closed(root, tmp_path, monkeypatch):
     x = mk(tmp_path, "x")
 
@@ -668,6 +684,7 @@ def test_new_lock_folders_are_created_with_0700(root, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["gone", "replaced"])
+@pytest.mark.file_layer
 def test_lock_file_replaced_before_the_lock_is_busy(root, tmp_path, monkeypatch, case):
     x = mk(tmp_path, "x")
     lf = lock_file(root, x)
@@ -726,12 +743,9 @@ def test_other_lstat_error_after_the_lock_is_raised_and_closed(root, tmp_path, m
     assert_closed(fds[0])
 
 
-def test_acquire_states_the_moved_lock_limit():
+def test_acquire_states_the_folder_lock_limit():
     doc = " ".join((lock.acquire.__doc__ or "").split())
-    assert (
-        "Limit: if a held lock file, or any folder it is in, is moved or deleted, "
-        "a second run can take the same folder or one above or below it."
-    ) in doc
+    assert "Limit: the folder locks hold only on this computer." in doc
 
 
 def current_umask():
@@ -878,6 +892,7 @@ class ShiftedDevice:
 
 @pytest.mark.parametrize("shift", [0, -(2**31)], ids=["normal", "negative"])
 @pytest.mark.parametrize("case", ["child", "parent"])
+@pytest.mark.file_layer
 def test_negative_device_number_conflicts(root, tmp_path, monkeypatch, case, shift):
     parent, child = mk(tmp_path / "t", "p", "p/child")
     held_folder, wanted = (parent, child) if case == "child" else (child, parent)

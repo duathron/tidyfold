@@ -22,6 +22,7 @@ packages = ["src/tidyfold"]
 [tool.pytest.ini_options]
 timeout = 60
 testpaths = ["tests"]
+markers = ["file_layer: runs only with the lock-file layer (no folder locks in front)"]
 
 [tool.ruff]
 line-length = 100

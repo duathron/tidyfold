@@ -3,6 +3,7 @@
 import errno
 import fcntl
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -10,9 +11,23 @@ from pathlib import Path
 import pytest
 
 from tidyfold import lock
+from tidyfold.paths import ensure_data_root
 
 SH = fcntl.LOCK_SH | fcntl.LOCK_NB
 EX = fcntl.LOCK_EX | fcntl.LOCK_NB
+
+
+@pytest.fixture
+def root(tmp_path):
+    r = tmp_path / "root"
+    ensure_data_root(r)
+    return r
+
+
+def lock_file(root, folder):
+    lock.lock_dir(root)
+    st = os.stat(folder)
+    return root / lock.lock_name((st.st_dev, st.st_ino))
 
 
 def mk(tmp_path, *names):
@@ -195,3 +210,123 @@ def test_root_target_takes_one_exclusive_lock(monkeypatch):
     assert len(fds) == 1
     lock._close_all(fds)
     assert open_fds() == before
+
+
+CHILD = """
+import sys, time
+from pathlib import Path
+from tidyfold import lock
+lock.acquire(Path(sys.argv[1]), Path(sys.argv[2]))
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+SECOND = """
+import sys
+from pathlib import Path
+from tidyfold import lock
+try:
+    lock.acquire(Path(sys.argv[1]), Path(sys.argv[2])).release()
+except lock.LockBusy:
+    print("busy")
+    sys.exit(3)
+print("acquired")
+"""
+
+
+def busy_for_each(root, *folders):
+    for f in folders:
+        with pytest.raises(lock.LockBusy):
+            lock.acquire(root, f)
+
+
+def test_moved_lock_file_still_refuses(root, tmp_path):
+    p, x, y = mk(tmp_path, "p", "p/x", "p/x/y")
+    elsewhere = mk(tmp_path, "elsewhere")
+    with lock.acquire(root, x):
+        os.rename(lock_file(root, x), elsewhere / "moved")
+        busy_for_each(root, x, y, p)
+
+
+def test_two_data_roots_conflict(tmp_path):
+    p, x, y = mk(tmp_path, "p", "p/x", "p/x/y")
+    root_a, root_b = tmp_path / "root_a", tmp_path / "root_b"
+    ensure_data_root(root_a)
+    ensure_data_root(root_b)
+    with lock.acquire(root_a, x):
+        busy_for_each(root_b, x, y, p)
+
+
+def test_moved_target_and_lock_file(root, tmp_path):
+    x = mk(tmp_path, "p/x")
+    q = mk(tmp_path, "q")
+    mk(tmp_path, "p/x/y")
+    elsewhere = mk(tmp_path, "elsewhere")
+    with lock.acquire(root, x):
+        os.rename(lock_file(root, x), elsewhere / "moved")
+        os.rename(x, q / "x2")
+        busy_for_each(root, q / "x2", q / "x2" / "y")
+        # residual A3e-R6: a folder above the new place is not covered
+        lock.acquire(root, q).release()
+
+
+def test_busy_closes_every_folder_fd(root, tmp_path):
+    x = mk(tmp_path, "x")
+    with lock.acquire(root, x):
+        before = open_fds()
+        with pytest.raises(lock.LockBusy):
+            lock.acquire(root, x)
+        assert open_fds() == before
+
+
+def test_release_closes_folders(root, tmp_path):
+    x = mk(tmp_path, "x")
+    before = open_fds()
+    lk = lock.acquire(root, x)
+    assert open_fds() > before
+    lk.release()
+    lk.release()
+    assert open_fds() == before
+    lock.acquire(root, x).release()
+    assert open_fds() == before
+
+
+def test_lock_file_failure_releases_folders(tmp_path):
+    x = mk(tmp_path, "x")
+    bad_root = tmp_path / "bad_root"
+    bad_root.mkdir()
+    (bad_root / "runs").write_text("not a folder")
+    before = open_fds()
+    with pytest.raises(lock.LockError):
+        lock.acquire(bad_root, x)
+    assert open_fds() == before
+    real, key = lock.resolve(x)
+    lock._close_all(lock._hold_folders(real, key))
+    assert open_fds() == before
+
+
+@pytest.mark.timeout(30)
+def test_smoke_two_processes_moved_lock_file(root, tmp_path):
+    x = mk(tmp_path, "x")
+    elsewhere = mk(tmp_path, "elsewhere")
+    a = subprocess.Popen(
+        [sys.executable, "-c", CHILD, str(root), str(x)],
+        stdout=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        assert a.stdout.readline().strip() == b"ready"
+        os.rename(lock_file(root, x), elsewhere / "moved")
+        b = subprocess.run(
+            [sys.executable, "-c", SECOND, str(root), str(x)],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=20,
+        )
+        assert (b.returncode, b.stdout.strip()) == (3, "busy")
+    finally:
+        os.killpg(a.pid, signal.SIGKILL)
+        a.wait()
+        a.stdout.close()
+    lock.acquire(root, x).release()
