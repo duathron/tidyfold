@@ -284,6 +284,17 @@ def test_foreign_hard_link(root, tmp_path):
     assert e.value.other.startswith("unknown")
 
 
+def test_odd_lock_entry_refuses(root, tmp_path):
+    # known-open (A3e): a folder named like a lock file refuses every later run as unknown
+    x, other = mk(tmp_path, "x", "other")
+    lock.lock_dir(root)
+    st = os.stat(other)
+    (root / lock.lock_name((st.st_dev, st.st_ino))).mkdir()
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, x)
+    assert e.value.other.startswith("unknown (lock-")
+
+
 def test_own_symlink(root, tmp_path):
     x = mk(tmp_path, "x")
     target = tmp_path / "tgt"

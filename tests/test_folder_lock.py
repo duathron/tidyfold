@@ -7,6 +7,7 @@ import signal
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -92,11 +93,16 @@ def test_hold_folders_conflicts(tmp_path):
         lock._close_all(held)
 
 
-@pytest.mark.parametrize("where", ["root", "middle", "target"])
+@pytest.mark.parametrize("where", ["root", "grandparent", "middle", "target"])
 def test_unlockable_folder_is_refused(tmp_path, monkeypatch, where):
-    p, x = mk(tmp_path, "p", "p/x")
+    g, p, x = mk(tmp_path, "g", "g/p", "g/p/x")
     real, key = lock.resolve(x)
-    folder = {"root": "/", "middle": os.path.realpath(p), "target": real}[where]
+    folder = {
+        "root": "/",
+        "grandparent": os.path.realpath(g),
+        "middle": os.path.realpath(p),
+        "target": real,
+    }[where]
     bad = key_of(folder)
     real_flock = fcntl.flock
 
@@ -268,6 +274,136 @@ def test_moved_target_and_lock_file(root, tmp_path):
         busy_for_each(root, q / "x2", q / "x2" / "y")
         # residual A3e-R6: a folder above the new place is not covered
         lock.acquire(root, q).release()
+
+
+def test_deep_ancestor_and_descendant_conflict(root, tmp_path):
+    a, b, c, d = mk(tmp_path, "a", "a/b", "a/b/c", "a/b/c/d")
+    elsewhere = mk(tmp_path, "elsewhere")
+    # held d, lock file gone: only the folder layer can refuse every ancestor
+    with lock.acquire(root, d):
+        os.rename(lock_file(root, d), elsewhere / "moved_d")
+        for folder in (a, b, c):
+            with pytest.raises(lock.LockBusy) as e:
+                lock.acquire(root, folder)
+            assert e.value.other == os.path.realpath(folder)
+    # held a, lock file gone: every descendant is refused at a, the held folder
+    with lock.acquire(root, a):
+        os.rename(lock_file(root, a), elsewhere / "moved_a")
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, d)
+        assert e.value.other == os.path.realpath(a)
+
+
+def test_release_closes_folders_when_file_close_fails(root, tmp_path, monkeypatch):
+    x = mk(tmp_path, "x")
+    before = open_fds()
+    lk = lock.acquire(root, x)
+    file_fd = lk._fd
+    real_close = os.close
+    failed = []
+
+    def fake(fd):
+        real_close(fd)
+        if fd == file_fd and not failed:
+            failed.append(fd)
+            raise OSError(errno.EBADF, "bad file descriptor")
+
+    monkeypatch.setattr(lock.os, "close", fake)
+    with pytest.raises(OSError):
+        lk.release()
+    monkeypatch.undo()
+    assert failed == [file_fd]
+    assert open_fds() == before
+    real, key = lock.resolve(x)
+    lock._close_all(lock._hold_folders(real, key))
+    assert open_fds() == before
+
+
+def test_target_identity_checks_device(tmp_path, monkeypatch):
+    x = mk(tmp_path, "x")
+    real, key = lock.resolve(x)
+    real_fstat = os.fstat
+
+    def fake(fd):
+        st = real_fstat(fd)
+        if (st.st_dev, st.st_ino) == key:
+            return SimpleNamespace(st_dev=st.st_dev + 1, st_ino=st.st_ino)
+        return st
+
+    monkeypatch.setattr(lock.os, "fstat", fake)
+    before = open_fds()
+    with pytest.raises(lock.LockError, match="target folder changed"):
+        lock._hold_folders(real, key)
+    assert open_fds() == before
+
+
+def test_folder_refusal_comes_before_the_lock_file(root, tmp_path):
+    x = mk(tmp_path, "x")
+    root_b = tmp_path / "root_b"
+    ensure_data_root(root_b)
+    with lock.acquire(root, x), pytest.raises(lock.LockBusy):
+        lock.acquire(root_b, x)
+    # the refused run never reached its lock folder: no runs/locks written at all
+    assert not (root_b / "runs" / "locks").exists()
+
+
+def test_walk_opens_each_folder_relative_to_its_parent(tmp_path, monkeypatch):
+    mk(tmp_path, "a/b", "other/b")
+    real, key = lock.resolve(tmp_path / "a" / "b")
+    real_open = os.open
+    swapped = []
+
+    def fake(path, flags, mode=0o777, *, dir_fd=None):
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if os.path.basename(str(path)) == "a" and not swapped:
+            os.rename(tmp_path / "a", tmp_path / "a_real")
+            (tmp_path / "a").symlink_to(tmp_path / "other")
+            swapped.append(True)
+        return fd
+
+    monkeypatch.setattr(lock.os, "open", fake)
+    held = lock._hold_folders(real, key)
+    monkeypatch.undo()
+    try:
+        assert swapped == [True]
+        probe = os.open(tmp_path / "a_real" / "b", os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(probe, EX)
+        finally:
+            os.close(probe)
+    finally:
+        lock._close_all(held)
+
+
+def test_moved_target_other_data_root(tmp_path):
+    x = mk(tmp_path, "p/x")
+    q = mk(tmp_path, "q")
+    root_a, root_b = tmp_path / "root_a", tmp_path / "root_b"
+    ensure_data_root(root_a)
+    ensure_data_root(root_b)
+    with lock.acquire(root_a, x):
+        os.rename(x, q / "x2")
+        # residual A3e-R6 (widened): a folder above the new place is not covered
+        lock.acquire(root_b, q).release()
+        with pytest.raises(lock.LockBusy):
+            lock.acquire(root_b, q / "x2")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="firmlinks are a macOS feature")
+def test_firmlink_alias_not_seen(tmp_path):
+    data = "/System/Volumes/Data"
+    if not os.path.isdir(data) or os.stat(data).st_dev != os.stat(tmp_path).st_dev:
+        pytest.skip("temp folder is not on the Data volume")
+    x = mk(tmp_path, "x")
+    real, key = lock.resolve(x)
+    held = lock._hold_folders(real, key)
+    try:
+        # residual A3e-R7: the Data root contains x but is not on its name chain
+        other = lock._hold_folders(data, key_of(data))
+        lock._close_all(other)
+    finally:
+        lock._close_all(held)
 
 
 def test_busy_closes_every_folder_fd(root, tmp_path):
