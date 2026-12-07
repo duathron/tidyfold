@@ -154,16 +154,26 @@ def test_changed_target_is_refused(tmp_path):
     assert open_fds() == before
 
 
-def test_link_in_the_path_is_refused(tmp_path):
+def test_link_at_any_position_is_refused(tmp_path):
+    x = mk(tmp_path, "a/b/c/d/x")
+    real, key = lock.resolve(x)
     base = os.path.realpath(tmp_path)
-    mk(tmp_path, "a/b")
-    key = key_of(tmp_path / "a" / "b")
-    os.rename(tmp_path / "a", tmp_path / "a_real")
-    (tmp_path / "a").symlink_to(tmp_path / "a_real")
+    # the folders above tmp_path cannot be replaced by the test; derive the ones that can
+    inside = [f for f, _ in _chain(real) if f == base or f.startswith(base + "/")]
+    assert len(inside) == 6
     before = open_fds()
-    with pytest.raises(lock.LockError) as e:
-        lock._hold_folders(f"{base}/a/b", key)
-    assert str(e.value).startswith(f"cannot lock folder {base}/a:")
+    for i, folder in enumerate(inside):
+        os.rename(folder, folder + "_real")
+        os.symlink(folder + "_real", folder)
+        try:
+            with pytest.raises(lock.LockError) as e:
+                lock._hold_folders(real, key)
+            assert str(e.value).startswith(f"cannot lock folder {folder}:"), f"index {i}"
+            assert open_fds() == before, f"index {i}"
+        finally:
+            os.rename(folder, folder + "_link")
+            os.rename(folder + "_real", folder)
+    lock._close_all(lock._hold_folders(real, key))
     assert open_fds() == before
 
 

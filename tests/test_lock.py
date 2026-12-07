@@ -776,6 +776,51 @@ def test_other_lstat_error_after_the_lock_is_raised_and_closed(root, tmp_path, m
     assert_closed(fds[0])
 
 
+@pytest.mark.file_layer
+@pytest.mark.parametrize("site", ["flock", "fstat", "lstat"])
+def test_interrupt_at_the_lock_file_closes_it(root, tmp_path, monkeypatch, site):
+    x = mk(tmp_path, "x")
+    lf = lock_file(root, x)
+    fds = spy_open_fd(monkeypatch, lf.name)
+    real_flock, real_fstat, real_lstat = fcntl.flock, os.fstat, os.lstat
+    state = {"locked": False, "fired": 0}
+
+    def flock(fd, op):
+        if site == "flock" and fds and fd == fds[0]:
+            state["fired"] += 1
+            raise KeyboardInterrupt
+        out = real_flock(fd, op)
+        if op & fcntl.LOCK_EX:
+            state["locked"] = True
+        return out
+
+    def fstat(fd):
+        if site == "fstat" and state["locked"] and fds and fd == fds[0]:
+            state["fired"] += 1
+            raise KeyboardInterrupt
+        return real_fstat(fd)
+
+    def lstat(path, *args, **kw):
+        if site == "lstat" and state["locked"] and str(path) == str(lf):
+            state["fired"] += 1
+            raise KeyboardInterrupt
+        return real_lstat(path, *args, **kw)
+
+    before = len(os.listdir("/dev/fd"))
+    with monkeypatch.context() as m:
+        m.setattr(lock.fcntl, "flock", flock)
+        m.setattr(lock.os, "fstat", fstat)
+        m.setattr(lock.os, "lstat", lstat)
+        with pytest.raises(KeyboardInterrupt):
+            lock.acquire(root, x)
+    assert state["fired"] == 1
+    assert len(fds) == 1
+    assert_closed(fds[0])
+    assert len(os.listdir("/dev/fd")) == before
+    lock.acquire(root, x).release()
+    assert len(os.listdir("/dev/fd")) == before
+
+
 def test_acquire_states_the_folder_lock_limit():
     doc = " ".join((lock.acquire.__doc__ or "").split())
     assert "Limit: the folder locks hold only on this computer." in doc
