@@ -86,6 +86,40 @@ def lock_dir(root: Path) -> Path:
     return root / LOCK_DIR
 
 
+_FOLDER = os.O_DIRECTORY | os.O_NOFOLLOW | getattr(os, "O_SEARCH", os.O_RDONLY)
+
+
+def _close_all(fds: list[int]) -> None:
+    for fd in reversed(fds):
+        os.close(fd)
+
+
+def _hold_folders(real: str, key: tuple[int, int]) -> list[int]:
+    """Shared flock on every folder above real, exclusive flock on real; opened one by one, links refused."""
+    fds: list[int] = []
+    path = "/"
+    try:
+        fds.append(os.open("/", _FOLDER))
+        for name in [p for p in real.split("/") if p]:
+            fcntl.flock(fds[-1], fcntl.LOCK_SH | fcntl.LOCK_NB)
+            path = os.path.join(path, name)
+            fds.append(os.open(name, _FOLDER, dir_fd=fds[-1]))
+        fcntl.flock(fds[-1], fcntl.LOCK_EX | fcntl.LOCK_NB)
+        st = os.fstat(fds[-1])
+        if (st.st_dev, st.st_ino) != key:
+            raise LockError(f"target folder changed: {real}")
+    except BlockingIOError:
+        _close_all(fds)
+        raise LockBusy(path) from None
+    except OSError as e:
+        _close_all(fds)
+        raise LockError(f"cannot lock folder {path}: {e}") from e
+    except BaseException:
+        _close_all(fds)
+        raise
+    return fds
+
+
 class Lock:
     def __init__(self, target: str, key: tuple[int, int], fd: int) -> None:
         self.target = target
