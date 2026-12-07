@@ -2,6 +2,7 @@
 
 import argparse
 import ast
+import errno
 import fcntl
 import importlib
 import logging
@@ -734,6 +735,29 @@ def test_private_lock_error_fixed_text(env, capsys):
     (cli.data_dir() / name).symlink_to(folder)
     assert main(["--private-names", "alpha", str(folder), "--confirm"], package=pkg) == 2
     assert capsys.readouterr().err == "tidyfold: lock error\n"
+    assert mod.RECORDS == []
+
+
+@pytest.mark.parametrize("flags", [[], ["--private-names"]])
+def test_cli_unlockable_folder(env, monkeypatch, capsys, flags):
+    folder, build = env
+    pkg, mod = build()
+    real, key = lock.resolve(folder)
+    real_flock = fcntl.flock
+
+    def fake(fd, op):
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) == key:
+            raise OSError(errno.ENOTSUP, "no flock here")
+        return real_flock(fd, op)
+
+    monkeypatch.setattr(lock.fcntl, "flock", fake)
+    assert main([*flags, "alpha", str(folder), "--confirm"], package=pkg) == 2
+    err = capsys.readouterr().err
+    if flags:
+        assert err == "tidyfold: lock error\n"
+    else:
+        assert err.startswith(f"tidyfold: cannot lock folder {real}:")
     assert mod.RECORDS == []
 
 
