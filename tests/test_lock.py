@@ -41,6 +41,19 @@ def held(root):
         os.close(fd)
 
 
+def pytest_generate_tests(metafunc):
+    """Every test runs with both lock layers, or with the file layer only (marker file_layer)."""
+    only_file = metafunc.definition.get_closest_marker("file_layer") is not None
+    metafunc.parametrize("layers", ["file"] if only_file else ["both", "file"], indirect=True)
+
+
+@pytest.fixture(autouse=True)
+def layers(request, monkeypatch):
+    """ "file": an old holder without folder locks, so the lock-file checks are reached."""
+    if request.param == "file":
+        monkeypatch.setattr(lock, "_hold_folders", lambda real, key: [])
+
+
 def mk(tmp_path, *names):
     out = []
     for n in names:
@@ -271,6 +284,38 @@ def test_foreign_hard_link(root, tmp_path):
     assert e.value.other.startswith("unknown")
 
 
+def _odd_dir(path, tmp_path):
+    path.mkdir()
+
+
+def _odd_symlink(path, tmp_path):
+    real = tmp_path / "real_file"
+    real.write_text("{}")
+    path.symlink_to(real)
+
+
+def _odd_mode_000(path, tmp_path):
+    if os.geteuid() == 0:
+        pytest.skip("root ignores file modes")
+    path.write_text("{}")
+    path.chmod(0)
+
+
+@pytest.mark.parametrize(
+    "make", [_odd_dir, _odd_symlink, _odd_mode_000], ids=["folder", "symlink", "mode-000"]
+)
+def test_odd_lock_entry_refuses(root, tmp_path, make):
+    # known-open (A3e): an entry named like a lock file that is not a plain readable file
+    # refuses every later run as unknown
+    x, other = mk(tmp_path, "x", "other")
+    lock.lock_dir(root)
+    st = os.stat(other)
+    make(root / lock.lock_name((st.st_dev, st.st_ino)), tmp_path)
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, x)
+    assert e.value.other.startswith("unknown (lock-")
+
+
 def test_own_symlink(root, tmp_path):
     x = mk(tmp_path, "x")
     target = tmp_path / "tgt"
@@ -317,20 +362,23 @@ def test_order_and_race(root, tmp_path, monkeypatch):
     assert state["nested"] == "busy"
 
 
-def test_unexpected_exception_releases(root, tmp_path, monkeypatch):
+@pytest.mark.file_layer
+@pytest.mark.parametrize("exc", [RuntimeError, KeyboardInterrupt])
+def test_unexpected_exception_releases(root, tmp_path, monkeypatch, exc):
     p, child = mk(tmp_path, "p", "p/child")
     holder = lock.acquire(root, child)
 
     def boom(inner, outer):
-        raise RuntimeError("boom")
+        raise exc("boom")
 
     monkeypatch.setattr(lock.paths, "is_within", boom)
-    with pytest.raises(RuntimeError):
+    with pytest.raises(exc):
         lock.acquire(root, p)
     assert is_free(lock_file(root, p))
     holder.release()
 
 
+@pytest.mark.file_layer
 def test_is_within_oserror_is_unknown(root, tmp_path, monkeypatch):
     p, child = mk(tmp_path, "p", "p/child")
     holder = lock.acquire(root, child)
@@ -502,6 +550,7 @@ def test_scan_releases_other_lock_files(root, tmp_path):
             ly.release()
 
 
+@pytest.mark.file_layer
 def test_other_flock_error_is_raised_and_closed(root, tmp_path, monkeypatch):
     x = mk(tmp_path, "x")
 
@@ -668,6 +717,7 @@ def test_new_lock_folders_are_created_with_0700(root, monkeypatch):
 
 
 @pytest.mark.parametrize("case", ["gone", "replaced"])
+@pytest.mark.file_layer
 def test_lock_file_replaced_before_the_lock_is_busy(root, tmp_path, monkeypatch, case):
     x = mk(tmp_path, "x")
     lf = lock_file(root, x)
@@ -726,12 +776,54 @@ def test_other_lstat_error_after_the_lock_is_raised_and_closed(root, tmp_path, m
     assert_closed(fds[0])
 
 
-def test_acquire_states_the_moved_lock_limit():
+@pytest.mark.file_layer
+@pytest.mark.parametrize("site", ["flock", "fstat", "lstat"])
+def test_interrupt_at_the_lock_file_closes_it(root, tmp_path, monkeypatch, site):
+    x = mk(tmp_path, "x")
+    lf = lock_file(root, x)
+    fds = spy_open_fd(monkeypatch, lf.name)
+    real_flock, real_fstat, real_lstat = fcntl.flock, os.fstat, os.lstat
+    state = {"locked": False, "fired": 0}
+
+    def flock(fd, op):
+        if site == "flock" and fds and fd == fds[0]:
+            state["fired"] += 1
+            raise KeyboardInterrupt
+        out = real_flock(fd, op)
+        if op & fcntl.LOCK_EX:
+            state["locked"] = True
+        return out
+
+    def fstat(fd):
+        if site == "fstat" and state["locked"] and fds and fd == fds[0]:
+            state["fired"] += 1
+            raise KeyboardInterrupt
+        return real_fstat(fd)
+
+    def lstat(path, *args, **kw):
+        if site == "lstat" and state["locked"] and str(path) == str(lf):
+            state["fired"] += 1
+            raise KeyboardInterrupt
+        return real_lstat(path, *args, **kw)
+
+    before = len(os.listdir("/dev/fd"))
+    with monkeypatch.context() as m:
+        m.setattr(lock.fcntl, "flock", flock)
+        m.setattr(lock.os, "fstat", fstat)
+        m.setattr(lock.os, "lstat", lstat)
+        with pytest.raises(KeyboardInterrupt):
+            lock.acquire(root, x)
+    assert state["fired"] == 1
+    assert len(fds) == 1
+    assert_closed(fds[0])
+    assert len(os.listdir("/dev/fd")) == before
+    lock.acquire(root, x).release()
+    assert len(os.listdir("/dev/fd")) == before
+
+
+def test_acquire_states_the_folder_lock_limit():
     doc = " ".join((lock.acquire.__doc__ or "").split())
-    assert (
-        "Limit: if a held lock file, or any folder it is in, is moved or deleted, "
-        "a second run can take the same folder or one above or below it."
-    ) in doc
+    assert "Limit: the folder locks hold only on this computer." in doc
 
 
 def current_umask():
@@ -878,6 +970,7 @@ class ShiftedDevice:
 
 @pytest.mark.parametrize("shift", [0, -(2**31)], ids=["normal", "negative"])
 @pytest.mark.parametrize("case", ["child", "parent"])
+@pytest.mark.file_layer
 def test_negative_device_number_conflicts(root, tmp_path, monkeypatch, case, shift):
     parent, child = mk(tmp_path / "t", "p", "p/child")
     held_folder, wanted = (parent, child) if case == "child" else (child, parent)
