@@ -27,7 +27,13 @@ def test_watched_dirs_default(monkeypatch):
     monkeypatch.delenv("TIDYFOLD_TEST_REPO_ROOT", raising=False)
     monkeypatch.delenv("TIDYFOLD_TEST_REAL_HOME", raising=False)
     real_home = Path(pwd.getpwuid(os.getuid()).pw_dir)
-    assert conftest.watched_dirs() == [REPO / "data", REPO / "runs", real_home / "tidyfold-data"]
+    assert conftest.watched_dirs() == [
+        REPO / "data",
+        REPO / "runs",
+        real_home / "tidyfold-data",
+        real_home / "Library" / "Application Support" / "tidyfold",
+        real_home / ".local" / "state" / "tidyfold",
+    ]
 
 
 @pytest.fixture
@@ -62,6 +68,27 @@ def test_write_to_watched_dir_fails(pytester, fake):
         from pathlib import Path
         def test_x():
             Path({str(repo / "data" / "leak.txt")!r}).write_text("x")
+        """,
+    )
+    _assert_red(res)
+
+
+LOCK_ROOT_RELS = ["Library/Application Support/tidyfold", ".local/state/tidyfold"]
+
+
+@pytest.mark.parametrize("rel", LOCK_ROOT_RELS)
+def test_write_to_lock_root_fails(pytester, fake, rel):
+    _, home = fake
+    target = home / rel
+    assert target in conftest.watched_dirs()
+    res = _run(
+        pytester,
+        f"""
+        from pathlib import Path
+        def test_x():
+            p = Path({str(target / "runs" / "locks" / "private")!r})
+            p.mkdir(parents=True)
+            (p / "lock-1-2").write_text("x")
         """,
     )
     _assert_red(res)

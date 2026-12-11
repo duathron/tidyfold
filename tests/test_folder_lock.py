@@ -518,11 +518,16 @@ def _ancestor_replaced(w):
 
 
 @pytest.mark.parametrize(
-    "act",
-    [_target_moved, _ancestor_moved, _target_replaced, _ancestor_replaced],
+    ("act", "held_is_there"),
+    [
+        (_target_moved, True),
+        (_ancestor_moved, True),
+        (_target_replaced, False),
+        (_ancestor_replaced, False),
+    ],
     ids=["target-moved", "ancestor-moved", "target-replaced", "ancestor-replaced"],
 )
-def test_repointed_path_is_seen_only_by_the_lock_file(tmp_path, act):
+def test_repointed_path_is_seen_only_by_the_lock_file(tmp_path, act, held_is_there):
     # residual A3e-R6: what lies behind a path changes during the run
     mk(tmp_path, "w/a/b/c")
     w = tmp_path / "w"
@@ -533,13 +538,17 @@ def test_repointed_path_is_seen_only_by_the_lock_file(tmp_path, act):
         new_place = act(w)
         # another data root: the folder locks do not cover the new place (R6 as signed)
         lock.acquire(root_b, new_place).release()
-        # the same data root: the lock file of the holder is still there and refuses
-        with pytest.raises(lock.LockBusy):
-            lock.acquire(root_a, new_place)
+        # the same lock root: the lock file decides by the held folder (A3f cells C2 and C3).
+        # Where the held folder went, it still refuses; a new folder at the old path is another one.
+        if held_is_there:
+            with pytest.raises(lock.LockBusy):
+                lock.acquire(root_a, new_place)
+        else:
+            lock.acquire(root_a, new_place).release()
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="firmlinks are a macOS feature")
-def test_firmlink_alias_not_seen(tmp_path):
+def test_data_root_target_not_seen(tmp_path):
     data = "/System/Volumes/Data"
     if not os.path.isdir(data) or os.stat(data).st_dev != os.stat(tmp_path).st_dev:
         pytest.skip("temp folder is not on the Data volume")
