@@ -305,3 +305,9 @@ def test_printable_keeps_surrogate_escape_and_plain_names():
     assert tier._printable(":x") == "\\x3ax"
     assert tier._printable("a:b") == "a:b"
     assert tier._printable("a\x00b\tc\nd\re\x1f\x7f") == "a\\x00b\\x09c\\x0ad\\x0de\\x1f\\x7f"
+
+
+def test_printable_pins_the_c1_range():
+    for code in ("80", "85", "9f"):
+        assert tier._printable(f"a{chr(int(code, 16))}b") == f"a\\x{code}b"
+    assert tier._printable("a\xa0b") == "a\xa0b"
