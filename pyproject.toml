@@ -22,7 +22,10 @@ packages = ["src/tidyfold"]
 [tool.pytest.ini_options]
 timeout = 60
 testpaths = ["tests"]
-markers = ["file_layer: runs only with the lock-file layer (no folder locks in front)"]
+markers = [
+    "file_layer: runs only with the lock-file layer (no folder locks in front)",
+    "real_home: keeps lock._home real (the test fakes pwd.getpwuid itself)",
+]
 
 [tool.ruff]
 line-length = 100

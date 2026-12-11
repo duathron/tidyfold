@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from uuid import uuid4
 
+import conftest
 import leakfix
 import pytest
 from leakfix import CONTENT, HOSTILE, NAME, leak_violations, make_fixture
@@ -235,6 +236,23 @@ def test_witness_catches_content_in_target_path(tmp_path, monkeypatch):
     n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
     assert n == 1
     assert kinds(v) == {"content-in-path"}, v
+
+
+def test_mutating_confirm_sample_keeps_lock_files_in_its_own_home(tmp_path, monkeypatch):
+    """C0b: the child's lock root is under its own HOME; the watched real-home dirs stay as they are."""
+    watched = conftest.watched_dirs()
+    before = conftest._snapshot(watched)
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake("pass", mutating=True))
+    n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert (n, v) == (1, [])
+    assert conftest._snapshot(watched) == before
+    rel = (
+        "Library/Application Support/tidyfold"
+        if sys.platform == "darwin"
+        else ".local/state/tidyfold"
+    )
+    made = list((tmp_path / "whome" / "alpha" / "home" / rel / "runs/locks/private").glob("lock-*"))
+    assert len(made) == 1
 
 
 SHAPE_CASES = {

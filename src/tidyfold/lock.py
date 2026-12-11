@@ -4,8 +4,10 @@ import contextlib
 import fcntl
 import json
 import os
+import pwd
 import re
 import stat
+import sys
 from pathlib import Path, PurePosixPath
 from typing import Self
 
@@ -53,6 +55,39 @@ def _owner_only():
         yield
     finally:
         os.umask(old)
+
+
+def _home() -> str:
+    """The home folder from the user database; the one reader of it. `$HOME` is not read."""
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        home = ""
+    if not home or not os.path.isabs(home):
+        raise LockError("no home folder")
+    return home
+
+
+def user_root() -> Path:
+    """The per-user folder that holds the lock files; missing parts are created, mode 0700."""
+    home = _home()
+    if sys.platform == "darwin":
+        parts = ("Library", "Application Support", "tidyfold")
+    elif sys.platform.startswith("linux"):
+        parts = (".local", "state", "tidyfold")
+    else:
+        raise LockError("unsupported platform")
+    path = Path(home)
+    with _owner_only():
+        for part in parts:
+            path = path / part
+            try:
+                os.mkdir(path, 0o700)
+            except FileExistsError:
+                pass
+            except OSError as e:
+                raise LockError(f"lock folder unusable: {path}: {e}") from e
+    return path
 
 
 _DIR = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -121,18 +156,35 @@ def _hold_folders(real: str, key: tuple[int, int]) -> list[int]:
 
 
 class Lock:
-    def __init__(self, target: str, key: tuple[int, int], fd: int, folders: list[int]) -> None:
+    def __init__(
+        self,
+        target: str,
+        key: tuple[int, int],
+        fd: int,
+        folders: list[int],
+        target_fd: int,
+        root: Path,
+        name: str,
+    ) -> None:
         self.target = target
         self.key = key
         self._fd: int | None = fd
         self._folders = folders
+        self._target_fd: int | None = target_fd
+        self._root = root
+        self._name = name
 
     def release(self) -> None:
         fd, self._fd = self._fd, None
+        target_fd, self._target_fd = self._target_fd, None
         folders, self._folders = self._folders, []
         try:
-            if fd is not None:
-                os.close(fd)
+            try:
+                if fd is not None:
+                    os.close(fd)
+            finally:
+                if target_fd is not None:
+                    os.close(target_fd)
         finally:
             _close_all(folders)
 
@@ -222,11 +274,33 @@ def acquire(root: Path, target: Path) -> Lock:
     real, key = resolve(target)
     folders = _hold_folders(real, key)
     try:
-        fd = _take_file(root, real, key)
+        target_fd = _open_target(real, key)
     except BaseException:
         _close_all(folders)
         raise
-    return Lock(real, key, fd, folders)
+    try:
+        fd = _take_file(root, real, key)
+    except BaseException:
+        os.close(target_fd)
+        _close_all(folders)
+        raise
+    return Lock(real, key, fd, folders, target_fd, root, lock_name(key).name)
+
+
+def _open_target(real: str, key: tuple[int, int]) -> int:
+    """The Lock's own fd on the target folder; LockError if it is no longer the locked one."""
+    try:
+        fd = os.open(real, _FOLDER)
+    except OSError as e:
+        raise LockError(f"cannot open target folder {real}: {e}") from e
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != key:
+            raise LockError(f"target folder changed: {real}")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
 
 
 def _take_file(root: Path, real: str, key: tuple[int, int]) -> int:

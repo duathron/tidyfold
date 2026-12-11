@@ -7,6 +7,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 
 import pytest
 
@@ -967,6 +968,15 @@ class ShiftedDevice:
             return os.stat_result(values)
         return r
 
+    def fstat(self, fd):
+        """The lock's own target fd is a folder: shift it like the path-based stat of the same one."""
+        r = os.fstat(fd)
+        if stat.S_ISDIR(r.st_mode):
+            values = list(r)
+            values[2] = r.st_dev + self._shift
+            return os.stat_result(values)
+        return r
+
 
 @pytest.mark.parametrize("shift", [0, -(2**31)], ids=["normal", "negative"])
 @pytest.mark.parametrize("case", ["child", "parent"])
@@ -1035,3 +1045,106 @@ def test_lock_dir_closes_fd_zero(tmp_path):
     finally:
         os.dup2(saved, 0)
         os.close(saved)
+
+
+# ------------------------------------------------------------------ A3f-1: per-user root
+
+
+def fake_pw(monkeypatch, pw_dir):
+    monkeypatch.setattr(lock.pwd, "getpwuid", lambda uid: SimpleNamespace(pw_dir=pw_dir))
+
+
+def mode_of_path(path):
+    return stat.S_IMODE(os.stat(path).st_mode)
+
+
+USER_ROOTS = [
+    ("darwin", ("Library", "Application Support", "tidyfold")),
+    ("linux", (".local", "state", "tidyfold")),
+]
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+@pytest.mark.parametrize(("platform", "parts"), USER_ROOTS, ids=["darwin", "linux"])
+def test_user_root_from_user_database(tmp_path, monkeypatch, platform, parts):
+    pw = tmp_path / "pw"
+    pw.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setenv("HOME", str(elsewhere))
+    monkeypatch.setattr(sys, "platform", platform)
+    got = lock.user_root()
+    assert got == pw.joinpath(*parts)
+    assert got.is_dir()
+    assert os.listdir(elsewhere) == []
+    for i in range(1, len(parts) + 1):
+        assert mode_of_path(pw.joinpath(*parts[:i])) == 0o700
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+@pytest.mark.parametrize("pw_dir", ["", "relative/home"], ids=["empty", "relative"])
+def test_user_root_refuses_bad_home(monkeypatch, pw_dir):
+    fake_pw(monkeypatch, pw_dir)
+    with pytest.raises(lock.LockError, match="no home folder"):
+        lock.user_root()
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+def test_user_root_refuses_unknown_user(monkeypatch):
+    def gone(uid):
+        raise KeyError(uid)
+
+    monkeypatch.setattr(lock.pwd, "getpwuid", gone)
+    with pytest.raises(lock.LockError, match="no home folder"):
+        lock.user_root()
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+def test_user_root_refuses_other_platform(tmp_path, monkeypatch):
+    pw = tmp_path / "pw"
+    pw.mkdir()
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setattr(sys, "platform", "win32")
+    with pytest.raises(lock.LockError, match="unsupported platform"):
+        lock.user_root()
+    assert os.listdir(pw) == []
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+def test_user_root_leaves_existing_parts_alone(tmp_path, monkeypatch):
+    pw = tmp_path / "pw"
+    (pw / ".local" / "state").mkdir(parents=True)
+    os.chmod(pw / ".local", 0o755)
+    os.chmod(pw / ".local" / "state", 0o755)
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setattr(sys, "platform", "linux")
+    got = lock.user_root()
+    assert mode_of_path(pw / ".local") == 0o755
+    assert mode_of_path(pw / ".local" / "state") == 0o755
+    assert mode_of_path(got) == 0o700
+
+
+def fd_count():
+    return len(os.listdir("/dev/fd"))
+
+
+def test_release_closes_every_fd(root, tmp_path):
+    x = mk(tmp_path, "x")
+    base = fd_count()
+    lk = lock.acquire(root, x)
+    target_fd = lk._target_fd
+    st = os.fstat(target_fd)
+    assert (st.st_dev, st.st_ino) == lk.key
+    assert fd_count() > base
+    lk.release()
+    with pytest.raises(OSError) as e:
+        os.fstat(target_fd)
+    assert e.value.errno == errno.EBADF
+    assert fd_count() == base
+    lock.acquire(root, x).release()

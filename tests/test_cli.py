@@ -156,13 +156,13 @@ def env(tmp_path, monkeypatch):
 
 
 def lock_files():
-    d = cli.data_dir() / "runs" / "locks" / "private"
+    d = lock.user_root() / "runs" / "locks" / "private"
     return os.listdir(d) if d.exists() else []
 
 
 def probe_free(folder):
     st = os.stat(folder)
-    fd = os.open(cli.data_dir() / lock.lock_name((st.st_dev, st.st_ino)), os.O_RDWR)
+    fd = os.open(lock.user_root() / lock.lock_name((st.st_dev, st.st_ino)), os.O_RDWR)
     try:
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
         return True
@@ -212,21 +212,41 @@ def test_body_exception_reported(env, exc, capsys):
     assert probe_free(folder)
 
 
-def test_busy_returns_3(env, capsys):
+def test_busy_returns_3(env, capsys, file_layer_only):
     folder, build = env
     pkg, mod = build()
-    with lock.acquire(cli.data_dir(), folder):
+    with lock.acquire(lock.user_root(), folder):
         assert main(["alpha", str(folder), "--confirm"], package=pkg) == 3
     assert mod.RECORDS == []
     assert os.path.realpath(folder) in capsys.readouterr().err
 
 
-def test_dry_run_while_locked_runs(env):
+def test_dry_run_while_locked_runs(env, file_layer_only):
     folder, build = env
     pkg, mod = build()
-    with lock.acquire(cli.data_dir(), folder):
+    with lock.acquire(lock.user_root(), folder):
         assert main(["alpha", str(folder)], package=pkg) == 0
     assert mod.RECORDS == [(False, False)]
+
+
+def test_other_data_root_moved_target_is_refused(env, tmp_path, monkeypatch, file_layer_only):
+    """C5: the lock files live per user, so a run with another data root still sees the holder."""
+    _folder, build = env
+    pkg, mod = build()
+    x = tmp_path / "p" / "x"
+    x.mkdir(parents=True)
+    q = tmp_path / "q"
+    q.mkdir()
+    other = tmp_path / "data2"
+    other.mkdir()
+    holder = lock.acquire(lock.user_root(), x)
+    try:
+        os.rename(x, q / "x2")
+        monkeypatch.setenv("TIDYFOLD_DATA_DIR", str(other))
+        assert main(["alpha", str(q), "--confirm"], package=pkg) == 3
+        assert mod.RECORDS == []
+    finally:
+        holder.release()
 
 
 def test_require_mutating_dry_run_raises(env, capsys):
@@ -283,8 +303,8 @@ def test_own_lock_symlink_returns_2(env, tmp_path, capsys):
     name = lock.lock_name((st.st_dev, st.st_ino))
     target = tmp_path / "tgt"
     target.write_text("t")
-    lock.lock_dir(cli.data_dir())
-    (cli.data_dir() / name).symlink_to(target)
+    lock.lock_dir(lock.user_root())
+    (lock.user_root() / name).symlink_to(target)
     assert main(["alpha", str(folder), "--confirm"], package=pkg) == 2
     assert name.name in capsys.readouterr().err
     assert mod.RECORDS == []
@@ -467,7 +487,7 @@ def test_busy_private_hides_path(env, capsys):
     pkg, mod = build()
     sub = folder / (KANARIE + "-dir")
     sub.mkdir()
-    with lock.acquire(cli.data_dir(), sub):
+    with lock.acquire(lock.user_root(), sub):
         assert main(["--private-names", "alpha", str(folder), "--confirm"], package=pkg) == 3
     assert capsys.readouterr().err == "tidyfold: folder is in use by another run\n"
     assert mod.RECORDS == []
@@ -731,8 +751,8 @@ def test_private_lock_error_fixed_text(env, capsys):
     pkg, mod = build()
     st = os.stat(folder)
     name = lock.lock_name((st.st_dev, st.st_ino))
-    lock.lock_dir(cli.data_dir())
-    (cli.data_dir() / name).symlink_to(folder)
+    lock.lock_dir(lock.user_root())
+    (lock.user_root() / name).symlink_to(folder)
     assert main(["--private-names", "alpha", str(folder), "--confirm"], package=pkg) == 2
     assert capsys.readouterr().err == "tidyfold: lock error\n"
     assert mod.RECORDS == []
@@ -907,7 +927,7 @@ def test_unsafe_data_dir_text(env, monkeypatch, capsys, flags, expected):
 def test_busy_plain_text(env, capsys):
     folder, build = env
     pkg, _mod = build()
-    with lock.acquire(cli.data_dir(), folder):
+    with lock.acquire(lock.user_root(), folder):
         assert main(["alpha", str(folder), "--confirm"], package=pkg) == 3
     other = view.View(private=False).escape(os.path.realpath(folder))
     assert capsys.readouterr().err == f"tidyfold: folder is in use by another run: {other}\n"
@@ -1253,13 +1273,14 @@ def test_private_fail_texts(env, tmp_path, monkeypatch, capsys, kind, flags):
         monkeypatch.setattr(cli, "data_dir", unsafe)
     elif kind == "lock-error":
         st = os.stat(sub)
-        lock.lock_dir(cli.data_dir())
-        (cli.data_dir() / lock.lock_name((st.st_dev, st.st_ino))).symlink_to(sub)
+        lock.lock_dir(lock.user_root())
+        (lock.user_root() / lock.lock_name((st.st_dev, st.st_ino))).symlink_to(sub)
     elif kind == "lock-dir":
-        (cli.data_dir() / "runs" / "locks").symlink_to(sub)
+        (lock.user_root() / "runs").mkdir()
+        (lock.user_root() / "runs" / "locks").symlink_to(sub)
     argv = [*flags, "alpha", str(target), "--confirm"]
     if kind == "busy":
-        with lock.acquire(cli.data_dir(), sub):
+        with lock.acquire(lock.user_root(), sub):
             assert main(argv, package=pkg) == code
     else:
         assert main(argv, package=pkg) == code

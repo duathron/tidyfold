@@ -153,7 +153,7 @@ def mutating(
         yield None
         return
     assert root is not None
-    with lock.acquire(root, args.target) as held:
+    with lock.acquire(lock.user_root(), args.target) as held:
         args.target = Path(held.target)
         token = MUTATING.set(True)
         try:
