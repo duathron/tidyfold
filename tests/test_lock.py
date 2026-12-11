@@ -1735,12 +1735,12 @@ def test_check_listdir_error_is_a_lock_error(root, tmp_path, monkeypatch):
         def denied(path="."):
             raise PermissionError(errno.EACCES, "denied")
 
-        monkeypatch.setattr(lock.os, "listdir", denied)
-        with pytest.raises(lock.LockError) as e:
-            lk.check()
+        with monkeypatch.context() as m:
+            m.setattr(lock.os, "listdir", denied)
+            with pytest.raises(lock.LockError) as e:
+                lk.check()
         assert str(root / lock.LOCK_DIR) in str(e.value)
     finally:
-        monkeypatch.undo()
         lk.release()
 
 
@@ -1757,3 +1757,23 @@ def test_check_with_an_unreadable_lock_folder_is_a_lock_error(root, tmp_path):
     finally:
         os.chmod(folder, 0o700)
         lk.release()
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+def test_user_root_leaf_lstat_error_is_a_lock_error(tmp_path, monkeypatch):
+    pw = tmp_path / "pw"
+    pw.mkdir()
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setattr(sys, "platform", "linux")
+    leaf = pw / ".local" / "state" / "tidyfold"
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kw):
+        if str(path) == str(leaf):
+            raise PermissionError(errno.EACCES, "denied")
+        return real_lstat(path, *args, **kw)
+
+    monkeypatch.setattr(lock.os, "lstat", lstat)
+    with pytest.raises(lock.LockError, match="tidyfold"):
+        lock.user_root()
