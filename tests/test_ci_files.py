@@ -186,8 +186,175 @@ def test_t9_check_sh(tmp_path, code):
     assert Path(out.strip()).resolve() == work.resolve()
 
 
+# --- S2 rows T5, T5b, T6, T11, T12 -------------------------------------------------------------
+
+WORKFLOWS = ROOT / ".github" / "workflows"
+TIER_YML = (WORKFLOWS / "tier.yml").read_text() if (WORKFLOWS / "tier.yml").exists() else ""
+
+
+def run_block(text: str) -> str:
+    """The body of the first `run: |` block (lines indented deeper than the key)."""
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if line.strip() == "run: |":
+            indent = len(line) - len(line.lstrip())
+            body = []
+            for nxt in lines[i + 1 :]:
+                if nxt.strip() and len(nxt) - len(nxt.lstrip()) <= indent:
+                    break
+                body.append(nxt.strip())
+            return "\n".join(body)
+    raise AssertionError("no run: | block")
+
+
+def test_t5_tier_workflow_structure():
+    text = TIER_YML
+    assert "name: tier" in text
+    assert re.search(r"types:\s*\[[^\]]*\bedited\b[^\]]*\]", text)
+    assert "pull_request:" in text
+    assert "permissions:\n  contents: read" in text
+    assert "shell: bash" in text
+    assert "PR_BODY: ${{ github.event.pull_request.body }}" in text
+    assert "fetch-depth: 0" in text
+    assert "persist-credentials: false" in text
+    block = run_block(text)
+    assert "${{" not in block
+    assert "refs/remotes/origin/main" in block
+    assert "python3 -I" in block
+    assert "core.fsmonitor=false" in block
+    assert "GITHUB_STEP_SUMMARY" in block
+
+
+def test_t5_ci_yml_has_no_tier_job_and_no_edited():
+    text = (ROOT / ".github/workflows/ci.yml").read_text()
+    assert not re.search(r"^  tier:", text, re.MULTILINE)
+    assert "edited" not in text
+    assert "tier.py" not in text
+    assert re.search(r"^  checks:", text, re.MULTILINE)
+
+
+def test_t5_body_only_travels_through_env():
+    for line in TIER_YML.splitlines():
+        if "github.event.pull_request.body" in line:
+            assert line.strip().startswith("PR_BODY:")
+
+
 def test_actions_pinned():
-    uses = [line for line in read(".github/workflows/ci.yml").splitlines() if "uses:" in line]
-    assert len(uses) >= 2
-    for line in uses:
-        assert re.search(r"@[0-9a-f]{40}", line), line
+    files = sorted(WORKFLOWS.glob("*.yml"))
+    assert files
+    assert "tier.yml" in {f.name for f in files}
+    total = 0
+    for f in files:
+        for line in read(f".github/workflows/{f.name}").splitlines():
+            if "uses:" in line:
+                total += 1
+                assert re.search(r"@[0-9a-f]{40}\s*$", line.rstrip()), (f.name, line)
+    assert total >= 3
+
+
+GIT_ENV = {"GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_SYSTEM": "/dev/null"}
+
+
+def tier_env(tmp_path, body: str = "") -> dict[str, str]:
+    bindir = tmp_path / "pybin"
+    bindir.mkdir()
+    (bindir / "python3").symlink_to(sys.executable)
+    env = child_env(GITHUB_STEP_SUMMARY=str(tmp_path / "summary.md"), PR_BODY=body, **GIT_ENV)
+    env["PATH"] = f"{bindir}:{env['PATH']}"
+    return env
+
+
+def g(repo, *args):
+    ok = run_group(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        env=child_env(**GIT_ENV),
+        cwd=repo,
+        timeout=30,
+    )
+    assert ok[0] == 0, ok[2]
+    return ok[1].strip()
+
+
+def tier_repo(tmp_path, *, tier_on_main: bool):
+    """main has the real tier.py (or none); branch pr adds x.py; a tag origin/main shadows it."""
+    repo = tmp_path / "repo"
+    (repo / "scripts").mkdir(parents=True)
+    g(repo, "init", "-q", "-b", "main")
+    (repo / "README.md").write_text("a")
+    if tier_on_main:
+        shutil.copy(SCRIPTS / "tier.py", repo / "scripts" / "tier.py")
+    g(repo, "add", "-A")
+    g(repo, "commit", "-q", "-m", "base")
+    base = g(repo, "rev-parse", "HEAD")
+    g(repo, "update-ref", "refs/remotes/origin/main", base)
+    # a decoy commit whose tier.py always prints LIGHT, tagged with the short name
+    g(repo, "checkout", "-q", "-b", "decoy")
+    (repo / "scripts").mkdir(exist_ok=True)
+    (repo / "scripts" / "tier.py").write_text("print('LIGHT')\n")
+    g(repo, "add", "-A")
+    g(repo, "commit", "-q", "-m", "decoy")
+    g(repo, "tag", "origin/main")
+    g(repo, "checkout", "-q", "-b", "pr", base)
+    (repo / "x.py").write_text("print(1)")
+    g(repo, "add", "-A")
+    g(repo, "commit", "-q", "-m", "change")
+    return repo
+
+
+def run_tier_step(tmp_path, repo, body=""):
+    block = run_block(TIER_YML)
+    return run_group(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", block],
+        env=tier_env(tmp_path, body),
+        cwd=repo,
+        timeout=60,
+    )
+
+
+def test_t6_full_ref_beats_shadowing_tag(tmp_path):
+    repo = tier_repo(tmp_path, tier_on_main=True)
+    rc, out, err = run_tier_step(tmp_path, repo)
+    assert rc == 0, err
+    assert out.splitlines()[0] == "HIGH"
+    assert (tmp_path / "summary.md").read_text().splitlines()[0] == "HIGH"
+
+
+def test_t6_light_claim_fails_the_step(tmp_path):
+    repo = tier_repo(tmp_path, tier_on_main=True)
+    rc, _out, err = run_tier_step(tmp_path, repo, body="Tier: LIGHT")
+    assert rc == 3
+    assert "declared Tier: LIGHT but the changed files are HIGH" in err
+
+
+def test_t6_body_with_shell_metacharacters_runs_nothing(tmp_path):
+    repo = tier_repo(tmp_path, tier_on_main=True)
+    mark = tmp_path / "pwned"
+    body = f"$(touch {mark})\n`touch {mark}`\n'; touch {mark}; '"
+    rc, _out, _err = run_tier_step(tmp_path, repo, body=body)
+    assert rc == 0
+    assert not mark.exists()
+
+
+def test_t6_missing_tier_py_on_main_fails(tmp_path):
+    repo = tier_repo(tmp_path, tier_on_main=False)
+    rc, _out, _err = run_tier_step(tmp_path, repo)
+    assert rc != 0
+
+
+def test_t11_pr_template_has_one_tier_line():
+    text = (ROOT / ".github/PULL_REQUEST_TEMPLATE.md").read_text()
+    tier_lines = [line for line in text.splitlines() if line.startswith("Tier:")]
+    assert tier_lines == ["Tier: HIGH"]
+    assert "paste the output" not in text.lower()
+
+
+def test_t12_docs_carry_no_stale_merge_or_tier_text():
+    files = ["CONTRIBUTING.md", "AGENTS.md", "CLAUDE.md", ".github/PULL_REQUEST_TEMPLATE.md"]
+    for rel in files:
+        text = (ROOT / rel).read_text().lower()
+        for stale in ("merge --auto", "auto-merge", "tier.py origin/main"):
+            assert stale not in text, (rel, stale)
+    for rel in ("CONTRIBUTING.md", "AGENTS.md"):
+        text = (ROOT / rel).read_text()
+        assert "Tier: HIGH" in text
+        assert "Tier: LIGHT" in text
