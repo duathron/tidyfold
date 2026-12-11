@@ -1,0 +1,21 @@
+name: tier
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+permissions:
+  contents: read
+jobs:
+  tier:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Classify with main's tier.py
+        shell: bash
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          git -c core.fsmonitor=false show refs/remotes/origin/main:scripts/tier.py | python3 -I - refs/remotes/origin/main | tee -a "$GITHUB_STEP_SUMMARY"
