@@ -87,6 +87,12 @@ def user_root() -> Path:
                 pass
             except OSError as e:
                 raise LockError(f"lock folder unusable: {path}: {e}") from e
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise LockError(f"lock folder unusable: {path}: {e}") from e
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        raise LockError(f"lock folder unusable: {path}: not a folder of this user")
     return path
 
 
@@ -333,6 +339,7 @@ def _holder_place(fd: int, name: str) -> str:
 def _released(fd: int) -> bool:
     """True if the lock on fd can be taken now: its holder is gone."""
     try:
+        # SH, not EX: a shared holder elsewhere is a holder too; we only ask "is anyone holding it"
         fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
     except OSError:
         return False
@@ -346,7 +353,11 @@ def _scan(root: Path, own_name: str, own_fd: int) -> str | None:
     (never both full chains: they share `/`).
     """
     mine: list[tuple[int, int]] | None = None
-    for name in os.listdir(root / LOCK_DIR):
+    try:
+        names = os.listdir(root / LOCK_DIR)
+    except OSError as e:
+        raise LockError(f"lock folder unusable: {root / LOCK_DIR}: {e}") from e
+    for name in names:
         m = _NAME.fullmatch(name)
         if m is None or name == own_name:
             continue

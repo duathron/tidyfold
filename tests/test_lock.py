@@ -1397,6 +1397,15 @@ def test_oversize_record_is_unknown(root, tmp_path, held, dirfds):
     assert e.value.other == f"unknown ({name_of(child)})"
 
 
+def test_oversize_record_with_trailing_blanks_is_unknown(root, tmp_path, held, dirfds):
+    """Only the size cap can refuse this: the same record without the blanks is used."""
+    p, child = mk(tmp_path, "p", "p/child")
+    held(child, record_of(dirfds(child)) + b" " * (lock._MAX_RECORD + 10))
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other == f"unknown ({name_of(child)})"
+
+
 def test_simultaneous_start_both_refuse(root, tmp_path, monkeypatch):
     """C12: both runs write their record first and scan after, so both see each other."""
     a, q = mk(tmp_path, "p/a", "q")
@@ -1423,8 +1432,8 @@ def test_simultaneous_start_both_refuse(root, tmp_path, monkeypatch):
         try:
             lock.acquire(root, folder).release()
             results[label] = "ran"
-        except lock.LockBusy:
-            results[label] = "busy"
+        except lock.LockBusy as e:
+            results[label] = e.other
         except BaseException as e:  # noqa: BLE001 - the cell reports it
             results[label] = repr(e)
 
@@ -1445,7 +1454,8 @@ def test_simultaneous_start_both_refuse(root, tmp_path, monkeypatch):
         for t in threads:
             t.join(20)
     assert not any(t.is_alive() for t in threads)
-    assert results == {"a": "busy", "q": "busy"}
+    # each refusal names the other run's current place, not `unknown`
+    assert results == {"a": os.path.realpath(q), "q": os.path.realpath(q / "a2")}
 
 
 @pytest.mark.skipif(sys.platform != "linux", reason="/proc")
@@ -1511,8 +1521,8 @@ def old_place_holder(old_root, folder):
 def test_old_place_lock_file_is_not_seen_after_a_move(root, tmp_path):
     """A3f-R8: an old run (lock file under a data root) and a new run do not see each other."""
     x, q = mk(tmp_path, "p/x", "q")
-    old = tmp_path / "old-root"
-    ensure_data_root(old)
+    old = cli.data_dir()  # the real pre-upgrade place (the test's isolated data dir)
+    assert old != root
     fd = old_place_holder(old, x)
     try:
         os.rename(x, q / "x2")
@@ -1524,9 +1534,7 @@ def test_old_place_lock_file_is_not_seen_after_a_move(root, tmp_path):
 def test_old_place_holder_without_a_move_meets_the_folder_locks(root, tmp_path, request):
     """A3f-R8, other half: with folder locks the same folder is still refused (A3e)."""
     x = mk(tmp_path, "x")
-    old = tmp_path / "old-root"
-    ensure_data_root(old)
-    holder = lock.acquire(old, x)
+    holder = lock.acquire(cli.data_dir(), x)
     try:
         if request.node.callspec.params["layers"] == "both":
             with pytest.raises(lock.LockBusy):
@@ -1614,4 +1622,138 @@ def test_check_writes_nothing(root, tmp_path):
         assert sorted(os.listdir(lf.parent)) == names
         assert not is_free(lf)
     finally:
+        lk.release()
+
+
+# ------------------------------------------------------------------ A3f-1: code-gate r1 rows
+
+
+def test_target_swapped_after_the_folder_locks_is_refused_and_cleaned_up(
+    root, tmp_path, monkeypatch
+):
+    """Design 2: the own target fd must be the locked folder; on a mismatch nothing stays open."""
+    x = mk(tmp_path, "x")
+    real_hold = lock._hold_folders
+    held_fds = []
+
+    def hold(real, key):
+        fds = real_hold(real, key)
+        held_fds.extend(fds)
+        os.rename(x, tmp_path / "x-away")
+        (tmp_path / "x").mkdir()
+        return fds
+
+    monkeypatch.setattr(lock, "_hold_folders", hold)
+    base = fd_count()
+    with pytest.raises(lock.LockError, match="target folder changed"):
+        lock.acquire(root, x)
+    assert fd_count() == base
+    for fd in held_fds:
+        assert_closed(fd)
+    away = os.open(tmp_path / "x-away", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(away, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(away)
+
+
+@pytest.mark.file_layer
+@pytest.mark.parametrize("answer", ["", "relative/path"], ids=["empty", "relative"])
+def test_unusable_current_path_is_unknown(root, tmp_path, monkeypatch, answer):
+    p, child = mk(tmp_path, "p", "p/child")
+    holder = lock.acquire(root, child)
+    try:
+        monkeypatch.setattr(lock, "_current_path", lambda fd: answer)
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, p)
+        assert e.value.other == f"unknown ({name_of(child)})"
+    finally:
+        holder.release()
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+def test_user_root_refuses_a_symlink_leaf(tmp_path, monkeypatch):
+    pw = tmp_path / "pw"
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (pw / ".local" / "state").mkdir(parents=True)
+    (pw / ".local" / "state" / "tidyfold").symlink_to(elsewhere)
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(lock.LockError, match="tidyfold"):
+        lock.user_root()
+    assert os.listdir(elsewhere) == []
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+def test_user_root_refuses_a_leaf_of_another_user(tmp_path, monkeypatch):
+    pw = tmp_path / "pw"
+    pw.mkdir()
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setattr(sys, "platform", "linux")
+    leaf = pw / ".local" / "state" / "tidyfold"
+    real_lstat = os.lstat
+
+    def lstat(path, *args, **kw):
+        r = real_lstat(path, *args, **kw)
+        if str(path) == str(leaf):
+            values = list(r)
+            values[4] = r.st_uid + 1
+            return os.stat_result(values)
+        return r
+
+    monkeypatch.setattr(lock.os, "lstat", lstat)
+    with pytest.raises(lock.LockError, match="tidyfold"):
+        lock.user_root()
+    monkeypatch.undo()
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert lock.user_root() == leaf
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+def test_user_root_looks_only_at_the_leaf(tmp_path, monkeypatch):
+    """A symlinked `.local` is the user's own choice; only `tidyfold` itself is checked."""
+    pw = tmp_path / "pw"
+    elsewhere = tmp_path / "elsewhere"
+    (elsewhere / "state").mkdir(parents=True)
+    pw.mkdir()
+    (pw / ".local").symlink_to(elsewhere)
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert lock.user_root() == pw / ".local" / "state" / "tidyfold"
+
+
+def test_check_listdir_error_is_a_lock_error(root, tmp_path, monkeypatch):
+    x = mk(tmp_path, "x")
+    lk = lock.acquire(root, x)
+    try:
+
+        def denied(path="."):
+            raise PermissionError(errno.EACCES, "denied")
+
+        monkeypatch.setattr(lock.os, "listdir", denied)
+        with pytest.raises(lock.LockError) as e:
+            lk.check()
+        assert str(root / lock.LOCK_DIR) in str(e.value)
+    finally:
+        monkeypatch.undo()
+        lk.release()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores modes")
+def test_check_with_an_unreadable_lock_folder_is_a_lock_error(root, tmp_path):
+    x = mk(tmp_path, "x")
+    lk = lock.acquire(root, x)
+    folder = root / lock.LOCK_DIR
+    try:
+        os.chmod(folder, 0o300)
+        with pytest.raises(lock.LockError) as e:
+            lk.check()
+        assert str(folder) in str(e.value)
+    finally:
+        os.chmod(folder, 0o700)
         lk.release()
