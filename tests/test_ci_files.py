@@ -92,6 +92,19 @@ def test_t7_each_term_fails_alone(tmp_path, capsys, collect, xml, reason):
     assert err.startswith("count_tests: ")
 
 
+@pytest.mark.parametrize("bad", ["-1", "1_0", "+1", "\uff11"])
+@pytest.mark.parametrize("attr", ["tests", "failures", "errors"])
+def test_t7_attributes_must_be_ascii_digits(tmp_path, capsys, attr, bad):
+    vals = {"tests": "1", "failures": "0", "errors": "0", attr: bad}
+    xml = (
+        "<testsuites><testsuite name='s' "
+        + " ".join(f'{k}="{v}"' for k, v in vals.items())
+        + "/></testsuites>"
+    )
+    assert run_count(tmp_path, "1 test collected in 0.01s\n", xml) == 1
+    assert "not a plain number" in capsys.readouterr().err
+
+
 def test_t7_wrong_argument_count(capsys):
     assert count_tests.main(["only-one"]) == 1
     assert "usage" in capsys.readouterr().err
@@ -102,7 +115,8 @@ def test_t7_wrong_argument_count(capsys):
 STUB_UV = """\
 #!/bin/sh
 case "$*" in
-  "run pytest --collect-only -q") cat "$STUB_COLLECT" ;;
+  "run pytest --collect-only -q --color=no") cat "$STUB_COLLECT" ;;
+  "run pytest --collect-only -q") printf '\033[32m3 tests collected in 0.01s\033[0m\n' ;;
   "run pytest --junitxml="*)
     out=${3#--junitxml=}
     dirname "$out" > "$STUB_TMPREC"
@@ -153,6 +167,10 @@ def test_t8_ci_local_wiring(tmp_path, collect, xml, ok):
     assert (rc == 0) is ok, err
     rec = (tmp_path / "tmprec.txt").read_text().strip()
     assert rec and not Path(rec).exists()
+
+
+def test_t8_collect_command_has_no_colour():
+    assert "--collect-only -q --color=no >" in (SCRIPTS / "ci-local.sh").read_text()
 
 
 def test_t8_collect_step_runs_first_and_feeds_the_count(tmp_path):
@@ -216,6 +234,7 @@ def test_t5_tier_workflow_structure():
     assert "shell: bash" in text
     assert "PR_BODY: ${{ github.event.pull_request.body }}" in text
     assert "fetch-depth: 0" in text
+    assert re.search(r"^    timeout-minutes: 5$", text, re.MULTILINE)
     assert "persist-credentials: false" in text
     block = run_block(text)
     assert "${{" not in block
@@ -302,6 +321,8 @@ def tier_repo(tmp_path, *, tier_on_main: bool):
 
 
 def run_tier_step(tmp_path, repo, body=""):
+    # `-eo pipefail` is hardcoded because that is what GitHub runs for `shell: bash`;
+    # test_t5_tier_workflow_structure pins `shell: bash`.
     block = run_block(TIER_YML)
     return run_group(
         ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", block],
@@ -354,7 +375,12 @@ def test_t12_docs_carry_no_stale_merge_or_tier_text():
         text = (ROOT / rel).read_text().lower()
         for stale in ("merge --auto", "auto-merge", "tier.py origin/main"):
             assert stale not in text, (rel, stale)
-    for rel in ("CONTRIBUTING.md", "AGENTS.md"):
-        text = (ROOT / rel).read_text()
-        assert "Tier: HIGH" in text
-        assert "Tier: LIGHT" in text
+    agents = (ROOT / "AGENTS.md").read_text().splitlines()
+    assert (
+        "- The `tier` check computes the tier of a change with `main`'s `scripts/tier.py`. "
+        "Put the line `Tier: HIGH` or `Tier: LIGHT` in the PR text; the check fails if you "
+        "write `Tier: LIGHT` and the changed files are HIGH." in agents
+    )
+    contributing = (ROOT / "CONTRIBUTING.md").read_text()
+    assert "Tier: HIGH" in contributing
+    assert "Tier: LIGHT" in contributing

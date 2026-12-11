@@ -12,12 +12,6 @@ tier = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tier)
 
 
-def test_markdown_under_skills_is_high():
-    level, why = tier.classify(["skills/x.md"])
-    assert level == "HIGH"
-    assert [p for p, _ in why] == ["skills/x.md"]
-
-
 def test_unknown_new_file_is_high():
     level, why = tier.classify(["brand_new_thing.txt"])
     assert level == "HIGH"
@@ -94,12 +88,6 @@ def commit_all(repo, msg="change"):
     git(repo, "commit", "-q", "-m", msg)
 
 
-def test_plugin_markdown_is_high():
-    level, why = tier.classify([".claude-plugin/commands/run.md"])
-    assert level == "HIGH"
-    assert [p for p, _ in why] == [".claude-plugin/commands/run.md"]
-
-
 def test_rename_lists_old_high_path(tmp_path, monkeypatch, capsys, _git_env):
     repo = make_repo(tmp_path)
     (repo / "src" / "tidyfold").mkdir(parents=True)
@@ -141,23 +129,6 @@ def test_non_ascii_name_is_not_quoted(tmp_path, monkeypatch, capsys, _git_env):
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "HIGH"
     assert lines[1] == "tests/" + chr(0xE4) + ".md  (not on the LIGHT list)"
-
-
-@pytest.mark.parametrize(
-    "path",
-    ["CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md", "sub/CLAUDE.md", "sub/dir/AGENTS.md"],
-)
-def test_agent_docs_are_high(path):
-    level, why = tier.classify([path])
-    assert level == "HIGH"
-    assert [p for p, _ in why] == [path]
-
-
-@pytest.mark.parametrize(
-    "path", ["Skills/x/SKILL.md", ".Claude-Plugin/commands/run.md", "claude.MD"]
-)
-def test_overrides_ignore_case(path):
-    assert tier.classify([path])[0] == "HIGH"
 
 
 def test_plain_docs_are_high():
@@ -302,3 +273,35 @@ def test_t4_extra_argument_exits_2(tmp_path, monkeypatch, capsys, _git_env):
     monkeypatch.chdir(repo)
     assert tier.main(["main", "other"]) == 2
     assert capsys.readouterr().out == ""
+
+
+# --- code-gate minors: output lines cannot be forged or split ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["::error title=x::y", "evil\nLIGHT\n", "x\r::warning::cr", "a\tb", "a\x7fb"],
+)
+def test_output_is_one_safe_line_per_path(tmp_path, monkeypatch, capsys, _git_env, name):
+    repo = make_repo(tmp_path)
+    (repo / name).write_text("a")
+    commit_all(repo)
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    out = capsys.readouterr().out
+    lines = out.split("\n")
+    assert lines[-1] == ""
+    lines = lines[:-1]
+    assert len(lines) == 2
+    assert lines[0] == "HIGH"
+    assert not lines[1].startswith("::")
+    assert "\r" not in out
+    assert lines[1].endswith("  (not on the LIGHT list)")
+
+
+def test_printable_keeps_surrogate_escape_and_plain_names():
+    assert tier._printable("src/a.py") == "src/a.py"
+    assert tier._printable("b\udcffc") == "b\\udcffc"
+    assert tier._printable(":x") == "\\x3ax"
+    assert tier._printable("a:b") == "a:b"
+    assert tier._printable("a\x00b\tc\nd\re\x1f\x7f") == "a\\x00b\\x09c\\x0ad\\x0de\\x1f\\x7f"

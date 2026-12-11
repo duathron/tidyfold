@@ -14,6 +14,14 @@ from xml.etree import ElementTree
 COLLECTED = re.compile(r"([0-9]+) tests? collected in .*")
 
 
+class PlainNumberError(ValueError):
+    """A junit count attribute is not made of ASCII digits only."""
+
+
+# Note: a module-level `pytest.skip(allow_module_level=True)` is reported as an extra junit
+# testcase that was not collected, so `ran` exceeds `want` and this check fails closed.
+
+
 def fail(reason: str) -> int:
     print(f"count_tests: {reason}", file=sys.stderr)
     return 1
@@ -32,7 +40,10 @@ def junit_totals(path: Path) -> tuple[int, int, int]:
     totals = [0, 0, 0]
     for suite in root.iter("testsuite"):
         for i, key in enumerate(("tests", "failures", "errors")):
-            totals[i] += int(suite.get(key, "0"))
+            raw = suite.get(key, "0")
+            if not (raw.isascii() and raw.isdigit()):
+                raise PlainNumberError(key)
+            totals[i] += int(raw)
     return totals[0], totals[1], totals[2]
 
 
@@ -50,6 +61,8 @@ def main(argv: list[str]) -> int:
         return fail("no junit file: the test run ended before pytest wrote its report")
     try:
         ran, failed, errored = junit_totals(junit_path)
+    except PlainNumberError as exc:
+        return fail(f"junit attribute {exc} is not a plain number")
     except (ElementTree.ParseError, ValueError, OSError):
         return fail("junit file is not readable")
     if ran != want:
