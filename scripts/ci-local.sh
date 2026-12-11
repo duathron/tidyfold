@@ -5,4 +5,8 @@ uv sync --frozen
 uv run python -V
 uv run ruff format --check .
 uv run ruff check .
-uv run pytest
+T=$(mktemp -d)
+trap 'rm -rf "$T"' EXIT
+uv run pytest --collect-only -q > "$T/collect.txt"
+uv run pytest --junitxml="$T/junit.xml"
+uv run python scripts/count_tests.py "$T/collect.txt" "$T/junit.xml"
