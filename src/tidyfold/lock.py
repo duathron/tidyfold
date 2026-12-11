@@ -11,7 +11,7 @@ import sys
 from pathlib import Path, PurePosixPath
 from typing import Self
 
-from tidyfold import datafs, paths, strictjson
+from tidyfold import datafs, strictjson
 
 _NAME = re.compile(r"lock-(-?[0-9]+)-([0-9]+)")
 _MAX_RECORD = 65536
@@ -195,40 +195,138 @@ class Lock:
         self.release()
 
 
-def _record_path(fd: int, hkey: tuple[int, int]) -> str | None:
-    """The holder's recorded folder, only if the record is valid and matches hkey."""
+class _Unverifiable(Exception):
+    """A foreign run cannot be judged; the caller treats it as unknown."""
+
+
+_MAX_DEPTH = 4096
+
+
+def _read_record(fd: int) -> dict[str, int] | None:
+    """The holder's record `{pid, fd}`; None unless both are exact non-negative ints."""
     try:
         data = os.pread(fd, _MAX_RECORD + 1, 0)
         if len(data) > _MAX_RECORD:
             return None
         rec = strictjson.loads(data)
-        if not isinstance(rec, dict):
-            return None
-        path = rec.get("path")
-        if type(path) is not str:
-            return None
-        st = os.stat(path)
-        if (st.st_dev, st.st_ino) != hkey:
-            return None
-        return path
     except (OSError, ValueError, RecursionError):
         return None
+    if not isinstance(rec, dict):
+        return None
+    pid, held_fd = rec.get("pid"), rec.get("fd")
+    if type(pid) is not int or type(held_fd) is not int or pid < 0 or held_fd < 0:
+        return None
+    return {"pid": pid, "fd": held_fd}
 
 
-def _inside_holder(real: str, hkey: tuple[int, int]) -> bool:
-    cur = real
-    while True:
-        st = os.stat(cur)
-        if (st.st_dev, st.st_ino) == hkey:
-            return True
-        parent = os.path.dirname(cur)
-        if parent == cur:
-            return False
-        cur = parent
+def _holder_path(name: str, rec: dict[str, int]) -> str:
+    m = _NAME.fullmatch(name)
+    if m is None:
+        raise _Unverifiable(name)
+    if sys.platform == "darwin":
+        return f"/.vol/{m.group(1)}/{m.group(2)}"
+    return f"/proc/{rec['pid']}/fd/{rec['fd']}"
 
 
-def _scan(root: Path, real: str, own_name: str) -> str | None:
-    """Return the conflicting holder's description, or None."""
+def _holder_folder(name: str, rec: dict[str, int]) -> int:
+    """An fd on the holder's folder; raises OSError or ValueError if it cannot be verified.
+
+    Linux opens `/proc/<pid>/fd/<fd>`, a magic link, so there is no O_NOFOLLOW there.
+    """
+    m = _NAME.fullmatch(name)
+    if m is None:
+        raise _Unverifiable(name)
+    flags = _FOLDER if sys.platform == "darwin" else os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open(_holder_path(name, rec), flags)
+    try:
+        st = os.fstat(fd)
+        if (st.st_dev, st.st_ino) != (int(m.group(1)), int(m.group(2))):
+            raise ValueError("key mismatch")
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _walk(fd: int) -> list[tuple[int, int]]:
+    """The (dev, ino) of the folder on fd and of every folder above it, up to the root."""
+    cur = os.dup(fd)
+    try:
+        st = os.fstat(cur)
+        chain = [(st.st_dev, st.st_ino)]
+        while True:
+            if len(chain) > _MAX_DEPTH:
+                raise _Unverifiable("chain too deep")
+            parent = os.open("..", _FOLDER, dir_fd=cur)
+            os.close(cur)
+            cur = parent
+            st = os.fstat(cur)
+            if (st.st_dev, st.st_ino) == chain[-1]:
+                return chain
+            chain.append((st.st_dev, st.st_ino))
+    finally:
+        os.close(cur)
+
+
+def _chain(fd: int) -> list[tuple[int, int]]:
+    """The chain, walked again until two walks in a row agree; unknown after three."""
+    previous = None
+    for _ in range(3):
+        current = _walk(fd)
+        if current == previous:
+            return current
+        previous = current
+    raise _Unverifiable("chain keeps changing")
+
+
+def _current_path(fd: int) -> str:
+    if sys.platform == "darwin":
+        raw = fcntl.fcntl(fd, fcntl.F_GETPATH, b"\0" * 1024)
+        return os.fsdecode(raw.split(b"\0", 1)[0])
+    return os.readlink(f"/proc/self/fd/{fd}")
+
+
+def _place(fd: int, name: str) -> str:
+    """Where the holder's folder is now, for the message; `unknown (<name>)` if not readable."""
+    try:
+        path = _current_path(fd)
+    except (OSError, ValueError):
+        return f"unknown ({name})"
+    return path if path.startswith("/") else f"unknown ({name})"
+
+
+def _holder_place(fd: int, name: str) -> str:
+    """The place of the holder of the lock file on fd (same key as ours), or unknown."""
+    rec = _read_record(fd)
+    if rec is not None:
+        try:
+            hfd = _holder_folder(name, rec)
+        except (OSError, ValueError, _Unverifiable):
+            pass
+        else:
+            try:
+                return _place(hfd, name)
+            finally:
+                os.close(hfd)
+    return f"unknown ({name})"
+
+
+def _released(fd: int) -> bool:
+    """True if the lock on fd can be taken now: its holder is gone."""
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except OSError:
+        return False
+    return True
+
+
+def _scan(root: Path, own_name: str, own_fd: int) -> str | None:
+    """Return the conflicting holder's place or `unknown (<name>)`, or None.
+
+    Two runs overlap if my folder is in the holder's chain or the holder's folder is in mine
+    (never both full chains: they share `/`).
+    """
+    mine: list[tuple[int, int]] | None = None
     for name in os.listdir(root / LOCK_DIR):
         m = _NAME.fullmatch(name)
         if m is None or name == own_name:
@@ -247,20 +345,25 @@ def _scan(root: Path, real: str, own_name: str) -> str | None:
             except BlockingIOError:
                 pass
             hkey = (int(m.group(1)), int(m.group(2)))
-            path = _record_path(fd, hkey)
+            hfd = -1
             try:
-                inside = _inside_holder(real, hkey)
-            except OSError:
-                return unknown
-            if inside:
-                return path or unknown
-            if path is None:
-                return unknown
-            try:
-                if paths.is_within(Path(path), Path(real)):
-                    return path
-            except OSError:
-                return unknown
+                try:
+                    rec = _read_record(fd)
+                    if rec is None:
+                        raise _Unverifiable(name)
+                    hfd = _holder_folder(name, rec)
+                    if mine is None:
+                        mine = _chain(own_fd)
+                    theirs = _chain(hfd)
+                except (OSError, ValueError, _Unverifiable):
+                    if _released(fd):
+                        continue
+                    return unknown
+                if mine[0] in theirs or hkey in mine:
+                    return _place(hfd, name)
+            finally:
+                if hfd >= 0:
+                    os.close(hfd)
         finally:
             os.close(fd)
     return None
@@ -279,7 +382,7 @@ def acquire(root: Path, target: Path) -> Lock:
         _close_all(folders)
         raise
     try:
-        fd = _take_file(root, real, key)
+        fd = _take_file(root, key, target_fd)
     except BaseException:
         os.close(target_fd)
         _close_all(folders)
@@ -303,7 +406,7 @@ def _open_target(real: str, key: tuple[int, int]) -> int:
     return fd
 
 
-def _take_file(root: Path, real: str, key: tuple[int, int]) -> int:
+def _take_file(root: Path, key: tuple[int, int], target_fd: int) -> int:
     rel = lock_name(key)
     lock_dir(root)
     try:
@@ -315,7 +418,7 @@ def _take_file(root: Path, real: str, key: tuple[int, int]) -> int:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         try:
-            other = _record_path(fd, key) or f"unknown ({rel.name})"
+            other = _holder_place(fd, rel.name)
         finally:
             os.close(fd)
         raise LockBusy(other) from None
@@ -334,11 +437,11 @@ def _take_file(root: Path, real: str, key: tuple[int, int]) -> int:
         os.close(fd)
         raise
     try:
-        record = json.dumps({"path": real, "pid": os.getpid()}).encode() + b"\n"
+        record = json.dumps({"pid": os.getpid(), "fd": target_fd}).encode() + b"\n"
         os.ftruncate(fd, 0)
         os.pwrite(fd, record, 0)
         datafs.durable_fsync(fd)
-        other = _scan(root, real, rel.name)
+        other = _scan(root, rel.name, target_fd)
     except BaseException:
         os.close(fd)
         raise

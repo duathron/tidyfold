@@ -6,6 +6,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
@@ -86,7 +87,7 @@ def test_acquire_record_busy_release(root, tmp_path):
     lk = lock.acquire(root, x)
     lf = lock_file(root, x)
     rec = json.loads(lf.read_text())
-    assert rec == {"path": os.path.realpath(x), "pid": os.getpid()}
+    assert rec == {"pid": os.getpid(), "fd": lk._target_fd}
     with pytest.raises(lock.LockBusy) as e:
         lock.acquire(root, x)
     assert e.value.other == os.path.realpath(x)
@@ -139,9 +140,7 @@ def test_renamed_holder(root, tmp_path):
         os.rename(tmp_path / "x", tmp_path / "x2")
         with pytest.raises(lock.LockBusy):
             lock.acquire(root, tmp_path / "x2" / "y")
-        with pytest.raises(lock.LockBusy) as e:
-            lock.acquire(root, tmp_path / "u")
-        assert e.value.other.startswith("unknown")
+        lock.acquire(root, tmp_path / "u").release()
 
 
 CHILD = """
@@ -369,10 +368,10 @@ def test_unexpected_exception_releases(root, tmp_path, monkeypatch, exc):
     p, child = mk(tmp_path, "p", "p/child")
     holder = lock.acquire(root, child)
 
-    def boom(inner, outer):
+    def boom(fd):
         raise exc("boom")
 
-    monkeypatch.setattr(lock.paths, "is_within", boom)
+    monkeypatch.setattr(lock, "_chain", boom)
     with pytest.raises(exc):
         lock.acquire(root, p)
     assert is_free(lock_file(root, p))
@@ -380,14 +379,14 @@ def test_unexpected_exception_releases(root, tmp_path, monkeypatch, exc):
 
 
 @pytest.mark.file_layer
-def test_is_within_oserror_is_unknown(root, tmp_path, monkeypatch):
+def test_chain_oserror_is_unknown(root, tmp_path, monkeypatch):
     p, child = mk(tmp_path, "p", "p/child")
     holder = lock.acquire(root, child)
 
-    def bad(inner, outer):
+    def bad(fd):
         raise OSError("x")
 
-    monkeypatch.setattr(lock.paths, "is_within", bad)
+    monkeypatch.setattr(lock, "_chain", bad)
     with pytest.raises(lock.LockBusy) as e:
         lock.acquire(root, p)
     assert e.value.other.startswith("unknown")
@@ -420,15 +419,15 @@ def test_record_only_under_private(root, tmp_path):
     x = mk(tmp_path, "x-zqdir")
     lk = lock.acquire(root, x)
     needle = os.path.realpath(x).encode()
-    hits = []
-    for dirpath, _dirs, files in os.walk(root):
-        for f in files:
-            full = Path(dirpath) / f
-            if needle in full.read_bytes():
-                hits.append(full.relative_to(root).as_posix())
-    assert hits
-    assert all(h.startswith("runs/locks/private/") for h in hits)
+    files = [
+        (Path(dirpath) / f).relative_to(root).as_posix()
+        for dirpath, _dirs, names in os.walk(root)
+        for f in names
+    ]
+    assert files == [lock.lock_name(lk.key).as_posix()]
     assert not [n for n in os.listdir(root / "runs") if n.startswith("lock-")]
+    # the record holds pid and fd only: no file under the root holds the folder's path
+    assert needle not in (root / lock.lock_name(lk.key)).read_bytes()
     lk.release()
 
 
@@ -524,14 +523,14 @@ def test_lock_dir_refuses_a_link_planted_during_mkdir(root, tmp_path, monkeypatc
     assert os.listdir(elsewhere) == []
 
 
-def test_holder_check_oserror_is_unknown(root, tmp_path, held, monkeypatch):
+def test_holder_check_oserror_is_unknown(root, tmp_path, held, dirfds, monkeypatch):
     x, y = mk(tmp_path, "x", "y")
-    held(y, b"{}")
+    held(y, record_of(dirfds(y)))
 
-    def denied(real, hkey):
+    def denied(fd):
         raise PermissionError(13, "no")
 
-    monkeypatch.setattr(lock, "_inside_holder", denied)
+    monkeypatch.setattr(lock, "_chain", denied)
     with pytest.raises(lock.LockBusy) as e:
         lock.acquire(root, x)
     assert e.value.other == f"unknown ({lock_file(root, y).name})"
@@ -595,16 +594,12 @@ def test_lock_file_that_vanished_is_skipped(root, tmp_path, monkeypatch):
 
 
 def test_shorter_record_replaces_a_longer_one(root, tmp_path):
-    long = mk(tmp_path, "a-rather-long-folder-name-" * 4)
-    lock.acquire(root, long).release()
-    short = tmp_path / "s"
-    os.rename(long, short)
-    lk = lock.acquire(root, short)
+    x = mk(tmp_path, "x")
+    lock_file(root, x).write_bytes(b"a-much-longer-leftover-record-" * 20)
+    lk = lock.acquire(root, x)
     try:
-        expected = (
-            json.dumps({"path": os.path.realpath(short), "pid": os.getpid()}).encode() + b"\n"
-        )
-        assert lock_file(root, short).read_bytes() == expected
+        expected = json.dumps({"pid": os.getpid(), "fd": lk._target_fd}).encode() + b"\n"
+        assert lock_file(root, x).read_bytes() == expected
     finally:
         lk.release()
 
@@ -622,7 +617,7 @@ def test_record_is_durable_after_the_write(root, tmp_path, monkeypatch):
     monkeypatch.setattr(lock.datafs, "durable_fsync", spy)
     lk = lock.acquire(root, x)
     try:
-        expected = json.dumps({"path": os.path.realpath(x), "pid": os.getpid()}).encode() + b"\n"
+        expected = json.dumps({"pid": os.getpid(), "fd": lk._target_fd}).encode() + b"\n"
         assert seen
         assert seen[-1] == expected
     finally:
@@ -1148,3 +1143,395 @@ def test_release_closes_every_fd(root, tmp_path):
     assert e.value.errno == errno.EBADF
     assert fd_count() == base
     lock.acquire(root, x).release()
+
+
+# ------------------------------------------------------------------ A3f-1: chains and holders
+
+
+@pytest.fixture
+def dirfds():
+    """Open folder fds for hand-made foreign records; closed at teardown."""
+    fds = []
+
+    def open_dir(folder):
+        fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        fds.append(fd)
+        return fd
+
+    yield open_dir
+    for fd in fds:
+        os.close(fd)
+
+
+def record_of(fd, **extra):
+    return json.dumps({"pid": os.getpid(), "fd": fd, **extra}).encode()
+
+
+def nest(n):
+    return "[" * (n - 1) + "1" + "]" * (n - 1)
+
+
+def name_of(folder):
+    st = os.stat(folder)
+    return lock.lock_name((st.st_dev, st.st_ino)).name
+
+
+def test_holder_moved_into_target_names_its_current_place(root, tmp_path):
+    """C2: decided by the held folder; the message shows where it is now."""
+    x, q = mk(tmp_path, "p/x", "q")
+    holder = lock.acquire(root, x)
+    try:
+        os.rename(x, q / "x2")
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, q)
+        assert e.value.other == os.path.realpath(q / "x2")
+    finally:
+        holder.release()
+
+
+def test_replaced_holder_folder_is_decided_by_the_held_folder(root, tmp_path):
+    """C3: a new folder at the old path is a different folder; the moved one is still held."""
+    x, q = mk(tmp_path, "p/x", "q")
+    holder = lock.acquire(root, x)
+    try:
+        os.rename(x, q / "x2")
+        fresh = mk(tmp_path, "p/x")
+        lock.acquire(root, fresh).release()
+        with pytest.raises(lock.LockBusy):
+            lock.acquire(root, q)
+    finally:
+        holder.release()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="firmlinks")
+@pytest.mark.file_layer
+def test_firmlink_spelling_of_an_ancestor_is_refused(root, tmp_path):
+    """C6: the same folder through /System/Volumes/Data is the same folder."""
+    p, x = mk(tmp_path, "p", "p/x")
+    alias = Path("/System/Volumes/Data") / os.path.realpath(p).lstrip("/")
+    assert os.stat(alias).st_ino == os.stat(p).st_ino
+    with lock.acquire(root, x), pytest.raises(lock.LockBusy):
+        lock.acquire(root, alias)
+
+
+@pytest.mark.file_layer
+def test_holder_lookup_with_another_key_is_unknown(root, tmp_path, monkeypatch):
+    """C7: whatever the lookup opens must have the key from the lock file name."""
+    p, child, other = mk(tmp_path, "p", "p/child", "other")
+    holder = lock.acquire(root, child)
+    try:
+        monkeypatch.setattr(lock, "_holder_path", lambda name, rec: str(other))
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, p)
+        assert e.value.other == f"unknown ({name_of(child)})"
+    finally:
+        holder.release()
+
+
+@pytest.mark.file_layer
+def test_holder_lookup_error_is_unknown_while_the_holder_lives(root, tmp_path, monkeypatch):
+    """C8 part 1: an unreachable holder is unknown, never gone."""
+    p, child = mk(tmp_path, "p", "p/child")
+    holder = lock.acquire(root, child)
+    try:
+
+        def denied(name, rec):
+            raise PermissionError(errno.EACCES, "denied")
+
+        monkeypatch.setattr(lock, "_holder_folder", denied)
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, p)
+        assert e.value.other == f"unknown ({name_of(child)})"
+        assert is_free(lock_file(root, p))
+    finally:
+        holder.release()
+
+
+@pytest.mark.file_layer
+def test_holder_gone_during_lookup_is_skipped(root, tmp_path, monkeypatch):
+    """C8 part 2: after a failed lookup the lock is tried again; free means the holder is gone."""
+    p, child = mk(tmp_path, "p", "p/child")
+    holder = lock.acquire(root, child)
+
+    def gone(name, rec):
+        holder.release()
+        raise PermissionError(errno.EACCES, "denied")
+
+    monkeypatch.setattr(lock, "_holder_folder", gone)
+    try:
+        lock.acquire(root, p).release()
+    finally:
+        holder.release()
+
+
+@pytest.mark.file_layer
+def test_holder_place_failure_is_unknown(root, tmp_path, monkeypatch):
+    """C8 part 3: on overlap, if the current place cannot be read the message is `unknown`."""
+    p, child = mk(tmp_path, "p", "p/child")
+    holder = lock.acquire(root, child)
+    try:
+
+        def broken(fd):
+            raise OSError(errno.EIO, "no path")
+
+        monkeypatch.setattr(lock, "_current_path", broken)
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, p)
+        assert e.value.other == f"unknown ({name_of(child)})"
+    finally:
+        holder.release()
+
+
+def test_chain_walks_to_the_root_and_closes_its_fds(tmp_path):
+    x = mk(tmp_path, "x")
+    fd = os.open(x, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        base = fd_count()
+        chain = lock._chain(fd)
+        assert fd_count() == base
+    finally:
+        os.close(fd)
+    expected = []
+    cur = os.path.realpath(x)
+    while True:
+        st = os.stat(cur)
+        expected.append((st.st_dev, st.st_ino))
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    assert chain == expected
+
+
+def test_chain_uses_the_second_of_two_equal_walks(monkeypatch):
+    """C9 part 1: a walk that changed under us is walked again."""
+    walks = iter([[(1, 1), (1, 0)], [(1, 1), (2, 0), (1, 0)], [(1, 1), (2, 0), (1, 0)]])
+    monkeypatch.setattr(lock, "_walk", lambda fd: next(walks))
+    assert lock._chain(-1) == [(1, 1), (2, 0), (1, 0)]
+
+
+def test_chain_without_two_equal_walks_is_unknown(monkeypatch):
+    """C9 part 2: three different walks in a row are not decided."""
+    walks = iter([[(1, 1)], [(2, 1)], [(3, 1)], [(4, 1)]])
+    monkeypatch.setattr(lock, "_walk", lambda fd: next(walks))
+    with pytest.raises(lock._Unverifiable):
+        lock._chain(-1)
+    assert next(walks) == [(4, 1)]
+
+
+def test_chain_deeper_than_the_cap_is_unknown(tmp_path, monkeypatch):
+    """C9 part 3: the cap itself is pinned; the walk refuses beyond it."""
+    assert lock._MAX_DEPTH == 4096
+    x = mk(tmp_path, "a/b/c/d")
+    fd = os.open(x, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(lock, "_MAX_DEPTH", 3)
+        with pytest.raises(lock._Unverifiable):
+            lock._chain(fd)
+        monkeypatch.setattr(lock, "_MAX_DEPTH", 64)
+        assert len(lock._chain(fd)) > 4
+    finally:
+        os.close(fd)
+
+
+def test_valid_foreign_record_names_the_holder_and_nothing_else(root, tmp_path, held, dirfds):
+    """C11 positive control: a record with exact int pid and fd is used, in both directions."""
+    p, child, u = mk(tmp_path, "p", "p/child", "u")
+    held(child, record_of(dirfds(child)))
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other == os.path.realpath(child)
+    lock.acquire(root, u).release()
+
+
+BAD_FIELDS = [
+    {"pid": True, "fd": "FD"},
+    {"pid": "PID", "fd": True},
+    {"pid": -1, "fd": "FD"},
+    {"pid": "PID", "fd": -1},
+    {"pid": 1.0, "fd": "FD"},
+    {"pid": "PID", "fd": 3.0},
+    {"pid": "1", "fd": "FD"},
+    {"pid": "PID", "fd": "3"},
+    {"fd": "FD"},
+    {"pid": "PID"},
+    {},
+]
+
+
+def _fill(case, fd):
+    return {k: (fd if v == "FD" else os.getpid() if v == "PID" else v) for k, v in case.items()}
+
+
+@pytest.mark.parametrize("case", BAD_FIELDS, ids=range(len(BAD_FIELDS)))
+def test_record_with_bad_field_types_is_unknown(root, tmp_path, held, dirfds, case):
+    """C11: only exact non-negative ints count; the folder fd itself is real in every case."""
+    p, child = mk(tmp_path, "p", "p/child")
+    held(child, json.dumps(_fill(case, dirfds(child))).encode())
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other == f"unknown ({name_of(child)})"
+
+
+def test_record_depth_32_is_used(root, tmp_path, held, dirfds):
+    p, child = mk(tmp_path, "p", "p/child")
+    held(child, record_of(dirfds(child), x=json.loads(nest(32))))
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other == os.path.realpath(child)
+
+
+def test_record_depth_33_is_unknown(root, tmp_path, held, dirfds):
+    p, child = mk(tmp_path, "p", "p/child")
+    held(child, record_of(dirfds(child), x=json.loads(nest(33))))
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other == f"unknown ({name_of(child)})"
+
+
+def test_oversize_record_is_unknown(root, tmp_path, held, dirfds):
+    p, child = mk(tmp_path, "p", "p/child")
+    held(child, record_of(dirfds(child), pad="a" * 70000))
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other == f"unknown ({name_of(child)})"
+
+
+def test_simultaneous_start_both_refuse(root, tmp_path, monkeypatch):
+    """C12: both runs write their record first and scan after, so both see each other."""
+    a, q = mk(tmp_path, "p/a", "q")
+    real_scan = lock._scan
+    written = {name_of(a): threading.Event(), name_of(q): threading.Event()}
+    scanned = {name_of(a): threading.Event(), name_of(q): threading.Event()}
+    go = threading.Event()
+    finish = threading.Event()
+
+    def scan(r, own_name, own_fd):
+        written[own_name].set()
+        if not go.wait(20):
+            raise AssertionError("scan was never released")
+        result = real_scan(r, own_name, own_fd)
+        scanned[own_name].set()  # keep the record held until the other scan is done too
+        if not finish.wait(20):
+            raise AssertionError("run was never released")
+        return result
+
+    monkeypatch.setattr(lock, "_scan", scan)
+    results = {}
+
+    def run(label, folder):
+        try:
+            lock.acquire(root, folder).release()
+            results[label] = "ran"
+        except lock.LockBusy:
+            results[label] = "busy"
+        except BaseException as e:  # noqa: BLE001 - the cell reports it
+            results[label] = repr(e)
+
+    threads = [
+        threading.Thread(target=run, args=("a", a), daemon=True),
+        threading.Thread(target=run, args=("q", q), daemon=True),
+    ]
+    try:
+        for t in threads:
+            t.start()
+        assert all(ev.wait(20) for ev in written.values())
+        os.rename(a, q / "a2")
+        go.set()
+        assert all(ev.wait(20) for ev in scanned.values())
+    finally:
+        go.set()
+        finish.set()
+        for t in threads:
+            t.join(20)
+    assert not any(t.is_alive() for t in threads)
+    assert results == {"a": "busy", "q": "busy"}
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="/proc")
+def test_proc_lookup_three_steps(root, tmp_path, dirfds):
+    """C13: record lock held, opens as a folder, key equal."""
+    x, y = mk(tmp_path, "x", "y")
+    holder = lock.acquire(root, x)
+    try:
+        name = name_of(x)
+        rec = json.loads(lock_file(root, x).read_text())
+        fd = lock._holder_folder(name, rec)
+        try:
+            st = os.fstat(fd)
+            assert (st.st_dev, st.st_ino) == holder.key
+        finally:
+            os.close(fd)
+        with pytest.raises(ValueError, match="key mismatch"):
+            lock._holder_folder(name, {"pid": os.getpid(), "fd": dirfds(y)})
+        with pytest.raises(OSError):
+            lock._holder_folder(name, {"pid": os.getpid(), "fd": 99999})
+        with pytest.raises(OSError):
+            lock._holder_folder(name, {"pid": 2**22 + 1, "fd": rec["fd"]})
+        plain = tmp_path / "plain"
+        plain.write_text("x")
+        pfd = os.open(plain, os.O_RDONLY)
+        try:
+            with pytest.raises(OSError):
+                lock._holder_folder(name, {"pid": os.getpid(), "fd": pfd})
+        finally:
+            os.close(pfd)
+    finally:
+        holder.release()
+
+
+def test_holder_folder_returns_the_holders_folder(root, tmp_path):
+    x = mk(tmp_path, "x")
+    holder = lock.acquire(root, x)
+    try:
+        rec = json.loads(lock_file(root, x).read_text())
+        assert rec == {"pid": os.getpid(), "fd": holder._target_fd}
+        fd = lock._holder_folder(name_of(x), rec)
+        try:
+            st = os.fstat(fd)
+            assert (st.st_dev, st.st_ino) == holder.key
+        finally:
+            os.close(fd)
+    finally:
+        holder.release()
+
+
+def old_place_holder(old_root, folder):
+    """What an A3e run did: a live lock file under a data root, with a path record."""
+    lock.lock_dir(old_root)
+    st = os.stat(folder)
+    rel = lock.lock_name((st.st_dev, st.st_ino))
+    fd = datafs.open_fd(old_root, rel, create=True)
+    os.pwrite(fd, json.dumps({"path": os.path.realpath(folder), "pid": os.getpid()}).encode(), 0)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return fd
+
+
+@pytest.mark.file_layer
+def test_old_place_lock_file_is_not_seen_after_a_move(root, tmp_path):
+    """A3f-R8: an old run (lock file under a data root) and a new run do not see each other."""
+    x, q = mk(tmp_path, "p/x", "q")
+    old = tmp_path / "old-root"
+    ensure_data_root(old)
+    fd = old_place_holder(old, x)
+    try:
+        os.rename(x, q / "x2")
+        lock.acquire(root, q).release()
+    finally:
+        os.close(fd)
+
+
+def test_old_place_holder_without_a_move_meets_the_folder_locks(root, tmp_path, request):
+    """A3f-R8, other half: with folder locks the same folder is still refused (A3e)."""
+    x = mk(tmp_path, "x")
+    old = tmp_path / "old-root"
+    ensure_data_root(old)
+    holder = lock.acquire(old, x)
+    try:
+        if request.node.callspec.params["layers"] == "both":
+            with pytest.raises(lock.LockBusy):
+                lock.acquire(root, x)
+        else:
+            lock.acquire(root, x).release()
+    finally:
+        holder.release()
