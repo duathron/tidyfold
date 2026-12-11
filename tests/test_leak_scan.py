@@ -521,3 +521,27 @@ def test_timeout_exit_2(tmp_path, capsys, monkeypatch):
 
     monkeypatch.setattr(ls.subprocess, "run", boom)
     assert scan(capsys, repo)[0] == 2
+
+
+# --- S2 row T10: the Dependabot sign-off address ----------------------------------------------
+
+DEPENDABOT_LINE = "Signed-off-by: dependabot[bot] <support@" + "github.com>"
+
+
+@pytest.mark.parametrize("addr", ["support@github.com", "Support@GitHub.com"])
+def test_t10_support_address_is_allowed(addr):
+    assert hits("a <" + addr + "> b") == []
+
+
+@pytest.mark.parametrize(
+    "addr",
+    ["other@" + "github.com", "usupport@" + "github.com", "support@" + "github.com.evil"],
+)
+def test_t10_other_github_addresses_are_hits(addr):
+    assert hits("a <" + addr + "> b") == ["email"]
+
+
+def test_t10_dependabot_commit_message_is_clean(tmp_path, capsys):
+    repo = init(tmp_path)
+    commit(repo, {"a.txt": "clean"}, msg="bump x\n\n" + DEPENDABOT_LINE)
+    assert scan(capsys, repo)[0] == 0
