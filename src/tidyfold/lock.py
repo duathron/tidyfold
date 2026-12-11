@@ -188,6 +188,25 @@ class Lock:
         finally:
             _close_all(folders)
 
+    def check(self) -> None:
+        """Decide overlap again, from the folders held now (A15a: before every move).
+
+        LockError if the own lock file is lost; LockBusy on overlap or an unknown holder.
+        It writes nothing.
+        """
+        if self._fd is None or self._target_fd is None:
+            raise LockError("lock already released")
+        try:
+            seen = os.lstat(self._root / LOCK_DIR / self._name)
+            own = os.fstat(self._fd)
+        except OSError:
+            raise LockError("own lock file lost") from None
+        if (seen.st_dev, seen.st_ino) != (own.st_dev, own.st_ino) or own.st_nlink != 1:
+            raise LockError("own lock file lost")
+        other = _scan(self._root, self._name, self._target_fd)
+        if other is not None:
+            raise LockBusy(other)
+
     def __enter__(self) -> Self:
         return self
 

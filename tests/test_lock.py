@@ -1535,3 +1535,83 @@ def test_old_place_holder_without_a_move_meets_the_folder_locks(root, tmp_path, 
             lock.acquire(root, x).release()
     finally:
         holder.release()
+
+
+# ------------------------------------------------------------------ A3f-1: Lock.check()
+
+
+def test_check_sees_a_folder_moved_into_the_other(root, tmp_path):
+    """C4: both runs started as siblings; after the move each check names the other."""
+    a, q = mk(tmp_path, "p/a", "q")
+    la = lock.acquire(root, a)
+    lb = lock.acquire(root, q)
+    try:
+        la.check()
+        lb.check()
+        os.rename(a, q / "a2")
+        with pytest.raises(lock.LockBusy) as ea:
+            la.check()
+        assert ea.value.other == os.path.realpath(q)
+        with pytest.raises(lock.LockBusy) as eb:
+            lb.check()
+        assert eb.value.other == os.path.realpath(q / "a2")
+    finally:
+        lb.release()
+        la.release()
+
+
+def test_check_after_release_is_an_error(root, tmp_path):
+    x = mk(tmp_path, "x")
+    lk = lock.acquire(root, x)
+    lk.release()
+    with pytest.raises(lock.LockError, match="released"):
+        lk.check()
+
+
+def _unlink(path):
+    os.unlink(path)
+
+
+def _rename(path):
+    os.rename(path, path.with_name("moved-away"))
+
+
+def _hardlink(path):
+    os.link(path, path.with_name("second-name"))
+
+
+def _replace_by_symlink(path):
+    os.rename(path, path.with_name("kept"))
+    os.symlink(path.with_name("kept"), path)
+
+
+@pytest.mark.parametrize("damage", [_unlink, _rename, _hardlink, _replace_by_symlink])
+def test_check_notices_a_lost_own_lock_file(root, tmp_path, damage):
+    """C10: the own record is the same file, with one name, or the run is refused."""
+    x = mk(tmp_path, "x")
+    lk = lock.acquire(root, x)
+    try:
+        lk.check()
+        damage(lock_file(root, x))
+        with pytest.raises(lock.LockError, match="own lock file lost"):
+            lk.check()
+    finally:
+        lk.release()
+
+
+def test_check_writes_nothing(root, tmp_path):
+    """C15: a check reads; the record, its mtime and the lock folder stay as they are."""
+    x = mk(tmp_path, "x")
+    lk = lock.acquire(root, x)
+    try:
+        lf = lock_file(root, x)
+        before = (lf.read_bytes(), os.lstat(lf).st_mtime_ns, os.lstat(lf.parent).st_mtime_ns)
+        names = sorted(os.listdir(lf.parent))
+        lk.check()
+        lk.check()
+        after = (lf.read_bytes(), os.lstat(lf).st_mtime_ns, os.lstat(lf.parent).st_mtime_ns)
+        assert after == before
+        assert sorted(os.listdir(lf.parent)) == names
+        assert not is_free(lf)
+    finally:
+        lk.release()
