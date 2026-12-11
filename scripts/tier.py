@@ -72,8 +72,12 @@ def changed(base: str) -> tuple[list[str], frozenset[str]]:
 
 
 def _printable(path: str) -> str:
-    """Escape undecodable bytes (surrogates) so printing cannot raise."""
-    return path.encode("utf-8", "backslashreplace").decode("utf-8")
+    """Escape surrogates, control characters and a leading ':' so a path is one safe line."""
+    text = path.encode("utf-8", "backslashreplace").decode("utf-8")
+    text = "".join(
+        f"\\x{ord(c):02x}" if ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F else c for c in text
+    )
+    return "\\x3a" + text[1:] if text.startswith(":") else text
 
 
 def claims_light(body: str) -> bool:
