@@ -311,3 +311,18 @@ def test_printable_pins_the_c1_range():
     for code in ("80", "85", "9f"):
         assert tier._printable(f"a{chr(int(code, 16))}b") == f"a\\x{code}b"
     assert tier._printable("a\xa0b") == "a\xa0b"
+
+
+@pytest.mark.parametrize(
+    ("name", "want"),
+    [
+        (" ::error::x", " \\x3a:error\\x3a:x"),
+        ("\xa0::warning::y", "\xa0\\x3a:warning\\x3a:y"),
+        ("a::b", "a\\x3a:b"),
+        ("a:::b", "a\\x3a\\x3a:b"),
+        ("a:b", "a:b"),
+    ],
+)
+def test_printable_has_no_double_colon(name, want):
+    assert tier._printable(name) == want
+    assert "::" not in tier._printable(name)

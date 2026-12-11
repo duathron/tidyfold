@@ -8,6 +8,7 @@ HIGH, exit 3. Exit 0 otherwise, 2 if git fails or the arguments are wrong.
 """
 
 import os
+import re
 import subprocess
 import sys
 
@@ -77,7 +78,8 @@ def _printable(path: str) -> str:
     text = "".join(
         f"\\x{ord(c):02x}" if ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F else c for c in text
     )
-    return "\\x3a" + text[1:] if text.startswith(":") else text
+    text = "\\x3a" + text[1:] if text.startswith(":") else text
+    return re.sub(r":(?=:)", r"\\x3a", text)
 
 
 def claims_light(body: str) -> bool:
