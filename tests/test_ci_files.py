@@ -43,11 +43,11 @@ def junit(*suites: tuple[int, int, int]) -> str:
     return f"<?xml version='1.0'?><testsuites>{body}</testsuites>"
 
 
-def run_count(tmp_path, collect: str | None, xml: str | None) -> int:
+def run_count(tmp_path, collect: str | bytes | None, xml: str | None) -> int:
     c = tmp_path / "collect.txt"
     j = tmp_path / "junit.xml"
     if collect is not None:
-        c.write_text(collect)
+        c.write_bytes(collect if isinstance(collect, bytes) else collect.encode())
     if xml is not None:
         j.write_text(xml)
     return count_tests.main([str(c), str(j)])
@@ -56,40 +56,54 @@ def run_count(tmp_path, collect: str | None, xml: str | None) -> int:
 FULL = "a::t1\nb::t2\n\n3 tests collected in 0.01s\n"
 
 
-@pytest.mark.parametrize("xml", [junit((3, 0, 0)), junit((1, 0, 0), (2, 0, 0))])
-def test_t7_full_run_passes(tmp_path, capsys, xml):
-    assert run_count(tmp_path, FULL, xml) == 0
-    assert capsys.readouterr().err == ""
+@pytest.mark.parametrize(
+    ("collect", "xml"),
+    [
+        (FULL, junit((3, 0, 0))),
+        (FULL, junit((1, 0, 0), (2, 0, 0))),
+        # a test id that is not UTF-8 must not stop the count
+        (b"\xff\n3 tests collected in 0.01s\n", junit((3, 0, 0))),
+        # a suite without failures/errors attributes counts as zero of each
+        (FULL, "<testsuites><testsuite name='s' tests='3'/></testsuites>"),
+    ],
+)
+def test_t7_full_run_passes(tmp_path, capsys, collect, xml):
+    assert run_count(tmp_path, collect, xml) == 0
+    cap = capsys.readouterr()
+    assert cap.out == "count_tests: ok, 3 tests ran\n"
+    assert cap.err == ""
 
 
 def test_t7_singular_collect_line(tmp_path):
     assert run_count(tmp_path, "1 test collected in 0.01s\n", junit((1, 0, 0))) == 0
 
 
+NO_SUMMARY = "collect output has no 'N tests collected in ...' last line"
+NO_JUNIT = "no junit file: the test run ended before pytest wrote its report"
+
+
 @pytest.mark.parametrize(
     ("collect", "xml", "reason"),
     [
-        (FULL, junit((2, 0, 0)), "ran 2 of 3"),
-        (FULL, junit((4, 0, 0)), "ran 4 of 3"),
-        (FULL, None, "no junit file"),
+        (FULL, junit((2, 0, 0)), "ran 2 of 3 collected tests"),
+        (FULL, junit((4, 0, 0)), "ran 4 of 3 collected tests"),
+        (FULL, None, NO_JUNIT),
         (FULL, junit((3, 1, 0)), "1 failed"),
         (FULL, junit((3, 0, 1)), "1 errored"),
         (FULL, junit((1, 0, 0), (2, 0, 2)), "2 errored"),
-        ("", junit((3, 0, 0)), "collect output"),
-        ("\n\n  \n", junit((3, 0, 0)), "collect output"),
-        ("many tests collected in 1s\n", junit((3, 0, 0)), "collect output"),
-        ("2/3 tests collected (1 deselected) in 0.01s\n", junit((2, 0, 0)), "collect output"),
-        ("3 tests collected in 0.01s\nWarnings summary\n", junit((3, 0, 0)), "collect output"),
-        ("no tests collected in 0.01s\n", junit((0, 0, 0)), "collect output"),
-        (None, junit((3, 0, 0)), "collect output"),
-        (FULL, "<testsuites", "junit file"),
+        ("", junit((3, 0, 0)), NO_SUMMARY),
+        ("\n\n  \n", junit((3, 0, 0)), NO_SUMMARY),
+        ("many tests collected in 1s\n", junit((3, 0, 0)), NO_SUMMARY),
+        ("2/3 tests collected (1 deselected) in 0.01s\n", junit((2, 0, 0)), NO_SUMMARY),
+        ("3 tests collected in 0.01s\nWarnings summary\n", junit((3, 0, 0)), NO_SUMMARY),
+        ("no tests collected in 0.01s\n", junit((0, 0, 0)), NO_SUMMARY),
+        (None, junit((3, 0, 0)), NO_SUMMARY),
+        (FULL, "<testsuites", "junit file is not readable"),
     ],
 )
 def test_t7_each_term_fails_alone(tmp_path, capsys, collect, xml, reason):
     assert run_count(tmp_path, collect, xml) == 1
-    err = capsys.readouterr().err
-    assert reason in err
-    assert err.startswith("count_tests: ")
+    assert capsys.readouterr().err == f"count_tests: {reason}\n"
 
 
 @pytest.mark.parametrize("bad", ["-1", "1_0", "+1", "\uff11"])
@@ -102,12 +116,14 @@ def test_t7_attributes_must_be_ascii_digits(tmp_path, capsys, attr, bad):
         + "/></testsuites>"
     )
     assert run_count(tmp_path, "1 test collected in 0.01s\n", xml) == 1
-    assert "not a plain number" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert err == f"count_tests: junit attribute {attr} is not a plain number\n"
 
 
 def test_t7_wrong_argument_count(capsys):
     assert count_tests.main(["only-one"]) == 1
-    assert "usage" in capsys.readouterr().err
+    err = capsys.readouterr().err
+    assert err == "count_tests: usage: count_tests.py COLLECT_FILE JUNIT_FILE\n"
 
 
 # T8: ci-local.sh wiring with a stub `uv` that replays recorded outputs.
