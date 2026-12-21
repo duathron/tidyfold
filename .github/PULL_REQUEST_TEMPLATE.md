@@ -4,10 +4,7 @@
 
 ## Tier
 
-Paste the output of `python3 scripts/tier.py origin/main`.
-
-```
-```
+Tier: HIGH
 
 ## Residuals
 

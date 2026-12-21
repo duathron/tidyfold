@@ -12,29 +12,6 @@ tier = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(tier)
 
 
-@pytest.mark.parametrize(
-    "path",
-    [
-        "README.md",
-        "docs/notes.md",
-        "tests/test_x.py",
-        "tests/sub/deep/helper.py",
-        "src/tidyfold/view.py",
-        "src/tidyfold/__main__.py",
-        "LICENSE",
-        ".github/PULL_REQUEST_TEMPLATE.md",
-    ],
-)
-def test_light_rule(path):
-    assert tier.classify([path]) == ("LIGHT", [])
-
-
-def test_markdown_under_skills_is_high():
-    level, why = tier.classify(["skills/x.md"])
-    assert level == "HIGH"
-    assert [p for p, _ in why] == ["skills/x.md"]
-
-
 def test_unknown_new_file_is_high():
     level, why = tier.classify(["brand_new_thing.txt"])
     assert level == "HIGH"
@@ -46,7 +23,7 @@ def test_datafs_is_high():
 
 
 def test_mixed_lists_only_the_high_file():
-    level, why = tier.classify(["README.md", "src/tidyfold/datafs.py", "tests/test_a.py"])
+    level, why = tier.classify(["CHANGELOG.md", "src/tidyfold/datafs.py", "LICENSE"])
     assert level == "HIGH"
     assert [p for p, _ in why] == ["src/tidyfold/datafs.py"]
     assert all(reason for _, reason in why)
@@ -92,12 +69,13 @@ def test_main_git_path_high(tmp_path, monkeypatch, capsys, _git_env):
     assert tier.main(["main"]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "HIGH"
-    assert len(lines) == 2 and lines[1].startswith("x.py  (")
+    assert len(lines) == 3
+    assert lines[1].startswith("README.md  (") and lines[2].startswith("x.py  (")
 
 
 def test_main_git_path_light(tmp_path, monkeypatch, capsys, _git_env):
     repo = make_repo(tmp_path)
-    (repo / "README.md").write_text("b")
+    (repo / "CHANGELOG.md").write_text("b")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "change")
     monkeypatch.chdir(repo)
@@ -108,12 +86,6 @@ def test_main_git_path_light(tmp_path, monkeypatch, capsys, _git_env):
 def commit_all(repo, msg="change"):
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", msg)
-
-
-def test_plugin_markdown_is_high():
-    level, why = tier.classify([".claude-plugin/commands/run.md"])
-    assert level == "HIGH"
-    assert [p for p, _ in why] == [".claude-plugin/commands/run.md"]
 
 
 def test_rename_lists_old_high_path(tmp_path, monkeypatch, capsys, _git_env):
@@ -154,28 +126,13 @@ def test_non_ascii_name_is_not_quoted(tmp_path, monkeypatch, capsys, _git_env):
     commit_all(repo)
     monkeypatch.chdir(repo)
     assert tier.main(["main"]) == 0
-    assert capsys.readouterr().out.splitlines() == ["LIGHT"]
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "HIGH"
+    assert lines[1] == "tests/" + chr(0xE4) + ".md  (not on the LIGHT list)"
 
 
-@pytest.mark.parametrize(
-    "path",
-    ["CLAUDE.md", "AGENTS.md", "CONTRIBUTING.md", "sub/CLAUDE.md", "sub/dir/AGENTS.md"],
-)
-def test_agent_docs_are_high(path):
-    level, why = tier.classify([path])
-    assert level == "HIGH"
-    assert [p for p, _ in why] == [path]
-
-
-@pytest.mark.parametrize(
-    "path", ["Skills/x/SKILL.md", ".Claude-Plugin/commands/run.md", "claude.MD"]
-)
-def test_overrides_ignore_case(path):
-    assert tier.classify([path])[0] == "HIGH"
-
-
-def test_plain_docs_stay_light():
-    assert tier.classify(["docs/notes.md"]) == ("LIGHT", [])
+def test_plain_docs_are_high():
+    assert tier.classify(["docs/notes.md"])[0] == "HIGH"
 
 
 def test_option_injection_via_base_is_refused(tmp_path, monkeypatch, capsys, _git_env):
@@ -220,3 +177,152 @@ def test_main_bad_base_exits_2(tmp_path, monkeypatch, capsys, _git_env):
     cap = capsys.readouterr()
     assert cap.out == ""
     assert cap.err.strip()
+
+
+# --- S2 rows T1-T4 ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("path", ["CHANGELOG.md", "LICENSE"])
+def test_t1_exact_light_names(path):
+    assert tier.classify([path]) == ("LIGHT", [])
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        "docs/CHANGELOG.md",
+        "changelog.md",
+        "LICENSE.txt",
+        "README.md",
+        "tests/x.py",
+        "CHANGELOG.md.bak",
+    ],
+)
+def test_t1_near_misses_are_high(path):
+    level, why = tier.classify([path])
+    assert level == "HIGH"
+    assert [p for p, _ in why] == [path]
+
+
+def test_t2_light_set_is_exactly_two_names():
+    assert tier.LIGHT_NAMES == frozenset({"CHANGELOG.md", "LICENSE"})
+    assert not hasattr(tier, "HIGH_OVERRIDES")
+
+
+def _high_repo(tmp_path):
+    repo = make_repo(tmp_path)
+    (repo / "x.py").write_text("print(1)")
+    commit_all(repo)
+    return repo
+
+
+def _light_repo(tmp_path):
+    repo = make_repo(tmp_path)
+    (repo / "CHANGELOG.md").write_text("c")
+    commit_all(repo)
+    return repo
+
+
+@pytest.mark.parametrize(
+    ("body", "code"),
+    [
+        ("Tier: LIGHT", 3),
+        ("intro\nTier: LIGHT\r\nmore", 3),
+        ("Tier: HIGH", 0),
+        ("no claim here", 0),
+        ("Tier: LIGHTER", 0),
+        (" Tier: LIGHT", 0),
+        ("x Tier: LIGHT", 0),
+        ("Tier: HIGH\nTier: LIGHT", 3),
+        ("Tier: LIGHT\nTier: HIGH", 3),
+    ],
+)
+def test_t3_claim_against_high(tmp_path, monkeypatch, capsys, _git_env, body, code):
+    repo = _high_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PR_BODY", body)
+    assert tier.main(["main"]) == code
+    cap = capsys.readouterr()
+    assert cap.out.splitlines()[0] == "HIGH"
+    if code == 3:
+        assert "declared Tier: LIGHT but the changed files are HIGH" in cap.err
+    else:
+        assert cap.err == ""
+
+
+def test_t3_unset_body_is_no_claim(tmp_path, monkeypatch, capsys, _git_env):
+    repo = _high_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("PR_BODY", raising=False)
+    assert tier.main(["main"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_t3_light_claim_with_light_change_is_fine(tmp_path, monkeypatch, capsys, _git_env):
+    repo = _light_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    monkeypatch.setenv("PR_BODY", "Tier: LIGHT")
+    assert tier.main(["main"]) == 0
+    cap = capsys.readouterr()
+    assert cap.out.splitlines() == ["LIGHT"]
+    assert cap.err == ""
+
+
+def test_t4_extra_argument_exits_2(tmp_path, monkeypatch, capsys, _git_env):
+    repo = _high_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    assert tier.main(["main", "other"]) == 2
+    assert capsys.readouterr().out == ""
+
+
+# --- code-gate minors: output lines cannot be forged or split ---------------------------------
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["::error title=x::y", "evil\nLIGHT\n", "x\r::warning::cr", "a\tb", "a\x7fb"],
+)
+def test_output_is_one_safe_line_per_path(tmp_path, monkeypatch, capsys, _git_env, name):
+    repo = make_repo(tmp_path)
+    (repo / name).write_text("a")
+    commit_all(repo)
+    monkeypatch.chdir(repo)
+    assert tier.main(["main"]) == 0
+    out = capsys.readouterr().out
+    lines = out.split("\n")
+    assert lines[-1] == ""
+    lines = lines[:-1]
+    assert len(lines) == 2
+    assert lines[0] == "HIGH"
+    assert not lines[1].startswith("::")
+    assert "\r" not in out
+    assert lines[1].endswith("  (not on the LIGHT list)")
+
+
+def test_printable_keeps_surrogate_escape_and_plain_names():
+    assert tier._printable("src/a.py") == "src/a.py"
+    assert tier._printable("b\udcffc") == "b\\udcffc"
+    assert tier._printable(":x") == "\\x3ax"
+    assert tier._printable("a:b") == "a:b"
+    assert tier._printable("a\x00b\tc\nd\re\x1f\x7f") == "a\\x00b\\x09c\\x0ad\\x0de\\x1f\\x7f"
+
+
+def test_printable_pins_the_c1_range():
+    for code in ("80", "85", "9f"):
+        assert tier._printable(f"a{chr(int(code, 16))}b") == f"a\\x{code}b"
+    assert tier._printable("a\xa0b") == "a\xa0b"
+
+
+@pytest.mark.parametrize(
+    ("name", "want"),
+    [
+        (" ::error::x", " \\x3a:error\\x3a:x"),
+        ("\xa0::warning::y", "\xa0\\x3a:warning\\x3a:y"),
+        ("a::b", "a\\x3a:b"),
+        ("a:::b", "a\\x3a\\x3a:b"),
+        ("a:b", "a:b"),
+    ],
+)
+def test_printable_has_no_double_colon(name, want):
+    assert tier._printable(name) == want
+    assert "::" not in tier._printable(name)
