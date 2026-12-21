@@ -5,4 +5,4 @@ uv sync --frozen
 uv run python -V
 uv run ruff format --check .
 uv run ruff check .
-uv run pytest
+uv run pytest -rs
