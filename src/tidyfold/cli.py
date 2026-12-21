@@ -219,6 +219,11 @@ def _fail(args: argparse.Namespace, text: str, private_text: str, code: int) -> 
 
 
 def _execute(args: argparse.Namespace) -> int:
+    # A3f: lock files are per user, so a root run would not see the user's runs. Every command is
+    # refused here, before anything is read or written.
+    if os.geteuid() == 0:
+        text = "refusing to run as root; run tidyfold as your normal user"
+        return _fail(args, text, text, 2)
     command = args.tidyfold_command
     if command.mutating:
         try:

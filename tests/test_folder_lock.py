@@ -354,6 +354,11 @@ def test_moved_lock_file_still_refuses(root, tmp_path):
 
 
 def test_two_data_roots_conflict(tmp_path):
+    """Witness for residual A3f-R7: a second normal user has a lock folder of their own.
+
+    The two roots stand in for two users: neither sees the other's lock files. The folder
+    locks alone refuse the same folder, its child and its parent while nothing has moved.
+    """
     p, x, y = mk(tmp_path, "p", "p/x", "p/x/y")
     root_a, root_b = tmp_path / "root_a", tmp_path / "root_b"
     ensure_data_root(root_a)
