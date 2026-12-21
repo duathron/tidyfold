@@ -32,7 +32,12 @@ BUILTIN: dict[str, re.Pattern[str]] = {
     "sk-ant": re.compile(r"sk-ant-[A-Za-z0-9_-]{10,200}"),
 }
 
-_WHITELIST_ADDR = "noreply@anthropic.com"
+_WHITELIST_ADDRS = frozenset(
+    {
+        "noreply@anthropic.com",
+        "support@github.com",
+    }
+)
 _WHITELIST_DOMAINS = frozenset({"users.noreply.github.com", "example.invalid"})
 
 
@@ -72,7 +77,7 @@ def read_allow_email(path: Path) -> str | None:
 
 def email_ok(addr: str, header_kind: str, own: str | None) -> bool:
     low = addr.lstrip("<\"'").lower()  # wrapper left of the address is not part of it
-    if low == _WHITELIST_ADDR or low.rpartition("@")[2] in _WHITELIST_DOMAINS:
+    if low in _WHITELIST_ADDRS or low.rpartition("@")[2] in _WHITELIST_DOMAINS:
         return True
     return bool(own) and header_kind in IDENTITY_KINDS and low == own.lower()
 
