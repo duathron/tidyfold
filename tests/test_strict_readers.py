@@ -10,7 +10,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 from test_backend import Srv, fixed, spec_for
-from test_lock import held, mk, root  # noqa: F401
+from test_lock import dirfds, held, mk, record_of, root  # noqa: F401
 
 from tidyfold import backend, config, datafs, ledger, lock, view
 from tidyfold.paths import ensure_data_root
@@ -207,9 +207,10 @@ def test_view_save_depth_33(store):
 # ---- lock ------------------------------------------------------------------
 
 
-def test_lock_record_depth_33_is_unknown(root, tmp_path, held):  # noqa: F811
+def test_lock_record_depth_33_is_unknown(root, tmp_path, held, dirfds):  # noqa: F811
     p, child = mk(tmp_path, "p", "p/child")
-    content = ('{"path":' + json.dumps(str(child.resolve())) + ',"x":' + nest(33) + "}").encode()
+    extra = json.loads(nest(33))
+    content = record_of(dirfds(child), x=extra)
     assert depth_of(json.loads(content)) == 33
     held(child, content)
     with pytest.raises(lock.LockBusy) as e:
@@ -217,9 +218,10 @@ def test_lock_record_depth_33_is_unknown(root, tmp_path, held):  # noqa: F811
     assert e.value.other.startswith("unknown")
 
 
-def test_lock_record_depth_32_shows_the_path(root, tmp_path, held):  # noqa: F811
+def test_lock_record_depth_32_shows_the_path(root, tmp_path, held, dirfds):  # noqa: F811
     p, child = mk(tmp_path, "p", "p/child")
-    content = ('{"path":' + json.dumps(str(child.resolve())) + ',"x":' + nest(32) + "}").encode()
+    extra = json.loads(nest(32))
+    content = record_of(dirfds(child), x=extra)
     assert depth_of(json.loads(content)) == 32
     held(child, content)
     with pytest.raises(lock.LockBusy) as e:
