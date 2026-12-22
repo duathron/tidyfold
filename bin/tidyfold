@@ -1,0 +1,74 @@
+#!/bin/sh
+# Starts tidyfold from the source next to this file, and nothing else (M3).
+# -P keeps the current folder off the module path; PYTHONPATH is replaced, never extended.
+# The PATH of the caller is left as it is (tidyfold looks for `ollama` in it); the tools used here
+# come from the system's default PATH (`command -p`).
+
+fail() {
+    printf '%s\n' "tidyfold: $1" >&2
+    exit 2
+}
+
+# the real place of this file, also through links
+self=$0
+hops=0
+while :; do
+    case $self in
+        /*) ;;
+        *) self=./$self ;;
+    esac
+    [ -L "$self" ] || break
+    hops=$((hops + 1))
+    [ "$hops" -le 40 ] || fail "too many links to the launcher"
+    link=$(command -p readlink "$self") || fail "cannot read the link to the launcher"
+    case $link in
+        /*) self=$link ;;
+        *) self=${self%/*}/$link ;;
+    esac
+done
+bin=$(CDPATH='' cd -P "${self%/*}/" && pwd -P) || fail "cannot find the program folder"
+src=${bin%/*}/src
+# ":" separates the entries of PYTHONPATH: a part of such a path would be searched on its own
+case $src in
+    *:*) fail "the program folder must not have a colon in its path" ;;
+esac
+[ -f "$src/tidyfold/__main__.py" ] || fail "the program files are not next to the launcher"
+
+# no PYTHON* variable of the caller decides what is imported or run
+while IFS= read -r name; do
+    [ -z "$name" ] || unset "$name"
+done <<EOF
+$(command -p env | LC_ALL=C command -p sed -n 's/^\(PYTHON[A-Za-z0-9_]*\)=.*/\1/p')
+EOF
+
+# Only absolute folders are searched: a relative or empty entry would start a file from the current
+# folder. `command -v` is not used: the macOS sh gives such a file an absolute spelling.
+search() {
+    for name in python3.14 python3.13 python3.12 python3; do
+        rest=$1:
+        while [ -n "$rest" ]; do
+            dir=${rest%%:*}
+            rest=${rest#*:}
+            case $dir in
+                /*) ;;
+                *) continue ;;
+            esac
+            found=$dir/$name
+            [ -f "$found" ] && [ -x "$found" ] &&
+                "$found" -I -B -c 'import sys; sys.exit(sys.version_info < (3, 12))' \
+                    </dev/null >/dev/null 2>&1 &&
+                return 0
+        done
+    done
+    return 1
+}
+
+find_python() {
+    search "$PATH" || search /opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin
+}
+
+find_python || fail "Python 3.12 or newer is required; install it and try again"
+
+PYTHONPATH=$src
+export PYTHONPATH
+exec "$found" -P -B -m tidyfold "$@"
