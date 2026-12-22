@@ -228,6 +228,15 @@ def test_folder_refused(env, capfd):
     assert "repository or a vault" in checks["folder"]["text"]
 
 
+def test_folder_protected_by_protect_extra(env, capfd):
+    put_list(env.data)
+    (env.data / "data" / "config.json").write_text('{"protect_extra": ["targ*"]}')
+    rc, _out, checks = run(capfd, str(env.folder))
+    assert rc == 1
+    assert failed(checks) == ["folder"]
+    assert "protect_extra" in checks["folder"]["text"]
+
+
 @pytest.mark.parametrize("given", ["", "/", "{home}", "{data}", "{data}/nothing"])
 def test_folder_refusals(env, capfd, tmp_path, given):
     put_list(env.data)

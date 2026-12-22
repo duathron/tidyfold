@@ -156,6 +156,7 @@ def _folder(folder: str, root: Path | None, effective: config.Effective) -> Resu
             code_root=cli.CODE_ROOT,
             home=Path.home(),
             env=os.environ,
+            extra=effective.values["protect_extra"],
         )
     except protect.RootRefused as e:
         return False, f"{e}; choose another folder"
