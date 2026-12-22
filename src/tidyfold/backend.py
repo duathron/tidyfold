@@ -186,6 +186,22 @@ class Answer:
     p_yes: int | None
 
 
+class Unusable:
+    """The model ran, but its output is not one offered label with 0 to 100 percent.
+
+    Test with `is UNUSABLE`: it has no truth value, so it cannot pass as an answer or as None.
+    """
+
+    def __bool__(self) -> bool:
+        raise TypeError("UNUSABLE has no truth value")
+
+    def __repr__(self) -> str:
+        return "UNUSABLE"
+
+
+UNUSABLE = Unusable()
+
+
 def _line(value: object, what: str) -> str:
     if not isinstance(value, str) or not value or any(c in value for c in "\x00\n\r"):
         raise ValueError(f"{what}: must be a non-empty single-line string")
@@ -201,7 +217,8 @@ def ask(
     *,
     timeout: float = 300.0,
     runner=subprocess.run,
-) -> Answer | None:
+) -> Answer | Unusable | None:
+    """None: no answer (not started, timeout, exit code not 0). UNUSABLE: see `Unusable`."""
     if type(verified) is not Verified:
         raise TypeError("ask needs a Verified handle from verify()")
     if kind not in ("choice", "yesno"):
@@ -245,18 +262,20 @@ def ask(
         )
     except (subprocess.SubprocessError, OSError, ValueError):
         return None
-    if done.returncode != 0 or not isinstance(done.stdout, bytes):
+    if done.returncode != 0:
         return None
+    if not isinstance(done.stdout, bytes):
+        return UNUSABLE
     try:
         out = done.stdout.decode("utf-8")
     except UnicodeDecodeError:
-        return None
+        return UNUSABLE
     m = re.fullmatch(_ANSWER, out, re.ASCII)
     if m is None or int(m.group(2)) > 100:
-        return None
+        return UNUSABLE
     label, pct = m.group(1), int(m.group(2))
     offered = {"yes", "no"} if kind == "yesno" else set(choices)
     if label not in offered:
-        return None
+        return UNUSABLE
     p_yes = (pct if label == "yes" else 100 - pct) if kind == "yesno" else None
     return Answer(label, pct, p_yes)

@@ -90,9 +90,9 @@ def _fold(name: str) -> str:
 def anomalies(name: str) -> bool:
     """True iff the name has a char `safe_text` refuses or contains an imperative keyword.
 
-    The keywords are looked up in `_fold(name)`; other evasions (S-R7) are not covered.
+    `safe_text` sees the NFC form, so a decomposed umlaut is not an anomaly. The keywords are looked up in `_fold(name)`; other evasions (S-R7) are not covered.
     """
-    if not names.safe_text(name):
+    if not names.safe_text(unicodedata.normalize("NFC", name)):
         return True
     folded = _fold(name)
     return any(word in folded for word in _IMPERATIVE)

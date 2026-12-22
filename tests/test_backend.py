@@ -813,9 +813,16 @@ BAD_OUT = [
 @pytest.mark.parametrize("out, kind", BAD_OUT)
 def test_ask_parse_rejects(out, kind, capsys):
     ch = CHOICES if kind == "choice" else None
-    assert backend.ask(V, kind, Q, "t", ch, runner=Fake(out)) is None
+    assert backend.ask(V, kind, Q, "t", ch, runner=Fake(out)) is backend.UNUSABLE
     cap = capsys.readouterr()
     assert "SECRET-STDERR" not in cap.out + cap.err
+
+
+def test_unusable_has_no_truth_value():
+    with pytest.raises(TypeError):
+        bool(backend.UNUSABLE)
+    assert repr(backend.UNUSABLE) == "UNUSABLE"
+    assert not isinstance(backend.UNUSABLE, str)
 
 
 def test_ask_nonzero_rc():
@@ -880,10 +887,12 @@ def test_ask_bad_arguments(kind, choices, q, text):
 def test_ask_choice_bounds_ok():
     f = Fake(b"l0  50%\n")
     two = {"a": "x", "b": "y"}
-    assert backend.ask(V, "choice", Q, "t", two, runner=Fake(b"a  50%\n")) is not None
+    ok = backend.Answer
+    assert type(backend.ask(V, "choice", Q, "t", two, runner=Fake(b"a  50%\n"))) is ok
     many = {f"l{i}": "x" for i in range(26)}
-    assert backend.ask(V, "choice", Q, "t", many, runner=f) is not None
-    assert backend.ask(V, "choice", Q, "t", {"a" * 24: "x", "b": "y"}, runner=Fake(b"b  1%\n"))
+    assert type(backend.ask(V, "choice", Q, "t", many, runner=f)) is ok
+    last = backend.ask(V, "choice", Q, "t", {"a" * 24: "x", "b": "y"}, runner=Fake(b"b  1%\n"))
+    assert type(last) is ok
 
 
 def test_ask_secret_not_in_result_or_output(capsys):
