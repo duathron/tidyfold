@@ -79,7 +79,8 @@ def put(target, *paths):
             full.mkdir(parents=True, exist_ok=True)
         else:
             full.parent.mkdir(parents=True, exist_ok=True)
-            full.write_text("text of " + full.name)
+            # a name that is not UTF-8 (Linux) goes into the content as its bytes
+            full.write_bytes(("text of " + full.name).encode("utf-8", "surrogateescape"))
 
 
 def go(run, model=None, **kwargs):
@@ -770,10 +771,10 @@ def test_cli_entries_of_a_category_without_subcategories(root, target, cli_env, 
 def test_cli_exit_4_when_the_model_stops_answering(root, target, cli_env, capfd):
     model, _ = cli_env
     model.fail = set(range(1, 99))
-    put(target, "a.txt", "b.txt", "c.txt", "d.txt")
+    put(target, *(f"d{i:02}.txt" for i in range(12)))
     run = make(root, target)
     rc, out, _ = command(capfd, "plan", run.id)
-    assert (rc, out["stopped"], out["left"]) == (4, plan._STOPPED, 1)
+    assert (rc, out["stopped"], out["left"]) == (4, plan._TOO_MANY, 2)
 
 
 @pytest.mark.parametrize("problem", sorted(plan._MODEL))
@@ -786,6 +787,12 @@ def test_cli_backend_problem_writes_nothing(root, target, cli_env, capfd, proble
     assert (rc, out, model.calls) == (2, None, [])
     assert err == f"tidyfold: {plan._MODEL[problem]}\n"
     assert not (root / run.rel / "private" / "rows.jsonl").exists()
+
+
+def test_cli_says_how_to_get_the_program(root, target, cli_env, capfd):
+    cli_env[1]["problems"] = ["no_program"]
+    run = make(root, target)
+    assert "install Ollama or put it on PATH" in command(capfd, "plan", run.id)[2]
 
 
 def test_cli_one_planner_at_a_time(root, target, cli_env, capfd):
@@ -803,3 +810,121 @@ def test_cli_limit_must_be_positive(root, target, cli_env, capfd):
     for bad in ("0", "-1", "x"):
         with pytest.raises(SystemExit):
             cli.main(["plan", run.id, "--limit", bad])
+
+
+# -- gate round 2 ------------------------------------------------------------------------------
+
+
+def age(path):
+    os.utime(path, (1_000_000, 1_000_000))
+
+
+@pytest.mark.parametrize("op", ["move", "undo_move"])
+def test_a_moved_entry_is_not_young_because_of_our_rename(root, target, op):
+    put(target, "moved.txt", "other.txt")
+    run = make(root, target, young_seconds=120)
+    for name in ("moved.txt", "other.txt"):
+        age(target / name)  # ctime is now, mtime is old
+    assert listed(run).skipped == {"too_young": 2}  # null control: never moved, as before
+    st = os.lstat(target / "moved.txt")
+    moved(run, "moved.txt", "moved.txt", op=op, st=st)
+    found = listed(run)
+    assert [i.src for i in found.items] == ["moved.txt"]
+    assert found.left == {"other.txt": "too_young"}
+    (target / "moved.txt").write_text("written again")
+    assert listed(run).skipped == {"too_young": 2}
+
+
+def test_answers_without_an_entry_are_counted(root, target):
+    put(target, "a.txt", "b.txt")
+    run = make(root, target)
+    go(run)
+    answer(run, target, "a.txt", "skip")
+    answer(run, target, "b.txt", "skip")
+    assert go(run)["answers_unmatched"] == 0  # null control
+    (target / "new").write_text("saved the way editors do")
+    os.replace(target / "new", target / "a.txt")
+    assert go(run)["answers_unmatched"] == 1
+
+
+class Deaf(Model):
+    """No answer for a name that starts with "a"."""
+
+    def __call__(self, kind, question, text, choices=None):
+        if "Dateiname: a" in text:
+            return None
+        return super().__call__(kind, question, text, choices)
+
+
+def test_entries_without_an_answer_do_not_block_the_others(root, target):
+    put(target, "a1.txt", "a2.txt", "a3.txt", "b.txt", "c.txt")
+    run = make(root, target)
+    out = go(run, Deaf(), alive=lambda: True)
+    assert set(by_src(run)) == {"b.txt", "c.txt"}
+    assert (out["unanswered"], out["stopped"], out["left"]) == (3, None, 0)
+
+
+def test_untried_entries_come_first_in_the_next_call(root, target):
+    put(target, "a1.txt", "a2.txt", "a3.txt", "b.txt", "c.txt")
+    run = make(root, target)
+    first = go(run, Deaf())  # the server check fails: stop after three
+    assert (first["stopped"], first["left"], by_src(run)) == (plan._STOPPED, 2, {})
+    second = go(run, Deaf())
+    assert set(by_src(run)) == {"b.txt", "c.txt"} and second["left"] == 0
+
+
+def test_at_most_ten_unanswered_in_one_call(root, target):
+    put(target, *(f"a{i:02}.txt" for i in range(12)), "b.txt")
+    run = make(root, target)
+    out = go(run, Deaf(), alive=lambda: True)
+    assert (out["unanswered"], out["stopped"], out["left"]) == (10, plan._TOO_MANY, 3)
+    out = go(run, Deaf(), alive=lambda: True)
+    assert set(by_src(run)) == {"b.txt"}
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_a_protected_file_is_judged_by_its_name_only(root, target, protected):
+    (target / "tagebuch.txt").write_text("GEHEIMER-INHALT")
+    extra = ["*tagebuch*"] if protected else []
+    model = Model(pct=10)
+    go(make(root, target, protect_extra=extra), model)
+    seen = " ".join(text for _, text in model.calls)
+    assert "tagebuch.txt" in seen and ("GEHEIMER-INHALT" in seen) is not protected
+
+
+def test_two_files_swapped_and_swapped_back_are_planned_again(root, target):
+    (target / "a.bin").write_text("1")
+    (target / "b.bin").write_text("22")
+    run = make(root, target)
+
+    def swap():
+        os.rename(target / "a.bin", target / "tmp")
+        os.rename(target / "b.bin", target / "a.bin")
+        os.rename(target / "tmp", target / "b.bin")
+
+    go(run)
+    swap()
+    go(run)
+    swap()
+    assert go(run)["planned"] == 2
+    again = go(run)
+    assert (again["planned"], again["already_planned"]) == (0, 2)
+
+
+def test_a_folder_named_like_a_category_inside_an_opened_folder_is_an_entry(root, target):
+    put(target, f"ordner/{CATS[0]['name']}/x.txt")
+    run = make(root, target)
+    answer(run, target, "ordner", "open")
+    assert [i.src for i in listed(run).items] == [f"ordner/{CATS[0]['name']}"]
+
+
+def test_a_failure_at_the_target_level_is_not_swallowed(root, target, monkeypatch):
+    put(target, "a.txt")
+    run = make(root, target)
+
+    def refused(*args):
+        raise folders.FolderRefused
+
+    monkeypatch.setattr(plan, "entries", refused)
+    with pytest.raises(folders.FolderRefused):
+        go(run)

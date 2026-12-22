@@ -85,7 +85,7 @@ def test_dialog_yes_approves_the_movable_rows(world, monkeypatch):
 def test_only_true_approves(world, monkeypatch, answer):
     Clicked(monkeypatch, answer)
     assert approve_run(world, rc=5)["approved"] is False
-    assert approved(world) == [] and not world.private("approval.json").exists()
+    assert approved(world) == [] and record(world)["method"] == "cleared"
 
 
 def test_list_changed_while_the_dialog_was_open(world, monkeypatch):
@@ -213,7 +213,7 @@ def test_macos_refuses_the_hash(world, monkeypatch):
 
 def test_hash_changes_with_every_field_of_the_digest(world):
     """The field list comes from the dataclass: a new field needs a decision here."""
-    other = {"level", "n", "folder", "pct", "sure", "reason"}
+    other = {"level", "n", "folder", "pct", "sure", "reason", "problem"}
     every = {f.name for f in fields(plan.Row)}
     assert every == set(approve.DIGEST_FIELDS) | other
     assert not set(approve.DIGEST_FIELDS) & other
@@ -284,7 +284,7 @@ def test_long_list_and_odd_names_in_the_message(world):
     row = world.rows()["a.txt"]
     rows = [replace(row, dst=f"K{i:02}") for i in range(17)]
     text = approve.message(world.run, rows, "ab" * 32)
-    assert "1  to  K14" in text and "K15" not in text and "and 2 more" in text
+    assert all(f"K{i:02} (1)" in text for i in range(17)) and "more" not in text
     text = approve.message(world.run, [replace(row, dst="a\nb\u202ec")], "ab" * 32)
     assert "1  to  a?b?c" in text
 
@@ -320,3 +320,67 @@ def test_the_real_script_compiles(tmp_path):
         check=False,
     )
     assert done.returncode == 0, done.stderr
+
+
+# -- gate round 2 ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("refusal", ["cancel", "nothing", "hash-on-macos", "unread-edits"])
+def test_a_refusal_takes_an_earlier_yes_back(world, monkeypatch, refusal):
+    Clicked(monkeypatch)
+    approve_run(world)
+    assert approved(world) == MOVABLE  # null control
+    held = world.private("approval.json").read_bytes()
+    if refusal == "cancel":
+        Clicked(monkeypatch, answer=False)
+        approve_run(world, rc=5)
+    elif refusal == "unread-edits":
+        world.review()
+        path = world.private()
+        path.write_text(path.read_text().replace('"to": "', '"to": "x', 1))
+        approve_run(world, rc=2)
+    elif refusal == "hash-on-macos":
+        approve_run(world, "--hash", "x", rc=2)
+    else:
+        for row in review.ready_rows(review.check(world.run)):
+            world.answer("--row", str(row.n), "--skip")
+        world.private("approval.json").write_bytes(held)
+        approve_run(world, rc=2)
+    assert record(world)["digests"] == []
+
+
+def test_the_yes_is_gone_before_the_dialog_shows(world, monkeypatch):
+    Clicked(monkeypatch)
+    approve_run(world)
+    seen = []
+    path = world.private("approval.json")  # read raw: json may not be parsed below approve
+    Clicked(monkeypatch, meanwhile=lambda: seen.append(b'"digests": []' in path.read_bytes()))
+    approve_run(world)
+    assert seen == [True]
+
+
+@pytest.mark.parametrize("count", [15, 16, 60])
+def test_the_message_names_every_destination(world, count):
+    row = world.rows()["a.txt"]
+    rows = [replace(row, dst=f"K{i:02}") for i in range(count)]
+    text = approve.message(world.run, [*rows, rows[0]], "ab" * 32)
+    one_per_line = count <= 15
+    assert ("2  to  K00" in text) is one_per_line and ("K00 (2)" in text) is not one_per_line
+    for i in range(1, count):
+        assert (f"1  to  K{i:02}" if one_per_line else f"K{i:02} (1)") in text
+    assert max(len(line) for line in text.split("\n")) <= 40
+
+
+@pytest.mark.parametrize("names_", ["many", "long"])
+def test_a_message_too_long_for_a_screen_is_refused(world, monkeypatch, names_):
+    row = world.rows()["a.txt"]
+    if names_ == "many":
+        rows = [replace(row, dst=f"Kategorie {i:03}") for i in range(200)]
+    else:
+        rows = [replace(row, dst=f"{i:02}" + "x" * 200) for i in range(12)]
+    clicked = Clicked(monkeypatch)
+    approve_run(world)
+    monkeypatch.setattr(review, "ready_rows", lambda checked: rows)
+    err = approve_run(world, rc=2)
+    assert "approve in smaller parts by skipping rows" in err
+    assert len(clicked.texts) == 1 and record(world)["digests"] == []

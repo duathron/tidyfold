@@ -90,6 +90,7 @@ def _batch() -> tuple[str, ...]:
 BATCH = _batch()
 
 RUN_TOKEN = "{run}"
+HASH_TOKEN = "{hash}"
 
 # The test driver: the child starts the CLI through this code. The model and the approval dialog
 # are replaced here, in the child's memory; the product reads no switch for that. argv[1:3] name
@@ -122,6 +123,7 @@ def model_runner(argv, **kwargs):
 
 
 backend._get = probe
+backend.find_program = lambda: "/usr/bin/ollama"
 backend.ask.__kwdefaults__["runner"] = model_runner
 
 # `approve.dialog` is looked up at call time; it answers "approved".
@@ -430,10 +432,10 @@ WITNESS_LIMITS = (
 )
 
 
-def _run_id(out: str) -> str | None:
-    """The `id` that a `start` step printed."""
+def _printed(out: str, key: str) -> str | None:
+    """The string field `key` of what a step printed."""
     try:
-        value = json.loads(out)["id"]
+        value = json.loads(out)[key]
     except (ValueError, KeyError, TypeError):
         return None
     return value if isinstance(value, str) else None
@@ -453,7 +455,7 @@ def leak_violations(
     `fixture` is a template folder; `data` and `home` are scratch parents under which each
     command gets its own fresh data dir and work folder (HOME, TMPDIR, cwd, target; all scanned).
     A sample may run other commands first; `{run}` in an argv stands for the `id` printed by the
-    latest `start` step of the same sample.
+    latest `start` step of the same sample, `{hash}` for the `hash` that the latest step printed.
 
     Limits (a witness samples; it cannot prove absence):
     - only the stdout and stderr of the samples are checked, plus the files that exist after them in the command's data folder and in the folder that holds its HOME, TMPDIR, working directory and target
@@ -493,13 +495,18 @@ def leak_violations(
             PYTHONDONTWRITEBYTECODE="1",
         )
         output = ""
-        run_id = None
+        run_id = listed = None
         for argv in argvs:
             if any(RUN_TOKEN in a for a in argv):
                 if run_id is None:
                     violations.append(f"sample-failed: {command.name} ({mode}) no run id")
                     break
                 argv = [a.replace(RUN_TOKEN, run_id) for a in argv]
+            if any(HASH_TOKEN in a for a in argv):
+                if listed is None:
+                    violations.append(f"sample-failed: {command.name} ({mode}) no hash")
+                    break
+                argv = [a.replace(HASH_TOKEN, listed) for a in argv]
             marker = uuid4().hex
             env = {**base_env, MARKER_VAR: marker}
             full = [sys.executable, "-c", BOOT, str(package_dir or ""), package_name or ""]
@@ -507,7 +514,8 @@ def leak_violations(
             rc, out, err = run_group(full, env=env, cwd=dirs["cwd"])
             output += out + "\n" + err + "\n"
             if argv[0] == "start":
-                run_id = _run_id(out)
+                run_id = _printed(out, "id")
+            listed = _printed(out, "hash") or listed
             if rc != 0:
                 violations.append(f"sample-failed: {command.name} ({mode}) rc={rc}")
             if _lingering(marker):
