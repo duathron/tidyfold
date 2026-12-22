@@ -531,6 +531,14 @@ def test_start(target, capfd, flags):
     assert made.private is bool(flags)
 
 
+def test_start_takes_dot_for_the_current_folder(target, monkeypatch, capfd):
+    monkeypatch.chdir(target)
+    capfd.readouterr()
+    assert cli.main(["start", "."]) == 0
+    made = run.load(data_root(), json.loads(capfd.readouterr().out)["id"])
+    assert made.target == os.path.realpath(target)
+
+
 @pytest.mark.parametrize(
     ("argv", "text"),
     [
@@ -567,3 +575,18 @@ def test_start_with_an_unusable_data_folder(target, capfd, monkeypatch):
 def test_start_is_not_mutating():
     command = next(c for c in cli.iter_commands() if c.name == "start")
     assert command.mutating is False
+
+
+def test_protect_extra_refuses_start_and_load_of_that_folder_but_not_undo(target, capfd):
+    code, out, _err = start(capfd, "start", str(target))
+    assert code == 0
+    code2, _out, err = start(
+        capfd, "start", str(target), "--set", f'protect_extra=["{target.name}"]'
+    )
+    assert code2 == 2 and "protected by protect_extra" in err
+    config_file = data_root() / "data" / "config.json"
+    config_file.write_text(json.dumps({"protect_extra": [target.name]}))
+    with pytest.raises(protect.RootRefused) as e:
+        run.load(data_root(), out["id"])
+    assert e.value.code == "protected_pattern"
+    assert run.load_for_undo(data_root(), out["id"]).target == os.path.realpath(target)

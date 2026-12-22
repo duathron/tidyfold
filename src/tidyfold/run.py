@@ -208,11 +208,12 @@ def load(root: Path, run_id: str) -> Run:
     overrides = _read_object(root, bare.rel / "private" / "overrides.json")
     effective = config.load(root, overrides)
     real, key = protect.root_ok(
-        Path(bare.target),
+        bare.target,
         data_root=root,
         code_root=cli.CODE_ROOT,
         home=Path.home(),
         env=os.environ,
+        extra=effective.values["protect_extra"],
     )
     if key != bare.key:
         raise RunError("the target folder of the run was replaced by another one")
@@ -347,12 +348,14 @@ def _start(args: argparse.Namespace) -> int:
     overrides = _overrides(args.set)
     if not all(_printable(v) for v in overrides.values()):
         raise RunError("--set values must not hold invisible or control characters")
+    effective = config.load(root, overrides)
     real, key = protect.root_ok(
-        Path(args.folder),
+        args.folder,
         data_root=root,
         code_root=cli.CODE_ROOT,
         home=Path.home(),
         env=os.environ,
+        extra=effective.values["protect_extra"],
     )
     run = create(root, real, key, overrides=overrides, private=args.private_names)
     cli.emit(
