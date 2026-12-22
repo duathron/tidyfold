@@ -384,3 +384,21 @@ def test_a_message_too_long_for_a_screen_is_refused(world, monkeypatch, names_):
     err = approve_run(world, rc=2)
     assert "approve in smaller parts by skipping rows" in err
     assert len(clicked.texts) == 1 and record(world)["digests"] == []
+
+
+def test_a_skip_saved_while_the_dialog_is_open_is_not_approved(world, monkeypatch):
+    world.review()
+    path = world.private()
+
+    def skip():
+        text = path.read_bytes()
+        path.write_bytes(text.replace(b'"to": "', b'"to": "x', 1))
+
+    Clicked(monkeypatch, meanwhile=skip)
+    assert "--from-file" in approve_run(world, rc=2)
+    assert approved(world) == []
+
+
+def test_the_sample_outside_macos_is_the_real_call(monkeypatch, tmp_path):
+    platform(monkeypatch, "linux")
+    assert approve._sample(tmp_path)[-1] == ["approve", "{run}", "--hash", "{hash}"]
