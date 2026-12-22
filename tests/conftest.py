@@ -16,7 +16,13 @@ _STATE: dict[str, object] = {}
 def watched_dirs() -> list[Path]:
     repo = Path(os.environ.get("TIDYFOLD_TEST_REPO_ROOT") or Path(__file__).resolve().parents[1])
     home = Path(os.environ.get("TIDYFOLD_TEST_REAL_HOME") or pwd.getpwuid(os.getuid()).pw_dir)
-    return [repo / "data", repo / "runs", home / "tidyfold-data"]
+    return [
+        repo / "data",
+        repo / "runs",
+        home / "tidyfold-data",
+        home / "Library" / "Application Support" / "tidyfold",
+        home / ".local" / "state" / "tidyfold",
+    ]
 
 
 Entry = tuple[str, int, int, str | None]
@@ -71,6 +77,28 @@ def _isolate(tmp_path, monkeypatch):
     data.mkdir()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("TIDYFOLD_DATA_DIR", str(data))
+
+
+@pytest.fixture(autouse=True)
+def _lock_home(request, tmp_path, monkeypatch, _isolate):
+    """`lock._home` is the one reader of the user database: it answers with the per-test HOME.
+
+    Opt-out: marker `real_home` (the test fakes `pwd.getpwuid` itself).
+    """
+    if request.node.get_closest_marker("real_home") is not None:
+        return
+    from tidyfold import lock
+
+    home = str(tmp_path / "home")
+    monkeypatch.setattr(lock, "_home", lambda: home)
+
+
+@pytest.fixture
+def file_layer_only(monkeypatch):
+    """Runs the lock-file layer alone, so folder locks cannot refuse first."""
+    from tidyfold import lock
+
+    monkeypatch.setattr(lock, "_hold_folders", lambda real, key: [])
 
 
 @pytest.fixture(autouse=True, scope="session")

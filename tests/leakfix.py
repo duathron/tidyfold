@@ -89,11 +89,12 @@ def _batch() -> tuple[str, ...]:
 BATCH = _batch()
 
 BOOT = (
-    "import sys, importlib\n"
+    "import sys, os, importlib\n"
     "if sys.argv[1]:\n"
     "    sys.path.insert(0, sys.argv[1])\n"
     "pkg = importlib.import_module(sys.argv[2]) if sys.argv[2] else None\n"
-    "from tidyfold import cli\n"
+    "from tidyfold import cli, lock\n"
+    "lock._home = lambda: os.environ['HOME']\n"
     "cli.run(sys.argv[3:], pkg)\n"
 )
 
