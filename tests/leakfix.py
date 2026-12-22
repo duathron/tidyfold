@@ -2,6 +2,7 @@
 
 import contextlib
 import importlib
+import json
 import os
 import re
 import shutil
@@ -88,15 +89,62 @@ def _batch() -> tuple[str, ...]:
 
 BATCH = _batch()
 
-BOOT = (
-    "import sys, os, importlib\n"
-    "if sys.argv[1]:\n"
-    "    sys.path.insert(0, sys.argv[1])\n"
-    "pkg = importlib.import_module(sys.argv[2]) if sys.argv[2] else None\n"
-    "from tidyfold import cli, lock\n"
-    "lock._home = lambda: os.environ['HOME']\n"
-    "cli.run(sys.argv[3:], pkg)\n"
-)
+RUN_TOKEN = "{run}"
+
+# The test driver: the child starts the CLI through this code. The model and the approval dialog
+# are replaced here, in the child's memory; the product reads no switch for that. argv[1:3] name
+# the fake package (empty for the real one), the rest goes to the CLI.
+BOOT = r"""
+import importlib, importlib.util, os, subprocess, sys, tempfile
+
+if sys.argv[1]:
+    sys.path.insert(0, sys.argv[1])
+pkg = importlib.import_module(sys.argv[2]) if sys.argv[2] else None
+from tidyfold import backend, cli, lock
+
+lock._home = lambda: os.environ["HOME"]
+# the work folder counts as the user's temp folder, so the target in it may be sorted (macOS
+# refuses system folders, and pytest's folders lie in one)
+tempfile.tempdir = os.path.dirname(os.environ["HOME"])
+
+
+def probe(spec, path, timeout):
+    if path == "/api/version":
+        return ("ok", {"version": "99.0.0"})
+    model = {"name": spec.model, "size": 1, "capabilities": ["decision"]}
+    return ("ok", {"models": [model]})
+
+
+def model_runner(argv, **kwargs):
+    labels = [a.split("=")[1] for a in argv if a.startswith("--choice=")]
+    out = (labels[0] if labels else "yes") + " 90%\n"
+    return subprocess.CompletedProcess(argv, 0, stdout=out.encode("ascii"))
+
+
+backend._get = probe
+backend.ask.__kwdefaults__["runner"] = model_runner
+
+# `approve.dialog` is looked up at call time; it answers "approved".
+if importlib.util.find_spec("tidyfold.approve"):
+    approve = importlib.import_module("tidyfold.approve")
+    if not callable(getattr(approve, "dialog", None)):
+        raise SystemExit("test driver: approve.dialog is missing")
+    approve.dialog = lambda *args, **kwargs: True
+
+# whatever the product does, no real model and no real dialog is started
+real_popen = subprocess.Popen.__init__
+
+
+def guarded_popen(self, args, *rest, **kwargs):
+    first = args if isinstance(args, (str, bytes, os.PathLike)) else args[0]
+    if os.path.basename(os.fsdecode(first)) in ("ollama", "osascript"):
+        raise RuntimeError("test driver: the real program must not be started")
+    real_popen(self, args, *rest, **kwargs)
+
+
+subprocess.Popen.__init__ = guarded_popen
+cli.run(sys.argv[3:], pkg)
+"""
 
 
 def _pdf(text: str) -> bytes:
@@ -344,9 +392,12 @@ def _shape_problems(command, argvs) -> list[str]:
     if not argvs:
         return ["sample is empty"]
     problems = []
-    if any(not a or a[0] != command.name for a in argvs):
-        problems.append("argv must start with the command name")
-    if command.mutating and not any("--confirm" in a for a in argvs):
+    if any(not a for a in argvs):
+        problems.append("argv is empty")
+    own = [a for a in argvs if a and a[0] == command.name]
+    if not own:
+        problems.append("sample must run the command itself")
+    if command.mutating and not any("--confirm" in a for a in own):
         problems.append("mutating command needs one argv with --confirm")
     return problems
 
@@ -375,7 +426,17 @@ WITNESS_LIMITS = (
         "process arguments, exit codes, extended attributes, system services and processes "
         "that hide the marker or do not show it yet (while starting a program) are not checked"
     ),
+    "the model and the approval dialog are stand-ins: what the real ones get or show is not checked",
 )
+
+
+def _run_id(out: str) -> str | None:
+    """The `id` that a `start` step printed."""
+    try:
+        value = json.loads(out)["id"]
+    except (ValueError, KeyError, TypeError):
+        return None
+    return value if isinstance(value, str) else None
 
 
 def leak_violations(
@@ -391,6 +452,8 @@ def leak_violations(
 
     `fixture` is a template folder; `data` and `home` are scratch parents under which each
     command gets its own fresh data dir and work folder (HOME, TMPDIR, cwd, target; all scanned).
+    A sample may run other commands first; `{run}` in an argv stands for the `id` printed by the
+    latest `start` step of the same sample.
 
     Limits (a witness samples; it cannot prove absence):
     - only the stdout and stderr of the samples are checked, plus the files that exist after them in the command's data folder and in the folder that holds its HOME, TMPDIR, working directory and target
@@ -400,6 +463,7 @@ def leak_violations(
     - as many target files with the content of an original as there were originals with it are not checked for names or content
     - other encodings than utf-8, utf-16 and hex, compressed data, and split, wrapped, cut or altered tokens are not found
     - process arguments, exit codes, extended attributes, system services and processes that hide the marker or do not show it yet (while starting a program) are not checked
+    - the model and the approval dialog are stand-ins: what the real ones get or show is not checked
     anything else is not checked
     """
     package = _import_package(package_dir, package_name)
@@ -429,13 +493,21 @@ def leak_violations(
             PYTHONDONTWRITEBYTECODE="1",
         )
         output = ""
+        run_id = None
         for argv in argvs:
+            if any(RUN_TOKEN in a for a in argv):
+                if run_id is None:
+                    violations.append(f"sample-failed: {command.name} ({mode}) no run id")
+                    break
+                argv = [a.replace(RUN_TOKEN, run_id) for a in argv]
             marker = uuid4().hex
             env = {**base_env, MARKER_VAR: marker}
             full = [sys.executable, "-c", BOOT, str(package_dir or ""), package_name or ""]
             full += (["--private-names"] if private else []) + argv
             rc, out, err = run_group(full, env=env, cwd=dirs["cwd"])
             output += out + "\n" + err + "\n"
+            if argv[0] == "start":
+                run_id = _run_id(out)
             if rc != 0:
                 violations.append(f"sample-failed: {command.name} ({mode}) rc={rc}")
             if _lingering(marker):

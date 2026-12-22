@@ -65,7 +65,7 @@ class Registry:
         parser = self._sub.add_parser(name, help=help)
         parser.set_defaults(tidyfold_command=command)
         if mutating:
-            parser.add_argument("target", type=Path, help="folder to change")
+            parser.add_argument("target", help="folder to change")
             parser.add_argument(
                 "--confirm",
                 action="store_true",
@@ -179,6 +179,19 @@ def _wall_off_stderr() -> None:
     os.set_inheritable(2, True)
 
 
+def _occupy_standard_fds() -> None:
+    """A closed fd 0 or 1 would go to the next file opened, and `emit` would write JSON into it.
+
+    Read-only, so a write to it fails as it did while closed. fd 2 is `_wall_off_stderr`'s.
+    """
+    for fd in (0, 1):
+        try:
+            os.fstat(fd)
+        except OSError:
+            os.open(os.devnull, os.O_RDONLY)  # takes the lowest free fd, which is `fd`
+            os.set_inheritable(fd, True)
+
+
 def _stderr(text: str) -> None:
     """The only writer the error handler uses."""
     if _real_err is None:
@@ -218,18 +231,34 @@ def _fail(args: argparse.Namespace, text: str, private_text: str, code: int) -> 
     return code
 
 
+def _lock_failure(args: argparse.Namespace, e: Exception) -> int:
+    """The one mapping of the errors of `lock`, wherever they are raised."""
+    if isinstance(e, lock.LockBusy):
+        text = f"folder is in use by another run: {e.other}"
+        return _fail(args, text, "folder is in use by another run", 3)
+    private_text = "lock error" if isinstance(e, lock.LockError) else "target folder unusable"
+    return _fail(args, str(e), private_text, 2)
+
+
 def _execute(args: argparse.Namespace) -> int:
     # A3f: lock files are per user, so a root run would not see the user's runs. Every command is
     # refused here, before anything is read or written.
     if os.geteuid() == 0:
         text = "refusing to run as root; run tidyfold as your normal user"
         return _fail(args, text, text, 2)
+    try:
+        return _dispatch(args)
+    except (lock.LockBusy, lock.LockError, lock.BadTarget) as e:
+        return _lock_failure(args, e)
+
+
+def _dispatch(args: argparse.Namespace) -> int:
     command = args.tidyfold_command
     if command.mutating:
-        try:
-            real, _key = lock.resolve(args.target)
-        except lock.BadTarget as e:
-            return _fail(args, str(e), "target folder unusable", 2)
+        if str(args.target) == "":  # before Path("") turns it into the current folder
+            text = "no target folder given"
+            return _fail(args, text, text, 2)
+        real, _key = lock.resolve(Path(args.target))
         args.target = Path(real)
     root = None
     if command.mutating and args.confirm:
@@ -238,13 +267,7 @@ def _execute(args: argparse.Namespace) -> int:
         except paths.UnsafeDataRoot as e:
             return _fail(args, f"data directory unusable: {e}", "data directory unusable", 2)
     with contextlib.ExitStack() as stack:
-        try:
-            args.lock = stack.enter_context(mutating(command, args, root))
-        except lock.LockBusy as e:
-            text = f"folder is in use by another run: {e.other}"
-            return _fail(args, text, "folder is in use by another run", 3)
-        except lock.LockError as e:
-            return _fail(args, str(e), "lock error", 2)
+        args.lock = stack.enter_context(mutating(command, args, root))
         return args.func(args)
 
 
@@ -292,6 +315,7 @@ def main(argv: list[str] | None = None, package: ModuleType | None = None) -> in
 
 def run(argv: list[str] | None = None, package: ModuleType | None = None) -> NoReturn:
     """Process entry point: stderr belongs to the fixed texts until the interpreter exits."""
+    _occupy_standard_fds()
     _wall_off_stderr()
     sys.unraisablehook = _unraisable
     threading.excepthook = _thread_hook
