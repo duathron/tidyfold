@@ -245,7 +245,7 @@ def test_t3_claim_against_high(tmp_path, monkeypatch, capsys, _git_env, body, co
     cap = capsys.readouterr()
     assert cap.out.splitlines()[0] == "HIGH"
     if code == 3:
-        assert "declared Tier: LIGHT but the changed files are HIGH" in cap.err
+        assert cap.err == "declared Tier: LIGHT but the changed files are HIGH\n"
     else:
         assert cap.err == ""
 
