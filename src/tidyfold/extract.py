@@ -4,7 +4,15 @@
 and writes nothing. The file is checked by lstat and again on the open fd (regular, the same
 entry, not a cloud placeholder). Every read has a deadline: plain and office files are read in a
 thread that is given up, PDFs by `pdftotext` in its own process group, which gets the open fd
-(never a path or a name) and, on macOS, a sandbox without network and file writes.
+(never a path or a name).
+
+`pdftotext` parses hostile bytes, so assume it can be taken over. On macOS its sandbox denies
+everything but running itself and reading "/", Homebrew's Cellar and opt, and its input.
+Elsewhere there is no sandbox.
+
+Limits on the child: CPU time everywhere; memory on Linux only (macOS refuses RLIMIT_AS, DATA
+and RSS with EINVAL). The CPU limit is what bounds a child left behind when tidyfold itself is
+killed. It does not bound one that sleeps, and macOS lets a child that ignores SIGXCPU run on.
 """
 
 import codecs
@@ -17,6 +25,7 @@ import select
 import signal
 import stat
 import subprocess
+import sys
 import threading
 import time
 import unicodedata
@@ -69,6 +78,10 @@ _PART_MAX = 8 * 1024**2  # declared uncompressed size of that part
 _PACKED_MAX = 1024**2  # compressed size of that part
 _ZIP_BUDGET = 4 * 1024**2  # all bytes zipfile may read, its directory included
 _PDF_BYTES = 64 * 1024  # output of pdftotext
+_CPU_SECONDS = 20  # RLIMIT_CPU of pdftotext
+_MEMORY_KB = 1024**2  # its RLIMIT_AS (Linux)
+# set by a shell that then becomes the child: no preexec_fn, which is unsafe with threads
+_LIMITS = 'ulimit -t "$1" || exit 1; [ -z "$2" ] || ulimit -v "$2" || exit 1; shift 2; exec "$@"'
 
 _PDFTOTEXT = (
     "/opt/homebrew/bin/pdftotext",
@@ -77,8 +90,12 @@ _PDFTOTEXT = (
 )
 _SANDBOX = "/usr/bin/sandbox-exec"
 _PROFILE = (
-    "(version 1)(allow default)(deny network*)(deny file-write*)"
-    '(allow file-write* (literal "/dev/null"))'
+    "(version 1)(deny default)"
+    '(allow process-exec (literal (param "TOOL")))'
+    # "/" for the loader; /dev/fd/0 is the file to read, already open
+    '(allow file-read* (literal "/") (literal "/dev/fd/0")'
+    ' (subpath "/opt/homebrew/Cellar") (subpath "/opt/homebrew/opt")'
+    ' (subpath "/usr/local/Cellar") (subpath "/usr/local/opt"))'
 )
 
 # No pattern may rescan: `[^<>]` stops at the next tag, `|\Z` consumes an unclosed block.
@@ -252,11 +269,13 @@ def _pdf(fd: int, deadline: float) -> str | None:
     tool = next((p for p in _PDFTOTEXT if os.access(p, os.X_OK)), None)
     if tool is None:
         return None
+    tool = os.path.realpath(tool)  # the sandbox sees the real path
     argv = [tool, "-q", "-l", "1", "-enc", "UTF-8", "--", "/dev/fd/0", "-"]
     if os.path.exists(_SANDBOX):  # present but failing to apply gives no output, so None
-        argv = [_SANDBOX, "-p", _PROFILE, *argv]
+        argv = [_SANDBOX, "-D", f"TOOL={tool}", "-p", _PROFILE, *argv]
+    memory = str(_MEMORY_KB) if sys.platform == "linux" else ""
     proc = subprocess.Popen(
-        argv,
+        ["/bin/sh", "-c", _LIMITS, "sh", str(_CPU_SECONDS), memory, *argv],
         stdin=fd,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
