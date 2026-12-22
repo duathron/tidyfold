@@ -10,7 +10,6 @@ file system.
 import argparse
 import hashlib
 import json
-import os
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
@@ -19,7 +18,7 @@ from typing import ClassVar
 from tidyfold import cli, config, datafs, names, paths, strictjson, view
 
 _REL = PurePosixPath("data/categories.json")
-_EXAMPLES = Path(__file__).resolve().parent / "examples"
+_EXAMPLES = Path(__file__).resolve().parent  # categories_<lang>.json
 _TOP_CATCH_ALL = "_Unklar"
 _SUB_CATCH_ALL = "Sonstiges"
 _RESERVED = frozenset(names.key(n) for n in (_TOP_CATCH_ALL, _SUB_CATCH_ALL))
@@ -164,9 +163,11 @@ def valid_target(
 
 def _init(root: Path, lang: str) -> None:
     """Copy the shipped example list; an existing file of any kind stays as it is."""
-    if os.path.lexists(root / _REL):
-        raise TaxonomyError("categories.json already exists; it is not overwritten")
-    datafs.atomic_write(root, _REL, (_EXAMPLES / f"{lang}.json").read_bytes())
+    data = (_EXAMPLES / f"categories_{lang}.json").read_bytes()
+    try:
+        datafs.create_new(root, _REL, data)
+    except FileExistsError:
+        raise TaxonomyError("categories.json already exists; it is not overwritten") from None
 
 
 def _run(args: argparse.Namespace) -> int:

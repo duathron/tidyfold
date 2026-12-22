@@ -93,6 +93,33 @@ def atomic_write(root: Path, rel: PurePosixPath, data: bytes) -> Written:
     return Written(path, (tst.st_dev, tst.st_ino))
 
 
+def create_new(root: Path, rel: PurePosixPath, data: bytes) -> Written:
+    """Like `atomic_write`, but never replaces: FileExistsError if anything has the name.
+
+    The last step is `os.link`, which refuses an existing name (a dangling link too).
+    """
+    parent, path = _checked(root, rel)
+    fd, tmp = tempfile.mkstemp(dir=parent)
+    try:
+        try:
+            with os.fdopen(fd, "wb", closefd=False) as f:
+                f.write(data)
+                f.flush()
+            durable_fsync(fd)
+            tst = os.fstat(fd)
+        finally:
+            os.close(fd)
+        os.link(tmp, path)
+    finally:
+        os.unlink(tmp)
+    dfd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        durable_fsync(dfd)
+    finally:
+        os.close(dfd)
+    return Written(path, (tst.st_dev, tst.st_ino))
+
+
 def move_aside(root: Path, rel: PurePosixPath, suffix: str) -> Path:
     _parent, path = _checked(root, rel)
     try:
