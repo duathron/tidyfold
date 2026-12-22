@@ -29,8 +29,10 @@ tidyfold categories --init en
 ```
 
 3. Show the names and descriptions and ask what to change. The list is `data/categories.json` in
-   the tidyfold data folder. Edit it only as the user decides, then run `tidyfold categories`
-   again to check it.
+   the tidyfold data folder: the folder in `TIDYFOLD_DATA_DIR` if that is set; else
+   `~/tidyfold-data` for an installed plugin (the program lies below `.claude/plugins/`); else
+   the folder of the program itself (`${CLAUDE_PLUGIN_ROOT}`). Edit it only as the user decides,
+   then run `tidyfold categories` again to check it.
    - Long descriptions that tell categories apart work much better than short ones; say also what
      does not belong there.
    - At least 2 and at most 25 categories; up to 12 is practical.

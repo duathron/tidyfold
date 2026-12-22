@@ -26,6 +26,7 @@ tidyfold plan RUN --limit 10
    - `rows_set_aside` is true: settings or version changed and the earlier plan was set aside.
      Say so.
    - `skipped` counts entries left alone, per reason. Tell the user. `too_young` means changed
-     in the last two minutes; a later `plan` picks them up.
+     in the last two minutes; a later `plan` picks them up. If entries are `too_young` and
+     the user wants them sorted now, wait two minutes and run `plan` again before the review.
 
 Then continue with [review.md](review.md).

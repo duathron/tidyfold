@@ -20,14 +20,26 @@ then:
 tidyfold move '/absolute/path/to/folder' --run RUN --confirm
 ```
 
-Report the same fields. `not_approved` means the row changed since the approval: go back to
-[review.md](review.md). Calling `move` again continues an interrupted one.
+Report the same fields. `left` names at most the first 200; `left_total` is the number.
+`no_destination` and `skipped` are what the user left open or skipped. `not_approved` means the
+row was not in the approved list: its destination is taken (see the review), or it changed since
+the approval, and then [review.md](review.md) comes again. Calling `move` again continues an
+interrupted one.
 
 ## Report
 
 ```sh
 tidyfold report RUN
 ```
+
+- `state`: `new`, `planned`, `moved`, `partly_moved` (entries are still waiting, for example a
+  taken name), `undone`, or `interrupted` (call `move` or `undo` again).
+- `target`: `ok`, or what is wrong with the folder of the run.
+- `open` (not moved yet), `moved`, `moved_back`, `unfinished`, `unsure`, `asking`, `skipped_by_user`, `suspicious`, `collisions`, `stale` and `cloud`
+  (files that are only in iCloud): each has a `count` and some `examples`. `null` means unknown,
+  not zero. `skipped` counts the entries left alone, per reason.
+- `file`: the path of the full report with real names. It is for the user. Give the path; never
+  open the file.
 
 Then say how to take the move back.
 

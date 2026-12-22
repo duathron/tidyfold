@@ -6,7 +6,6 @@ allowed-tools:
   - 'Bash("${CLAUDE_PLUGIN_ROOT}/bin/tidyfold" doctor *)'
   - 'Bash("${CLAUDE_PLUGIN_ROOT}/bin/tidyfold" categories)'
   - 'Bash("${CLAUDE_PLUGIN_ROOT}/bin/tidyfold" plan *)'
-  - 'Bash("${CLAUDE_PLUGIN_ROOT}/bin/tidyfold" review *)'
   - 'Bash("${CLAUDE_PLUGIN_ROOT}/bin/tidyfold" entries *)'
   - 'Bash("${CLAUDE_PLUGIN_ROOT}/bin/tidyfold" levels *)'
   - 'Bash("${CLAUDE_PLUGIN_ROOT}/bin/tidyfold" report *)'

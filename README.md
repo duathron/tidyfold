@@ -103,6 +103,9 @@ category list names.
 ./bin/tidyfold answer RUN --from-file
 ```
 
+   Edits that were not read back are not overwritten: the commands say so and stop. To throw
+   them away, run `review RUN` with `--discard-edits`.
+
 5. Approve. On macOS a dialog appears:
 
 ```sh
@@ -125,7 +128,8 @@ category list names.
 
 Optional: subfolders for full folders, and identical files. `REL` is a category folder, `list.json`
 a list of at least two `{"name": ..., "description": ...}`. After `answer`, run `plan`, `review`,
-`approve` and `move` again.
+`approve` and `move` again. Right after a move, `entries` and `plan` can still count the moved
+files as changed too recently; wait two minutes then.
 
 ```sh
 ./bin/tidyfold levels RUN
