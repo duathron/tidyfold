@@ -10,7 +10,7 @@ import pytest
 from tidyfold import cli, config, names, taxonomy
 from tidyfold.taxonomy import Category
 
-EXAMPLES = Path(taxonomy.__file__).resolve().parent / "examples"
+PACKAGE = Path(taxonomy.__file__).resolve().parent
 DESC = "one two three four five"
 
 
@@ -279,7 +279,7 @@ def test_valid_target_ignores_subs_of_an_unknown_parent():
 
 @pytest.mark.parametrize("lang", ["de", "en"])
 def test_example_list_is_valid_and_distinct(lang):
-    got = taxonomy.parse(json.loads((EXAMPLES / f"{lang}.json").read_bytes()), eff())
+    got = taxonomy.parse(json.loads((PACKAGE / f"categories_{lang}.json").read_bytes()), eff())
     assert 8 <= len(got) <= 10
     assert all(len(c.description.split()) >= 12 for c in got)
     owned = {e for c in got for e in c.extensions}
@@ -289,7 +289,7 @@ def test_example_list_is_valid_and_distinct(lang):
 
 
 def test_example_lists_have_the_same_shape():
-    de, en = (json.loads((EXAMPLES / f"{x}.json").read_bytes()) for x in ("de", "en"))
+    de, en = (json.loads((PACKAGE / f"categories_{x}.json").read_bytes()) for x in ("de", "en"))
     assert [c.get("extensions") for c in de] == [c.get("extensions") for c in en]
 
 
@@ -310,7 +310,7 @@ def data_file() -> Path:
 def test_init_writes_the_example_and_prints_it(capfd, lang):
     rc, out, _err = run(capfd, "categories", "--init", lang)
     assert rc == 0
-    assert data_file().read_bytes() == (EXAMPLES / f"{lang}.json").read_bytes()
+    assert data_file().read_bytes() == (PACKAGE / f"categories_{lang}.json").read_bytes()
     loaded = taxonomy.load(data_file().parents[1], eff())
     assert json.loads(out) == {
         "base_hash": taxonomy.base_hash(loaded),
@@ -339,6 +339,21 @@ def test_init_never_replaces_a_dangling_link(capfd, tmp_path):
     assert rc == 2
     assert "already exists" in err
     assert data_file().is_symlink()
+
+
+def test_init_never_replaces_a_file_that_appears_late(capfd, monkeypatch):
+    real = os.link
+
+    def appear(src, dst):
+        Path(dst).write_bytes(b"mine")
+        real(src, dst)
+
+    monkeypatch.setattr(taxonomy.datafs.os, "link", appear)
+    rc, out, err = run(capfd, "categories", "--init", "de")
+    assert (rc, out) == (2, "")
+    assert "already exists" in err
+    assert data_file().read_bytes() == b"mine"
+    assert os.listdir(data_file().parent) == ["categories.json"]
 
 
 def test_command_uses_the_settings_file(capfd):
