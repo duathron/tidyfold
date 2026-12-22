@@ -6,8 +6,11 @@ Size first, then SHA-256, and only where at least two different files (dev, ino)
 two names of one file are one file. A file that is not the one the walk saw, before or after
 reading or just before the report, is "not checkable", never a match.
 
-Digests are kept per (dev, ino, size, mtime_ns) in a ledger without paths, so a stopped run
-continues. One ledger line holds a batch of them: a line per file would cost one full sync each.
+Digests are kept per (dev, ino, size, mtime_ns, ctime_ns) in a ledger without paths, so a stopped
+run continues. They only preselect: on exFAT all five stay equal when a file is written in place
+and its mtime put back. So every member of a preselected group is read and hashed again, and only
+these digests make a group. One ledger line holds a batch: a line per file would cost one full sync
+each.
 """
 
 import argparse
@@ -28,13 +31,15 @@ from pathlib import Path, PurePosixPath
 from tidyfold import cli, config, datafs, folders, icloud, ledger, paths, protect, view
 
 _BLOCK = 1 << 20
+_MAX_DEPTH = 100
+"""Levels of folders below the target that are entered; every one is opened from the target."""
 _FLUSH_ROWS = 200
 _FLUSH_SECONDS = 5.0
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}")
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
 
-Ident = tuple[int, int, int, int]
-"""(dev, ino, size, mtime_ns)."""
+Ident = tuple[int, int, int, int, int]
+"""(dev, ino, size, mtime_ns, ctime_ns). ctime too: a program can put mtime back after writing."""
 
 
 class DuplicatesError(view.UserError):
@@ -69,7 +74,7 @@ class Found:
 
 
 def _ident(st: os.stat_result) -> Ident:
-    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
 
 
 def _open_folder(root_fd: int, rel: str, key: tuple[int, int]) -> int:
@@ -95,7 +100,12 @@ def _walk(root_fd: int, effective: config.Effective, now: float, found: Found) -
             found.not_checkable.append((rel, "changed"))
             continue
         try:
-            for name in os.listdir(fd):
+            try:
+                listed = os.listdir(fd)
+            except OSError:
+                found.skipped["unreadable"] += 1
+                continue
+            for name in listed:
                 below = f"{rel}/{name}" if rel else name
                 try:
                     st = os.stat(name, dir_fd=fd, follow_symlinks=False)
@@ -115,6 +125,8 @@ def _walk(root_fd: int, effective: config.Effective, now: float, found: Found) -
                     found.skipped[verdict.reason] += 1
                 elif icloud.of_stat(st).cloud:
                     found.skipped["cloud"] += 1
+                elif stat.S_ISDIR(st.st_mode) and below.count("/") >= _MAX_DEPTH:
+                    found.skipped["too_deep"] += 1
                 elif stat.S_ISDIR(st.st_mode):
                     todo.append((below, (st.st_dev, st.st_ino)))
                 elif st.st_size == 0:
@@ -187,12 +199,12 @@ class Cache:
             for row in rows if isinstance(rows, list) else []:
                 if (
                     isinstance(row, list)
-                    and len(row) == 5
-                    and all(type(n) is int for n in row[:4])
-                    and isinstance(row[4], str)
-                    and _DIGEST_RE.fullmatch(row[4])
+                    and len(row) == 6
+                    and all(type(n) is int for n in row[:5])
+                    and isinstance(row[5], str)
+                    and _DIGEST_RE.fullmatch(row[5])
                 ):
-                    self.known[(row[0], row[1], row[2], row[3])] = row[4]
+                    self.known[(row[0], row[1], row[2], row[3], row[4])] = row[5]
 
     def add(self, ident: Ident, digest: str) -> None:
         self.known[ident] = digest
@@ -207,6 +219,41 @@ class Cache:
         self._since = time.monotonic()
 
 
+def _read(
+    root_fd: int,
+    files: list[File],
+    digests: dict[Ident, str],
+    failed: dict[Ident, str],
+    cache: Cache,
+    found: Found,
+) -> None:
+    """Hash each of `files` that is in neither dict; what is new also goes to the cache."""
+    for fd, file in _by_folder(root_fd, files, found):
+        if file.ident in digests or file.ident in failed:
+            continue
+        try:
+            digest = _digest(fd, file.name, file.ident)
+        except OSError as e:
+            gone = e.errno in (errno.ENOENT, errno.ELOOP)
+            failed[file.ident] = "changed" if gone else "unreadable"
+            continue
+        if digest is None:
+            failed[file.ident] = "changed"
+            continue
+        digests[file.ident] = digest
+        if cache.known.get(file.ident) != digest:
+            cache.add(file.ident, digest)
+
+
+def _matching(files: list[File], digests: dict[Ident, str]) -> list[list[File]]:
+    """Files of one digest, where they are at least two different files."""
+    same: dict[str, list[File]] = {}
+    for file in files:
+        if file.ident in digests:
+            same.setdefault(digests[file.ident], []).append(file)
+    return [group for group in same.values() if len({f.ident[:2] for f in group}) > 1]
+
+
 def groups(root_fd: int, effective: config.Effective, *, now: float, cache: Cache) -> Found:
     """The groups of identical files below the open folder `root_fd`."""
     found = Found([], Counter(), [])
@@ -218,33 +265,17 @@ def groups(root_fd: int, effective: config.Effective, *, now: float, cache: Cach
     ]
 
     failed: dict[Ident, str] = {}
+    preselected = dict(cache.known)
+    fresh: dict[Ident, str] = {}
     try:
-        for fd, file in _by_folder(root_fd, candidates, found):
-            if file.ident in cache.known or file.ident in failed:
-                continue
-            try:
-                digest = _digest(fd, file.name, file.ident)
-            except OSError as e:
-                gone = e.errno in (errno.ENOENT, errno.ELOOP)
-                failed[file.ident] = "changed" if gone else "unreadable"
-                continue
-            if digest is None:
-                failed[file.ident] = "changed"
-            else:
-                cache.add(file.ident, digest)
+        _read(root_fd, candidates, preselected, failed, cache, found)
+        members = [f for same in _matching(candidates, preselected) for f in same]
+        _read(root_fd, members, fresh, failed, cache, found)
     finally:
         cache.flush()
+    found.not_checkable += [(f.rel, failed[f.ident]) for f in candidates if f.ident in failed]
 
-    matching: dict[str, list[File]] = {}
-    for file in candidates:
-        if file.ident in failed:
-            found.not_checkable.append((file.rel, failed[file.ident]))
-        elif file.ident in cache.known:
-            matching.setdefault(cache.known[file.ident], []).append(file)
-
-    for same in matching.values():
-        if len({f.ident[:2] for f in same}) < 2:
-            continue
+    for same in _matching(members, fresh):
         checked = []
         for fd, file in _by_folder(root_fd, same, found):
             if _still(fd, file):
@@ -305,7 +336,10 @@ def _report(found: Found, shown) -> dict:
             }
         )
     out.sort(key=lambda g: (-g["further_copy_bytes"], g["members"]))
-    not_checkable = [{"path": shown(rel), "reason": why} for rel, why in found.not_checkable]
+    # a file of a changed folder is met once per pass: listed once
+    not_checkable = [
+        {"path": shown(rel), "reason": why} for rel, why in dict(found.not_checkable).items()
+    ]
     return {
         "groups": out,
         "totals": {
@@ -326,16 +360,17 @@ def _run(args: argparse.Namespace) -> int:
     except paths.UnsafeDataRoot as e:
         raise _BadData(_BadData.private_text) from e
     # before anything is written: a refused folder stays untouched
+    effective = config.load(data_root, overrides)
     real, key = protect.root_ok(
-        Path(args.target),
+        args.target,
         data_root=data_root,
         code_root=cli.CODE_ROOT,
         home=Path.home(),
         env=os.environ,
+        extra=effective.values["protect_extra"],
     )
     try:
         root = cli.data_dir()
-        effective = config.load(root, overrides)
         run_rel = PurePosixPath("runs", f"duplicates-{key[0]}-{key[1]}")
         _private_folder(root, run_rel)
         with _alone(root, run_rel / "private" / "lock"):
