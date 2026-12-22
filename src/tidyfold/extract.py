@@ -309,22 +309,26 @@ def _drain(pipe: int, deadline: float) -> bytes | None:
 
 
 def _kill_group(proc: subprocess.Popen) -> None:
-    """Kill the group of our own child, and only that one.
+    """Kill our own child and, while it still leads it, its group.
 
     Until the child is reaped (`returncode` is None) its pid, and so the group number, cannot
-    be given to anyone else; nothing here may call `wait` or `poll` before.
+    be given to anyone else; nothing here may call `wait` or `poll` before. The child can move
+    into another group, ours included, so it is also killed by pid. The group kill is for what
+    it started: nothing under the macOS sandbox, which denies fork, but anything without one.
     """
     pid = proc.pid
-    if proc.returncode is not None or pid <= 1 or pid == os.getpgrp():
+    if proc.returncode is not None or pid <= 1:
         return
-    try:
-        group = os.getpgid(pid)
-    except ProcessLookupError:  # macOS: dead but not reaped, its children may still run
-        group = pid
-    if group != pid:
-        return
+    if pid != os.getpgrp():  # never our own group
+        try:
+            group = os.getpgid(pid)
+        except ProcessLookupError:  # macOS: dead but not reaped, its children may still run
+            group = pid
+        if group == pid:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(pid, signal.SIGKILL)
     with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(pid, signal.SIGKILL)
+        os.kill(pid, signal.SIGKILL)
 
 
 def _clean(text: str, chars: int) -> str | None:
