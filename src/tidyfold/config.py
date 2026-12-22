@@ -2,7 +2,9 @@
 
 import hashlib
 import json
+import os
 import re
+import stat
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -83,10 +85,21 @@ def _validate(key: str, spec: Spec, v: object) -> object:
     raise AssertionError(spec.kind)
 
 
+def _read_regular(path: Path) -> bytes:
+    """The bytes of a regular file; a link is not followed and a FIFO does not block."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("not a regular file")
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            return f.read()
+    finally:
+        os.close(fd)
+
+
 def _read_file(user_file: Path) -> dict:
     try:
-        raw = user_file.read_bytes()
-        obj = strictjson.loads(raw)
+        obj = strictjson.loads(_read_regular(user_file))
     except FileNotFoundError:
         return {}
     except (OSError, ValueError, RecursionError) as e:
@@ -116,3 +129,15 @@ def effective(user_file: Path | None, overrides: Mapping[str, object]) -> Effect
     ).hexdigest()
     ov = {k: values[k] for k in overrides}
     return Effective(MappingProxyType(dict(values)), MappingProxyType(ov), digest)
+
+
+def load(root: Path, overrides: Mapping[str, object]) -> Effective:
+    """The settings of the data directory `root`; the one caller of `effective` in the package.
+
+    Errors name the file as `data/config.json`, never by its absolute path.
+    """
+    path = root / "data" / "config.json"
+    try:
+        return effective(path, overrides)
+    except ConfigError as e:
+        raise ConfigError(str(e).replace(str(path), "data/config.json")) from None

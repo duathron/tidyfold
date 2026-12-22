@@ -1,0 +1,11 @@
+[
+  {"name": "Finance", "description": "Invoices, receipts, bank statements, tax papers, payslips and other records about money. Does not belong here: contracts, insurance policies and work documents without payments."},
+  {"name": "Contracts & Insurance", "description": "Signed contracts, cancellations, insurance policies, warranties, subscriptions and terms and conditions. Does not belong here: single invoices, bank statements and official notices."},
+  {"name": "Government & Home", "description": "Official notices, identity documents, certificates, applications, registration and vehicle papers, plus letters about your flat or house. Does not belong here: tax papers and private contracts."},
+  {"name": "Health", "description": "Doctor letters, test results, prescriptions, vaccination records, therapy plans and health insurer papers about treatments. Does not belong here: insurance policies and general guides without personal content."},
+  {"name": "Work", "description": "Documents from your job such as project files, meeting notes, presentations, concepts, employer references and business letters. Does not belong here: payslips and learning material."},
+  {"name": "Education", "description": "Learning material from school, university and courses, such as scripts, exercises, essays, exams, course confirmations, textbooks and manuals. Does not belong here: current work projects and software."},
+  {"name": "Travel", "description": "Bookings, train and flight tickets, boarding passes, hotel confirmations, itineraries, maps and visa papers for trips and holidays. Does not belong here: holiday photos, videos and passports."},
+  {"name": "Media", "description": "Photos, pictures, screenshots, music, sound recordings, audio books, videos and films to look at or listen to. Does not belong here: scanned documents, presentations and installers.", "extensions": [".jpg", ".jpeg", ".png", ".gif", ".heic", ".webp", ".bmp", ".mp3", ".m4a", ".wav", ".flac", ".aac", ".ogg", ".mp4", ".mov", ".m4v", ".mkv", ".avi", ".webm"]},
+  {"name": "Software", "description": "Installers, program packages, disk images, drivers, extensions, license keys and program archives used to set up a device. Does not belong here: documents and media you made yourself.", "extensions": [".dmg", ".pkg", ".exe", ".msi", ".deb", ".rpm", ".appimage", ".apk", ".iso"]}
+]
