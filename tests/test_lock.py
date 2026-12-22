@@ -88,8 +88,10 @@ def test_acquire_record_busy_release(root, tmp_path):
     lf = lock_file(root, x)
     rec = json.loads(lf.read_text())
     assert rec == {"pid": os.getpid(), "fd": lk._target_fd}
+    base = fd_count()
     with pytest.raises(lock.LockBusy) as e:
         lock.acquire(root, x)
+    assert fd_count() == base
     assert e.value.other == os.path.realpath(x)
     lk.release()
     lk.release()
@@ -1083,8 +1085,9 @@ def test_user_root_from_user_database(tmp_path, monkeypatch, platform, parts):
 @pytest.mark.parametrize("pw_dir", ["", "relative/home"], ids=["empty", "relative"])
 def test_user_root_refuses_bad_home(monkeypatch, pw_dir):
     fake_pw(monkeypatch, pw_dir)
-    with pytest.raises(lock.LockError, match="no home folder"):
+    with pytest.raises(lock.LockError) as e:
         lock.user_root()
+    assert str(e.value) == "no home folder"
 
 
 @pytest.mark.file_layer
@@ -1105,8 +1108,9 @@ def test_user_root_refuses_other_platform(tmp_path, monkeypatch):
     pw.mkdir()
     fake_pw(monkeypatch, str(pw))
     monkeypatch.setattr(sys, "platform", "win32")
-    with pytest.raises(lock.LockError, match="unsupported platform"):
+    with pytest.raises(lock.LockError) as e:
         lock.user_root()
+    assert str(e.value) == "unsupported platform"
     assert os.listdir(pw) == []
 
 
@@ -1221,8 +1225,10 @@ def test_holder_lookup_with_another_key_is_unknown(root, tmp_path, monkeypatch):
     holder = lock.acquire(root, child)
     try:
         monkeypatch.setattr(lock, "_holder_path", lambda name, rec: str(other))
+        base = fd_count()
         with pytest.raises(lock.LockBusy) as e:
             lock.acquire(root, p)
+        assert fd_count() == base
         assert e.value.other == f"unknown ({name_of(child)})"
     finally:
         holder.release()
@@ -1572,8 +1578,9 @@ def test_check_after_release_is_an_error(root, tmp_path):
     x = mk(tmp_path, "x")
     lk = lock.acquire(root, x)
     lk.release()
-    with pytest.raises(lock.LockError, match="released"):
+    with pytest.raises(lock.LockError) as e:
         lk.check()
+    assert str(e.value) == "lock already released"
 
 
 def _unlink(path):
@@ -1601,8 +1608,9 @@ def test_check_notices_a_lost_own_lock_file(root, tmp_path, damage):
     try:
         lk.check()
         damage(lock_file(root, x))
-        with pytest.raises(lock.LockError, match="own lock file lost"):
+        with pytest.raises(lock.LockError) as e:
             lk.check()
+        assert str(e.value) == "own lock file lost"
     finally:
         lk.release()
 
@@ -1645,8 +1653,10 @@ def test_target_swapped_after_the_folder_locks_is_refused_and_cleaned_up(
 
     monkeypatch.setattr(lock, "_hold_folders", hold)
     base = fd_count()
-    with pytest.raises(lock.LockError, match="target folder changed"):
+    real = os.path.realpath(x)
+    with pytest.raises(lock.LockError) as e:
         lock.acquire(root, x)
+    assert str(e.value) == f"target folder changed: {real}"
     assert fd_count() == base
     for fd in held_fds:
         assert_closed(fd)
@@ -1681,8 +1691,10 @@ def test_user_root_refuses_a_symlink_leaf(tmp_path, monkeypatch):
     (pw / ".local" / "state" / "tidyfold").symlink_to(elsewhere)
     fake_pw(monkeypatch, str(pw))
     monkeypatch.setattr(sys, "platform", "linux")
-    with pytest.raises(lock.LockError, match="tidyfold"):
+    with pytest.raises(lock.LockError) as e:
         lock.user_root()
+    leaf = pw / ".local" / "state" / "tidyfold"
+    assert str(e.value) == f"lock folder unusable: {leaf}: not a folder of this user"
     assert os.listdir(elsewhere) == []
 
 
@@ -1705,8 +1717,9 @@ def test_user_root_refuses_a_leaf_of_another_user(tmp_path, monkeypatch):
         return r
 
     monkeypatch.setattr(lock.os, "lstat", lstat)
-    with pytest.raises(lock.LockError, match="tidyfold"):
+    with pytest.raises(lock.LockError) as e:
         lock.user_root()
+    assert str(e.value) == f"lock folder unusable: {leaf}: not a folder of this user"
     monkeypatch.undo()
     fake_pw(monkeypatch, str(pw))
     monkeypatch.setattr(sys, "platform", "linux")
@@ -1739,7 +1752,7 @@ def test_check_listdir_error_is_a_lock_error(root, tmp_path, monkeypatch):
             m.setattr(lock.os, "listdir", denied)
             with pytest.raises(lock.LockError) as e:
                 lk.check()
-        assert str(root / lock.LOCK_DIR) in str(e.value)
+        assert str(e.value) == f"lock folder unusable: {root / lock.LOCK_DIR}: [Errno 13] denied"
     finally:
         lk.release()
 
@@ -1775,5 +1788,213 @@ def test_user_root_leaf_lstat_error_is_a_lock_error(tmp_path, monkeypatch):
         return real_lstat(path, *args, **kw)
 
     monkeypatch.setattr(lock.os, "lstat", lstat)
-    with pytest.raises(lock.LockError, match="tidyfold"):
+    with pytest.raises(lock.LockError) as e:
         lock.user_root()
+    assert str(e.value) == f"lock folder unusable: {leaf}: [Errno 13] denied"
+
+
+# ------------------------------------------------------------------ A3f-1: part-end mutation rows
+
+
+def assert_folder_unlocked(folder):
+    """Take the folder's exclusive flock from a second open."""
+    fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
+def spy_open(monkeypatch, wanted):
+    """Record every fd that os.open returns for a call that `wanted(path, kwargs)` picks."""
+    fds = []
+    real = os.open
+
+    def spy(path, flags, *args, **kw):
+        fd = real(path, flags, *args, **kw)
+        if wanted(str(path), kw):
+            fds.append(fd)
+        return fd
+
+    monkeypatch.setattr(lock.os, "open", spy)
+    return fds
+
+
+def test_target_that_cannot_be_opened_is_a_lock_error(root, tmp_path, monkeypatch):
+    """The Lock's own open of the target fails: a LockError, and nothing stays open or locked."""
+    x = mk(tmp_path, "x")
+    real = os.path.realpath(x)
+    real_open = os.open
+
+    def denied(path, flags, *args, **kw):
+        if path == real and "dir_fd" not in kw:
+            raise PermissionError(errno.EACCES, "denied")
+        return real_open(path, flags, *args, **kw)
+
+    base = fd_count()
+    with monkeypatch.context() as m:
+        m.setattr(lock.os, "open", denied)
+        with pytest.raises(lock.LockError) as e:
+            lock.acquire(root, x)
+    assert fd_count() == base
+    assert str(e.value) == f"cannot open target folder {real}: [Errno 13] denied"
+    assert_folder_unlocked(x)
+
+
+@pytest.mark.parametrize("site", ["target", "holder"])
+def test_interrupt_at_a_folder_fd_leaves_nothing_open(root, tmp_path, monkeypatch, site):
+    """Ctrl-C right after the target or a holder folder was opened: no fd, no flock is left."""
+    x, y = mk(tmp_path, "x", "y")
+    holder = lock.acquire(root, y)
+    real = os.path.realpath(x)
+    real_fstat = os.fstat
+    fired = []
+
+    def wanted(path, kw):
+        if site == "target":
+            return path == real and "dir_fd" not in kw
+        return path.startswith(("/.vol/", "/proc/"))
+
+    try:
+        with monkeypatch.context() as m:
+            fds = spy_open(m, wanted)
+
+            def fstat(fd):
+                if fd in fds and not fired:
+                    fired.append(fd)
+                    raise KeyboardInterrupt
+                return real_fstat(fd)
+
+            m.setattr(lock.os, "fstat", fstat)
+            base = fd_count()
+            with pytest.raises(KeyboardInterrupt):
+                lock.acquire(root, x)
+            left = fd_count()
+        assert fired
+        assert left == base
+        assert_folder_unlocked(x)
+        assert not lock_file(root, x).exists() or is_free(lock_file(root, x))
+    finally:
+        holder.release()
+
+
+def test_check_leaves_no_fd_open_beside_a_live_holder(root, tmp_path):
+    """check() runs before every move: judging another run must not keep its folder open."""
+    x, y = mk(tmp_path, "x", "y")
+    holder = lock.acquire(root, y)
+    try:
+        lk = lock.acquire(root, x)
+        try:
+            base = fd_count()
+            lk.check()
+            assert fd_count() == base
+        finally:
+            lk.release()
+    finally:
+        holder.release()
+
+
+@pytest.mark.skipif(
+    not hasattr(os, "O_SEARCH") or os.geteuid() == 0, reason="needs O_SEARCH and modes"
+)
+def test_search_only_folders_are_no_reason_to_refuse(root, tmp_path):
+    """Targets and their parents with mode 0100: unrelated runs both work and can check."""
+    p, x, q, y = mk(tmp_path, "p", "p/x", "q", "q/y")
+    sealed = [x, p, y, q]
+    locks = []
+    try:
+        for folder in sealed:
+            folder.chmod(0o100)
+        locks.append(lock.acquire(root, y))
+        locks.append(lock.acquire(root, x))
+        for lk in locks:
+            lk.check()
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, x)
+        assert e.value.other == os.path.realpath(x)
+    finally:
+        for lk in locks:
+            lk.release()
+        for folder in reversed(sealed):
+            folder.chmod(0o700)
+
+
+@pytest.mark.file_layer
+def test_flock_error_while_rechecking_a_holder_is_unknown(root, tmp_path, monkeypatch):
+    """The holder cannot be judged and the second flock fails otherwise: unknown, not a crash."""
+    x, y = mk(tmp_path, "x", "y")
+    holder = lock.acquire(root, y)
+    real_flock = fcntl.flock
+    shared = []
+
+    def flock(fd, op):
+        if op == fcntl.LOCK_SH | fcntl.LOCK_NB:
+            shared.append(fd)
+            if len(shared) == 2:
+                raise OSError(errno.ENOLCK, "no locks")
+        return real_flock(fd, op)
+
+    def denied(name, rec):
+        raise PermissionError(errno.EACCES, "denied")
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr(lock.fcntl, "flock", flock)
+            m.setattr(lock, "_holder_folder", denied)
+            with pytest.raises(lock.LockBusy) as e:
+                lock.acquire(root, x)
+        assert len(shared) == 2
+        assert e.value.other == f"unknown ({name_of(y)})"
+        assert is_free(lock_file(root, x))
+    finally:
+        holder.release()
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Linux opens the holder by pid and fd")
+@pytest.mark.parametrize("field", ["pid", "fd"])
+def test_record_value_zero_is_used(root, tmp_path, held, dirfds, field):
+    """Zero is a non-negative int: the record counts and the holder is named."""
+    p, child = mk(tmp_path, "p", "p/child")
+    record = {"pid": os.getpid(), "fd": dirfds(child), field: 0}
+    held(child, json.dumps(record).encode())
+    with pytest.raises(lock.LockBusy) as e:
+        lock.acquire(root, p)
+    assert e.value.other == os.path.realpath(child)
+
+
+def test_chain_of_exactly_the_cap_is_still_judged(root, tmp_path, monkeypatch):
+    """The cap counts chain entries: exactly the cap passes, one entry more is unknown."""
+    x, y = mk(tmp_path, "x", "y")
+    holder = lock.acquire(root, y)
+    entries = len(Path(os.path.realpath(x)).parts)
+    try:
+        monkeypatch.setattr(lock, "_MAX_DEPTH", entries)
+        lock.acquire(root, x).release()
+        monkeypatch.setattr(lock, "_MAX_DEPTH", entries - 1)
+        with pytest.raises(lock.LockBusy) as e:
+            lock.acquire(root, x)
+        assert e.value.other == f"unknown ({name_of(y)})"
+    finally:
+        holder.release()
+
+
+@pytest.mark.file_layer
+@pytest.mark.real_home
+@pytest.mark.skipif(os.geteuid() == 0, reason="root ignores modes")
+@pytest.mark.parametrize(("platform", "parts"), USER_ROOTS, ids=["darwin", "linux"])
+def test_user_root_in_an_unwritable_home_is_a_lock_error(tmp_path, monkeypatch, platform, parts):
+    """The first part that cannot be made is named; the error is a LockError."""
+    pw = tmp_path / "pw"
+    pw.mkdir()
+    fake_pw(monkeypatch, str(pw))
+    monkeypatch.setattr(sys, "platform", platform)
+    first = pw / parts[0]
+    pw.chmod(0o500)
+    try:
+        with pytest.raises(PermissionError) as cause:
+            os.mkdir(first, 0o700)
+        with pytest.raises(lock.LockError) as e:
+            lock.user_root()
+        assert str(e.value) == f"lock folder unusable: {first}: {cause.value}"
+    finally:
+        pw.chmod(0o700)

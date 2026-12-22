@@ -353,13 +353,22 @@ def test_moved_lock_file_still_refuses(root, tmp_path):
         busy_for_each(root, x, y, p)
 
 
-def test_two_data_roots_conflict(tmp_path):
+def test_two_lock_roots_see_only_unmoved_conflicts(tmp_path):
+    """Witness for residual A3f-R7: a second normal user has a lock folder of their own.
+
+    The two roots stand in for two users: neither sees the other's lock files. The folder
+    locks alone refuse the same folder, its child and its parent while nothing has moved.
+    Once the held folder has moved, the other user gets the folder above its new place.
+    """
     p, x, y = mk(tmp_path, "p", "p/x", "p/x/y")
+    q = mk(tmp_path, "q")
     root_a, root_b = tmp_path / "root_a", tmp_path / "root_b"
     ensure_data_root(root_a)
     ensure_data_root(root_b)
     with lock.acquire(root_a, x):
         busy_for_each(root_b, x, y, p)
+        os.rename(x, q / "x")
+        lock.acquire(root_b, q).release()
 
 
 def test_moved_target_and_lock_file(root, tmp_path):

@@ -924,6 +924,41 @@ def test_unsafe_data_dir_text(env, monkeypatch, capsys, flags, expected):
     assert mod.RECORDS == []
 
 
+ROOT_REFUSED = "tidyfold: refusing to run as root; run tidyfold as your normal user\n"
+
+
+@pytest.mark.parametrize("flags", MODES, ids=MODE_IDS)
+@pytest.mark.parametrize(
+    ("command", "extra"),
+    [("alpha", []), ("alpha", ["--confirm"]), ("scan", [])],
+    ids=["dry-run", "confirm", "scan"],
+)
+@pytest.mark.parametrize("target", ["folder", "missing"])
+def test_root_is_refused(env, tmp_path, monkeypatch, capsys, flags, command, extra, target):
+    """A3f: the lock files are per user, so a root run would hide from the user's runs."""
+    _folder, build = env
+    pkg, mod = build()
+    monkeypatch.setenv("TIDYFOLD_DATA_DIR", str(tmp_path / "new-data"))
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 0)
+    before = sorted(tmp_path.rglob("*"))
+    argv = [*flags, command, str(tmp_path / target), *extra]
+    assert main(argv, package=None if command == "scan" else pkg) == 2
+    cap = capsys.readouterr()
+    assert (cap.out, cap.err) == ("", ROOT_REFUSED)
+    assert mod.RECORDS == []
+    # no data folder, no lock folder, no lock file: nothing at all was written
+    assert sorted(tmp_path.rglob("*")) == before
+
+
+def test_normal_user_is_not_refused(env, monkeypatch, capsys):
+    folder, build = env
+    pkg, mod = build()
+    monkeypatch.setattr(cli.os, "geteuid", lambda: 1)
+    assert main(["alpha", str(folder), "--confirm"], package=pkg) == 0
+    assert mod.RECORDS == [(True, True)]
+    assert capsys.readouterr().err == ""
+
+
 def test_busy_plain_text(env, capsys):
     folder, build = env
     pkg, _mod = build()
