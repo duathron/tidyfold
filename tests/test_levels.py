@@ -73,9 +73,19 @@ def test_missing_folders_and_loose_entries_are_not_listed(root, target, capfd):
     assert (out["folders"], out["not_counted"]) == ([], [])
 
 
-def test_just_moved_entries_count(root, target, capfd):
+def test_entries_that_tidyfold_just_moved_count(root, target, capfd):
+    """The count is `plan.entries`: a move of ours does not make an old file young."""
     put(target, "Medien", 3)
-    assert full(levels(capfd, make(root, target, young_seconds=3600))) == {"Medien": 3}
+    for path in (target / "Medien").iterdir():
+        os.utime(path, (1_600_000_000, 1_600_000_000))  # ctime is now, as after a rename
+    run = make(root, target, young_seconds=3600)
+    assert levels(capfd, run)["folders"] == []  # control: without a journal they are young
+    book = run.open_journal()
+    for path in sorted((target / "Medien").iterdir()):
+        st = os.lstat(path)
+        line = {"op": "move", "state": "done", "src": path.name, "dst": f"Medien/{path.name}"}
+        book.append(line | {"dev": st.st_dev, "ino": st.st_ino, "whole": False})
+    assert full(levels(capfd, run)) == {"Medien": 3}
 
 
 def test_count_is_the_population_of_plan(root, target, capfd):

@@ -2,12 +2,13 @@
 
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from tidyfold import backend, cli, doctor
+from tidyfold import backend, cli, doctor, plan
 
 ALL = [
     "platform",
@@ -46,6 +47,7 @@ def env(tmp_path, monkeypatch):
         raise AssertionError("doctor must not start a process")
 
     monkeypatch.setattr(backend, "_get", get)
+    monkeypatch.setattr(backend, "find_program", lambda: sys.executable)  # not this machine's
     monkeypatch.setattr(subprocess.Popen, "__init__", no_process)
     # pytest's folders lie in a system folder on macOS; the test folder is the user's temp folder
     monkeypatch.setattr("tempfile.tempdir", str(tmp_path))
@@ -217,6 +219,16 @@ def test_model_problems(env, capfd, models, word):
     assert rc == 1
     assert failed(checks) == ["model"]
     assert word in checks["model"]["text"]
+
+
+def test_no_ollama_program(env, capfd, monkeypatch):
+    put_list(env.data)
+    monkeypatch.setattr(backend, "find_program", lambda: None)
+    rc, _out, checks = run(capfd)
+    assert rc == 1
+    assert failed(checks) == ["model"]
+    # one wording for the two commands
+    assert checks["model"]["text"] == plan._MODEL["no_program"]
 
 
 def test_folder_refused(env, capfd):

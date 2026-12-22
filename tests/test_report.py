@@ -4,11 +4,12 @@ import json
 import os
 import stat
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from tidyfold import approve, backend, cli, icloud, ledger, lock, plan
+from tidyfold import approve, backend, cli, folders, icloud, ledger, lock, plan, review
 from tidyfold import run as runstate
 from tidyfold.backend import Answer
 
@@ -189,8 +190,8 @@ def test_opened_folder_removed_and_restored(root, target, capfd):
     moved(capfd, run, target)
     assert report(capfd, run)["folders"]["removed"] == 1
     call(capfd, "undo", str(target), "--run", run.id, "--confirm")
-    folders_ = report(capfd, run)["folders"]
-    assert (folders_["removed"], folders_["restored"]) == (0, 1)
+    made = report(capfd, run)["folders"]
+    assert (made["removed"], made["restored"]) == (0, 1)
 
 
 def test_partly_moved(root, target, capfd):
@@ -202,11 +203,11 @@ def test_partly_moved(root, target, capfd):
     call(capfd, "move", str(target), "--run", run.id, "--confirm")
     out = report(capfd, run)
     assert (out["state"], out["moved"]["count"], out["open"]["examples"]) == (
-        "partly_moved",
+        "moved",
         2,
         ["zqbrief.txt"],
     )
-    assert out["collisions"]["count"] == 1
+    assert out["collisions"]["count"] == 1 and out["problems"] == {"exists": 1}
 
 
 def test_unfinished_journal_step(root, target, capfd):
@@ -260,11 +261,12 @@ def test_target_not_usable(root, target, capfd, what):
             target.mkdir()
     out = report(capfd, run)
     assert (out["target"], out["moved"]["count"], out["state"]) == (what, 3, "moved")
-    assert out["collisions"] is None and out["skipped"] is None and out["cloud"] is None
+    for name in ("collisions", "stale", "gone", "folder_closed", "left_out", "problems"):
+        assert out[name] is None, name
+    assert out["skipped"] is None and out["cloud"] is None
     assert out["settings_hash"] == run.effective.hash
-    # the answers are merged by looking at the folder, so what rows say is unknown
-    assert out["plan"]["status"] == "current"
-    assert (out["unsure"] is None) == (what != "refused")  # a refused folder can still be read
+    assert out["plan"]["status"] == "current"  # the rows are shown, unjudged if need be
+    assert (out["open"]["count"], out["unsure"]["count"], out["suspicious"]["count"]) == (0, 1, 0)
 
 
 def test_missing_category_list(root, target, capfd):
@@ -377,3 +379,87 @@ def test_writes_only_the_report_and_the_placeholders(root, target, capfd):
 def test_unknown_run(root, target, capfd):
     err = call(capfd, "report", "20260101-000000-abcd", code=2)
     assert "no usable run" in err
+
+
+def test_damaged_rows_are_unreadable_not_set_aside(root, target, capfd):
+    run = make(root, target)
+    moved(capfd, run, target)
+    with (root / run.rel / "private" / "rows.jsonl").open("ab") as f:
+        f.write(b"not json\n")
+    out = report(capfd, run)
+    assert (out["plan"]["status"], out["moved"]["count"], out["unsure"]) == ("unreadable", 3, None)
+
+
+@pytest.mark.parametrize("error", [PermissionError(13, "x"), folders.FolderRefused()])
+def test_rows_that_cannot_be_judged(root, target, capfd, monkeypatch, error):
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+
+    def fail(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(review, "effective_rows", fail)
+    out = report(capfd, run)
+    assert (out["plan"]["status"], out["open"], out["state"]) == ("unreadable", None, "planned")
+
+
+GROUP_OF = {
+    "gone": "gone",
+    "stale": "stale",
+    "folder_closed": "folder_closed",
+    "destination_protected": "collisions",
+    "blocked": "collisions",
+    "exists": "collisions",
+    "same_target": "collisions",
+    "into_itself": "collisions",
+    "already_there": "collisions",
+    "category_folder": "left_out",
+    "unreadable": "left_out",
+    "too_young": "left_out",
+    "loose_marker": "left_out",
+    "unfinished_download": "left_out",
+    "hidden": "left_out",
+    "app_container": "left_out",
+    "other_device": "left_out",
+    "other_owner": "left_out",
+    "special_file": "left_out",
+    "not_writable": "left_out",
+    "changed": "left_out",
+    "a_code_of_tomorrow": "left_out",
+}
+PROBLEM_GROUPS = ("collisions", "stale", "gone", "folder_closed", "left_out")
+
+
+@pytest.mark.parametrize("code", GROUP_OF)
+def test_every_problem_code_is_counted_once(root, target, capfd, monkeypatch, code):
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    real = review.check
+
+    def one_row_has_the_problem(run):
+        return [replace(r, problem=code) if r.src == "zqvage.txt" else r for r in real(run)]
+
+    monkeypatch.setattr(review, "check", one_row_has_the_problem)
+    out = report(capfd, run)
+    assert {g: out[g]["count"] for g in PROBLEM_GROUPS} == {
+        g: int(g == GROUP_OF[code]) for g in PROBLEM_GROUPS
+    }
+    assert out["problems"] == {code: 1}
+    assert full_list(out)["problem_of"] == {"zqvage.txt": code}
+    assert out["open"]["count"] == (2 if code == "gone" else 3)
+    # nothing is left to decide for an entry that is gone or whose folder is closed
+    assert out["unsure"]["count"] == (0 if code in ("gone", "folder_closed") else 1)
+
+
+def test_vanished_and_left_out_entries(root, target, capfd):
+    (target / "auf").mkdir()
+    (target / "auf" / "zqinnen.txt").write_text("x")
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    (target / "zqbrief.txt").rename(target / "zqbrief.part")
+    out = report(capfd, run)
+    totals = call(capfd, "review", run.id)["totals"]
+    assert out["gone"]["examples"] == ["zqbrief.txt"]
+    assert out["open"]["count"] + out["gone"]["count"] == totals["rows"]
+    for mine in ("unsure", "asking", "stale", "gone", "folder_closed", "left_out"):
+        assert out[mine]["count"] == totals[mine], mine

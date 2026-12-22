@@ -319,8 +319,11 @@ def test_init_writes_the_example_and_prints_it(capfd, lang):
             for c in loaded
         ],
         "count": len(loaded),
+        "file": str(data_file()),
     }
+    assert data_file().is_absolute()
     assert run(capfd, "categories")[:2] == (0, out)
+    assert json.loads(run(capfd, "--private-names", "categories")[1]) == json.loads(out)
 
 
 def test_init_never_overwrites(capfd):

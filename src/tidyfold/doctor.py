@@ -22,6 +22,7 @@ Result = tuple[bool | None, str]
 _NEEDS_PYTHON = (3, 12)
 
 _MODEL_PROBLEMS = {
+    "no_program": "the program ollama was not found; install Ollama or put it on PATH",
     "bad_name": "the setting `model` in data/config.json is not a model name",
     "absent": "the model is not installed; run `ollama pull` with the model named by the setting "
     "`model` (default pplx-decider)",

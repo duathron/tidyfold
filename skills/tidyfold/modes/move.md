@@ -23,8 +23,11 @@ tidyfold move '/absolute/path/to/folder' --run RUN --confirm
 Report the same fields. `left` names at most the first 200; `left_total` is the number.
 `no_destination` and `skipped` are what the user left open or skipped. `not_approved` means the
 row was not in the approved list: its destination is taken (see the review), or it changed since
-the approval, and then [review.md](review.md) comes again. Calling `move` again continues an
-interrupted one.
+the approval, and then [review.md](review.md) comes again.
+
+Big folders take minutes (2000 entries: about 2). Run `move --confirm` and `undo --confirm` with
+a timeout of 600000 ms or in the background. The same command again continues an interrupted
+one.
 
 ## Report
 
@@ -32,12 +35,16 @@ interrupted one.
 tidyfold report RUN
 ```
 
-- `state`: `new`, `planned`, `moved`, `partly_moved` (entries are still waiting, for example a
-  taken name), `undone`, or `interrupted` (call `move` or `undo` again).
+- `state`: `new`, `planned`, `moved`, `undone`, or `interrupted` (call `move` or `undo` again).
+  `moved` with `open` above 0: the move is finished, those entries stay where they are (skipped,
+  never approved, a taken name) or wait for another round.
 - `target`: `ok`, or what is wrong with the folder of the run.
-- `open` (not moved yet), `moved`, `moved_back`, `unfinished`, `unsure`, `asking`, `skipped_by_user`, `suspicious`, `collisions`, `stale` and `cloud`
-  (files that are only in iCloud): each has a `count` and some `examples`. `null` means unknown,
-  not zero. `skipped` counts the entries left alone, per reason.
+- `open` (not moved), `moved`, `moved_back`, `unfinished`, `unsure`, `asking`,
+  `skipped_by_user`, `suspicious`, `collisions` (destination taken, blocked or protected),
+  `stale` (changed), `gone`, `folder_closed`, `left_out` and `cloud` (only in iCloud): each has a
+  `count` and some `examples`. `null` means unknown, not zero.
+- `problems` counts the rows with a problem per code (see [review.md](review.md)); `skipped`
+  counts the entries left alone, per reason.
 - `file`: the path of the full report with real names. It is for the user. Give the path; never
   open the file.
 

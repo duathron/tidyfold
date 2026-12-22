@@ -76,7 +76,8 @@ category list names.
 ./bin/tidyfold categories --init en
 ```
 
-2. Edit `data/categories.json` to fit your files and check it with `./bin/tidyfold categories`.
+2. Edit the category list to fit your files. Its path is the field `file` of
+   `./bin/tidyfold categories`; run that again to check it.
 3. Create a run and plan it. `plan` can be stopped and started again; `--limit 10` makes it stop
    after 10 entries that needed the model.
 
@@ -150,6 +151,8 @@ move is reported and left where it is.
 
 ## Limits
 
+- After an `undo`, a folder that `move` had removed and `undo` made again has to be opened again
+  in the review.
 - **Not calibrated.** The confidence thresholds were not measured on your files or on a
   representative set. One small measurement: of 28 invented file names, judged by name with the
   German example list, 19 reached the threshold of 70 percent and 18 of those were right. The

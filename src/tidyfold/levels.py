@@ -2,9 +2,8 @@
 
 The folders are those the lists name: the category folders of the target and, below each, the
 folders of its approved subcategories. Catch-all folders take no subcategories and are left out.
-The number of a folder is what `plan.entries` offers there; there is no second population. It is
-asked with `young_seconds` 0, because this command follows a move, and every entry just moved
-would otherwise count as too young. A folder is listed when it holds more than `fill_threshold`
+The number of a folder is what `plan.entries` offers there, so it is the number `entries` shows;
+there is no second population. A folder is listed when it holds more than `fill_threshold`
 entries; one that does not exist holds none; one that may not be entered or read is named with a
 fixed reason.
 
@@ -15,8 +14,6 @@ placeholder replaces them. No entry name is printed.
 import argparse
 import os
 from collections.abc import Iterator
-from dataclasses import replace
-from types import MappingProxyType
 
 from tidyfold import cli, folders, names, paths, plan, taxonomy, view
 from tidyfold import run as runs
@@ -26,7 +23,7 @@ class LevelsError(view.UserError):
     private_text = "the folders cannot be counted"
 
 
-def _listed(run: runs.Run) -> Iterator[tuple[str, bool]]:
+def folders_of(run: runs.Run) -> Iterator[tuple[str, bool]]:
     """(folder, has subcategories): every folder the lists name, parents before children."""
     subs = {names.key(k): v for k, v in runs.subcategories(run).items()}
     todo = [("", cat) for cat in taxonomy.load(run.root, run.effective)]
@@ -38,20 +35,14 @@ def _listed(run: runs.Run) -> Iterator[tuple[str, bool]]:
         todo += [(folder, sub) for sub in below]
 
 
-def _count(run: runs.Run, root_fd: int, folder: str) -> int:
-    values = MappingProxyType({**run.effective.values, "young_seconds": 0})
-    aged = replace(run, effective=replace(run.effective, values=values))
-    return len(plan.entries(aged, root_fd, folder).items)
-
-
 def survey(run: runs.Run) -> dict:
     values = run.effective.values
     full, refused = [], []
     root_fd = folders.open_root(run.target, run.key)
     try:
-        for folder, has_subs in _listed(run):
+        for folder, has_subs in folders_of(run):
             try:
-                count = _count(run, root_fd, folder)
+                count = len(plan.entries(run, root_fd, folder).items)
             except folders.FolderRefused:
                 refused.append({"folder": folder, "reason": "refused"})
                 continue

@@ -12,8 +12,8 @@ tidyfold start '/absolute/path/to/folder'
 
    Keep the `id` from the output: it is RUN below. Settings for one run go after the folder, only
    when the user asks: `tidyfold start '/absolute/path' --set young_seconds=0`.
-2. Plan in steps, so that you can show progress. One model question takes a few seconds, the first
-   one about 20. Give the call a timeout of 600000 ms.
+2. Plan in steps, so that you can show progress. One entry takes the model 5 to 9 seconds, the
+   first one about 20. Give the call a timeout of 600000 ms.
 
 ```sh
 tidyfold plan RUN --limit 10

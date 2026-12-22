@@ -434,7 +434,8 @@ def flow(world: World) -> dict:
 
     report = world.launch("report", world.run)
     # the colliding row is still open
-    assert report["state"] == "partly_moved" and report["moved"]["count"] == moved["moved"]
+    assert report["state"] == "moved" and report["open"]["count"] > 0
+    assert report["moved"]["count"] == moved["moved"]
     assert report["skipped_by_user"]["count"] == 1 and report["collisions"]["count"] == 1
     levels = world.launch("levels", world.run)
     full = {f["folder"]: f for f in levels["folders"]}

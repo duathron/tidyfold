@@ -9,8 +9,9 @@ tidyfold review RUN
 ```
 
 Tell the user: per destination the count (`count`, of which `sure`) with a few `examples`, the
-`totals`, and how many rows are `ready` to move. `gone` in `totals` counts entries that are not
-there any more; there is nothing to decide about them. Rows going to `_Unklar` or `Sonstiges` are moved
+`totals`, and how many rows are `ready` to move. Nothing to decide, only to mention: `gone` in
+`totals` (not there any more) and `folder_closed` (inside a folder that is not entered any more;
+`closed` names these folders). `left_out` counts entries that `plan` now leaves alone. Rows going to `_Unklar` or `Sonstiges` are moved
 there if approved; rows without a destination stay where they are.
 
 ## Only the rows in `attention`
@@ -23,8 +24,11 @@ about sure rows one by one; the user may still change any of them.
 - `reason` `low` or `unoffered`: the model was not sure; `pct` says how sure.
 - `reason` `unclear_folder`: see below.
 - `problem` `stale`: the entry changed. Run `plan` again.
-- Any other `problem`: the destination is taken or blocked. tidyfold will not overwrite. Ask
-  whether to skip or to choose another folder.
+- `problem` `exists`, `same_target` (name taken), `blocked`, `into_itself`, `already_there` or
+  `destination_protected`: tidyfold will not move it there. Ask whether to skip or to choose
+  another folder.
+- Any other `problem` (for example `too_young`, `unfinished_download`, `unreadable`): the entry
+  is left alone for that reason. Say it; there is nothing to answer.
 
 Some rows cannot move and are only reported: a file name that is taken stays where it is unless
 the user renames it or picks another folder.
