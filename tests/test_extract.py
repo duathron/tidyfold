@@ -1,8 +1,10 @@
 """extract.snippet (A9): a short excerpt of an untrusted file, in memory only."""
 
 import contextlib
+import ctypes
 import hashlib
 import os
+import socket
 import subprocess
 import sys
 import threading
@@ -85,6 +87,18 @@ def reads(monkeypatch):
     return seen
 
 
+def _assemble(objs: list[str]) -> bytes:
+    out, offsets = "%PDF-1.4\n", []
+    for i, obj in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += f"{i} 0 obj\n{obj}\nendobj\n"
+    start = len(out)
+    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n"
+    out += "".join(f"{o:010d} 00000 n \n" for o in offsets)
+    out += f"trailer\n<</Size {len(objs) + 1}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n"
+    return out.encode("ascii")
+
+
 def pdf(*pages: str) -> bytes:
     n = len(pages)
     kids = " ".join(f"{4 + 2 * i} 0 R" for i in range(n))
@@ -100,15 +114,7 @@ def pdf(*pages: str) -> bytes:
             "/Resources<</Font<</F1 3 0 R>>>>>>"
         )
         objs.append(f"<</Length {len(stream)}>>stream\n{stream}\nendstream")
-    out, offsets = "%PDF-1.4\n", []
-    for i, obj in enumerate(objs, 1):
-        offsets.append(len(out))
-        out += f"{i} 0 obj\n{obj}\nendobj\n"
-    start = len(out)
-    out += f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n"
-    out += "".join(f"{o:010d} 00000 n \n" for o in offsets)
-    out += f"trailer\n<</Size {len(objs) + 1}/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n"
-    return out.encode("ascii")
+    return _assemble(objs)
 
 
 def office(path: Path, parts: dict, method=zipfile.ZIP_DEFLATED) -> None:
@@ -567,21 +573,189 @@ def test_pdf_runs_in_the_sandbox(take, monkeypatch):
     real = subprocess.Popen
     monkeypatch.setattr(subprocess, "Popen", lambda a, **kw: argvs.append(a) or real(a, **kw))
     assert take("a.pdf", pdf(CANARY)) == CANARY
-    assert argvs[0][:3] == [extract._SANDBOX, "-p", extract._PROFILE]
+    real_tool = os.path.realpath(REAL_TOOL)
+    assert argvs[0][6:11] == [
+        extract._SANDBOX,
+        "-D",
+        f"TOOL={real_tool}",
+        "-p",
+        extract._PROFILE,
+    ]
+
+
+def cid_pdf(codes: str) -> bytes:
+    """Chinese text in a font that is not embedded: needs poppler's CMap files."""
+    stream = f"BT /F1 12 Tf 20 200 Td <{codes}> Tj ET"
+    return _assemble(
+        [
+            "<</Type/Catalog/Pages 2 0 R>>",
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>",
+            (
+                "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 300]/Contents 4 0 R"
+                "/Resources<</Font<</F1 5 0 R>>>>>>"
+            ),
+            f"<</Length {len(stream)}>>stream\n{stream}\nendstream",
+            (
+                "<</Type/Font/Subtype/Type0/BaseFont/STSong-Light/Encoding/GBK-EUC-H"
+                "/DescendantFonts[6 0 R]>>"
+            ),
+            (
+                "<</Type/Font/Subtype/CIDFontType0/BaseFont/STSong-Light/CIDSystemInfo"
+                "<</Registry(Adobe)/Ordering(GB1)/Supplement 2>>/FontDescriptor 7 0 R>>"
+            ),
+            (
+                "<</Type/FontDescriptor/FontName/STSong-Light/Flags 4/FontBBox[0 0 1000 1000]"
+                "/ItalicAngle 0/Ascent 880/Descent -120/CapHeight 880/StemV 80>>"
+            ),
+        ]
+    )
 
 
 @needs_sandbox
-def test_profile_blocks_writes_and_network(tmp_path):
-    def run(*argv):
-        full = [extract._SANDBOX, "-p", extract._PROFILE, *argv]
-        return subprocess.run(full, capture_output=True, timeout=20, check=False)
+@needs_tool
+@pytest.mark.parametrize(
+    "content,want",
+    [
+        (pdf("Hello"), "Hello"),  # Helvetica, not embedded
+        (pdf("Hello").replace(b"/Helvetica", b"/NoSuchFon"), "Hello"),
+        (cid_pdf("D6D0CEC4"), "\u4e2d\u6587"),
+    ],
+    ids=["latin", "unknown font", "cid"],
+)
+def test_real_tool_gives_text_under_the_sandbox(take, content, want):
+    assert take("a.pdf", content) == want
 
-    assert run("/usr/bin/true").returncode == 0
-    assert run("/usr/bin/touch", str(tmp_path / "blocked")).returncode != 0
-    assert not (tmp_path / "blocked").exists()
-    bind = "import socket; socket.socket().bind(('127.0.0.1', 0))"
-    out = run(sys.executable, "-I", "-c", bind)
-    assert out.returncode != 0 and b"PermissionError" in out.stderr
+
+# What a taken-over tool could try. System binaries stand in for it: each is "the tool" of
+# the real profile, and each attempt must succeed once the one rule is loosened.
+
+
+def sandboxed(tool, *args, profile=None, **kw):
+    argv = [extract._SANDBOX, "-D", f"TOOL={tool}", "-p", profile or extract._PROFILE]
+    return subprocess.run([*argv, tool, *args], capture_output=True, timeout=20, check=False, **kw)
+
+
+LOOSE_READ = "(allow file-read*)"
+
+
+@needs_sandbox
+def test_sandbox_refuses_to_read_a_user_file(tmp_path):
+    secret = tmp_path / "secret"
+    secret.write_text(CANARY)
+    out = sandboxed("/bin/cat", str(secret))
+    assert out.returncode == 1 and b"not permitted" in out.stderr and out.stdout == b""
+    loose = sandboxed("/bin/cat", str(secret), profile=extract._PROFILE + LOOSE_READ)
+    assert loose.stdout == CANARY.encode()
+
+
+@needs_sandbox
+@pytest.mark.parametrize("root", ["/Users", "/Volumes", "/private/tmp", "/private/var/folders"])
+def test_sandbox_refuses_the_places_with_user_data(root):
+    assert sandboxed("/bin/ls", root).returncode != 0
+    assert sandboxed("/bin/ls", root, profile=extract._PROFILE + LOOSE_READ).returncode == 0
+
+
+@needs_sandbox
+def test_sandbox_refuses_to_write(tmp_path):
+    target = tmp_path / "blocked"
+    assert sandboxed("/usr/bin/touch", str(target)).returncode != 0
+    assert not target.exists()
+    sandboxed("/usr/bin/touch", str(target), profile=extract._PROFILE + "(allow file-write*)")
+    assert target.exists()
+
+
+@needs_sandbox
+def test_sandbox_refuses_to_signal_another_process():
+    victim = subprocess.Popen(["/bin/sleep", "30"])  # this test's own child
+    try:
+        out = sandboxed("/bin/kill", "-TERM", str(victim.pid))
+        assert out.returncode != 0 and b"not permitted" in out.stderr
+        assert victim.poll() is None
+        loose = extract._PROFILE + "(allow signal)"
+        assert sandboxed("/bin/kill", "-TERM", str(victim.pid), profile=loose).returncode == 0
+        assert victim.wait(5) == -15
+    finally:
+        victim.kill()
+        victim.wait(5)
+
+
+@needs_sandbox
+def test_sandbox_refuses_to_fork():
+    script = "(echo forked); echo end"
+    assert b"forked" not in sandboxed("/bin/bash", "-c", script).stdout
+    loose = extract._PROFILE + "(allow process-fork)"
+    assert sandboxed("/bin/bash", "-c", script, profile=loose).stdout == b"forked\nend\n"
+
+
+@needs_sandbox
+def test_sandbox_runs_no_other_program():
+    out = sandboxed("/bin/bash", "-c", "exec /bin/echo other")
+    assert out.returncode != 0 and out.stdout == b""
+    loose = extract._PROFILE + '(allow process-exec)(allow file-read* (literal "/bin/echo"))'
+    assert sandboxed("/bin/bash", "-c", "exec /bin/echo other", profile=loose).stdout == b"other\n"
+
+
+@needs_sandbox
+def test_sandbox_refuses_the_network():
+    with socket.socket() as server:
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = str(server.getsockname()[1])
+        assert sandboxed("/usr/bin/nc", "-z", "127.0.0.1", port).returncode != 0
+        loose = extract._PROFILE + "(allow network*)"
+        assert sandboxed("/usr/bin/nc", "-z", "127.0.0.1", port, profile=loose).returncode == 0
+
+
+def may(profile: str, operation: str) -> bool:
+    """Ask the kernel about a sandboxed, waiting child of this test; nothing is attempted."""
+    lib = ctypes.CDLL("/usr/lib/system/libsystem_sandbox.dylib")
+    quiet = ctypes.c_int.in_dll(lib, "SANDBOX_CHECK_NO_REPORT").value
+    argv = [extract._SANDBOX, "-D", "TOOL=/bin/cat", "-p", profile, "/bin/cat"]
+    child = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    try:
+        child.stdin.write(b"x")
+        child.stdin.flush()
+        assert child.stdout.read(1) == b"x"  # the profile is in force
+        return lib.sandbox_check(child.pid, operation.encode(), quiet) == 0
+    finally:
+        child.stdin.close()
+        child.wait(5)
+        child.stdout.close()
+
+
+@needs_sandbox
+@pytest.mark.parametrize(
+    "operation",
+    ["lsopen", "appleevent-send", "mach-lookup", "user-preference-write", "job-creation"],
+)
+def test_sandbox_refuses_to_reach_other_programs(operation):
+    assert not may(extract._PROFILE, operation)
+    assert may(extract._PROFILE + f"(allow {operation})", operation)
+
+
+# --- PDF: limits on the child ---
+
+
+def test_cpu_limit_stops_a_spinning_tool(take, tool, monkeypatch):
+    monkeypatch.setattr(extract, "_CPU_SECONDS", 1)
+    tool("while :; do :; done")
+    start = time.monotonic()
+    assert take("a.pdf", "x", timeout=30) is None
+    assert time.monotonic() - start < 15
+
+
+def test_tool_gets_the_limits(take, tool):
+    assert (extract._CPU_SECONDS, extract._MEMORY_KB) == (20, 1024**2)
+    tool("echo $(ulimit -t) $(ulimit -v)")
+    memory = str(extract._MEMORY_KB) if sys.platform == "linux" else "unlimited"
+    assert take("a.pdf", "x") == f"{extract._CPU_SECONDS} {memory}"
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="macOS honours no memory limit")
+def test_memory_limit_stops_a_greedy_tool(take, tool):
+    code = f"bytearray({2 * extract._MEMORY_KB * 1024}); print(1)"
+    tool(f"exec '{sys.executable}' -I -c '{code}'")
+    assert take("a.pdf", "x") is None
 
 
 # --- PDF: the child process (a stand-in tool, no sandbox) ---

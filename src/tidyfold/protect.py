@@ -18,7 +18,8 @@ Order of checks in `protection`; the first hit wins, and the safest class comes 
 6. FREE.
 
 A category folder of the run (`category=True`) is a UNIT only by a strong marker (or as a cloud
-placeholder): sorted project files in it must not lock it.
+placeholder): sorted project files in it must not lock it. It is never skipped as young or
+unfinished: a move into it must not lock it either.
 """
 
 import enum
@@ -89,6 +90,9 @@ BUNDLE_SUFFIXES = (
     ".lrlibrary",
     ".lrdata",
     ".sparsebundle",
+    ".scriv",
+    ".vmwarevm",
+    ".utm",
 )
 """A folder with such a name is a macOS package: moved as a whole and never opened."""
 
@@ -156,6 +160,7 @@ REFUSALS = {
     "unfinished_download": "the folder or a folder above it is an unfinished download",
     "cloud_folder": "the folder or a folder above it is not downloaded from the cloud",
     "marker": "the folder or a folder above it is a repository or a vault",
+    "protected_pattern": "the folder or a folder above it is protected by protect_extra",
     "other_owner": "the folder belongs to another user",
     "not_writable": "the folder is not writable",
 }
@@ -184,7 +189,9 @@ def _weak(name: str) -> bool:
 
 
 def _extra(name: str, extra: Sequence[str]) -> bool:
-    return any(fnmatchcase(names.key(name), names.key(pattern)) for pattern in extra)
+    """A protected name: equal to an entry (`Privat [alt]` is a name too) or matched by it."""
+    key = names.key(name)
+    return any(key == p or fnmatchcase(key, p) for p in map(names.key, extra))
 
 
 def _homes() -> list[str]:
@@ -281,10 +288,12 @@ def protection(
 
     if not is_dir and _weak(name):
         return Verdict(Klass.SKIP, "loose_marker")
-    if _ends(name, DOWNLOAD_SUFFIXES):
-        return Verdict(Klass.SKIP, "unfinished_download")
-    if now - max(st.st_mtime, st.st_ctime) < young_seconds:
-        return Verdict(Klass.SKIP, "too_young")
+    # a category folder is young after every file moved into it
+    if not (category and is_dir):
+        if _ends(name, DOWNLOAD_SUFFIXES):
+            return Verdict(Klass.SKIP, "unfinished_download")
+        if now - max(st.st_mtime, st.st_ctime) < young_seconds:
+            return Verdict(Klass.SKIP, "too_young")
 
     if stat.S_ISLNK(st.st_mode):
         return Verdict(Klass.SYMLINK, "symlink")
@@ -328,6 +337,16 @@ def _own_temp(real: str) -> bool:
     return _within(real, temp) and os.stat(temp).st_uid == os.geteuid()
 
 
+def _device(path: str) -> int:
+    return os.lstat(path).st_dev
+
+
+def _volume_root(path: str) -> bool:
+    """True for "/" and for the top folder of a mounted volume (`path` is a real path)."""
+    parent = os.path.dirname(path)
+    return parent == path or _device(path) != _device(parent)
+
+
 def _on_media(real: str) -> bool:
     """True if the nearest mount root of `real` is a volume at /run/media/<user>/<volume>."""
     cur = real
@@ -349,19 +368,21 @@ def _system(real: str) -> bool:
 
 
 def _node_refusal(real: str, st: os.stat_result, home: Path) -> str:
-    """Rules about where the folder is."""
-    if os.path.samestat(st, os.stat(home)):
+    """Rules about where the folder is. The home rules hold for every home of `_homes` too."""
+    homes = [home, *map(Path, _homes())]
+    if any(_is(st, str(h)) for h in homes):
         return "home"
     if any(_is(st, node) for node in EXACT_NODES):
         return "system_folder"
-    if _within(str(home), real):
+    if any(os.path.exists(h) and _within(str(h), real) for h in homes):
         return "contains_home"
-    if os.path.ismount(real):
+    if _volume_root(real):
         return "mount_root"
-    library = home / "Library"
-    drive = library / "Mobile Documents" / "com~apple~CloudDocs"
-    if _within(real, library) and not _within(real, drive):
-        return "library"
+    for h in homes:
+        library = h / "Library"
+        drive = library / "Mobile Documents" / "com~apple~CloudDocs"
+        if _within(real, library) and not _within(real, drive):
+            return "library"
     if _system(real):
         return "system_folder"
     return ""
@@ -390,8 +411,8 @@ def _own_refusal(
     return ""
 
 
-def _chain_link_refusal(cur: str, home: Path) -> str:
-    """The target or one folder above it: hidden, container, package or strong marker."""
+def _chain_link_refusal(cur: str, home: Path, extra: Sequence[str]) -> str:
+    """The target or one folder above it: hidden, container, package, protected or marker."""
     name = os.path.basename(cur)
     st = os.lstat(cur)
     if name.startswith("."):
@@ -406,6 +427,8 @@ def _chain_link_refusal(cur: str, home: Path) -> str:
         return "unfinished_download"
     if icloud.of_stat(st).cloud:
         return "cloud_folder"
+    if _extra(name, extra):
+        return "protected_pattern"
     listed = _listing(cur, st)
     if listed is None:
         return "unreadable"
@@ -414,8 +437,23 @@ def _chain_link_refusal(cur: str, home: Path) -> str:
     return ""
 
 
-def _chain_refusal(real: str, st: os.stat_result, home: Path) -> str:
-    """The target and every folder above it, up to but excluding home or the mount root."""
+def _volume_refusal(top: str, extra: Sequence[str]) -> str:
+    """The top folder of the volume the target is on: protected, or a repository or vault."""
+    if _extra(os.path.basename(top), extra):
+        return "protected_pattern"
+    listed = _listing(top, os.lstat(top))
+    if listed is None:
+        return "unreadable"
+    if any(_one_of(n, STRONG_MARKERS) for n in listed):
+        return "marker"
+    return ""
+
+
+def _chain_refusal(real: str, st: os.stat_result, home: Path, extra: Sequence[str]) -> str:
+    """The target and every folder above it, up to home (excluded) or the volume's top folder.
+
+    "/" itself is not looked at.
+    """
     if st.st_uid != os.geteuid():
         return "other_owner"
     needed = stat.S_IWUSR | stat.S_IXUSR
@@ -424,27 +462,30 @@ def _chain_refusal(real: str, st: os.stat_result, home: Path) -> str:
     home_st = os.stat(home)
     cur = real
     while True:
-        reason = _chain_link_refusal(cur, home)
+        reason = _chain_link_refusal(cur, home, extra)
         if reason:
             return reason
         cur = os.path.dirname(cur)
-        if os.path.ismount(cur) or os.path.samestat(os.stat(cur), home_st):
+        if os.path.samestat(os.stat(cur), home_st):
             return ""
+        if _volume_root(cur):
+            return "" if cur == os.path.dirname(cur) else _volume_refusal(cur, extra)
 
 
 def root_ok(
-    path: Path,
+    path: str,
     *,
     data_root: Path | None,
     code_root: Path,
     home: Path,
     env: Mapping[str, str],
+    extra: Sequence[str],
 ) -> tuple[str, tuple[int, int]]:
     """Real path and (dev, ino) of a folder that may be sorted, else `RootRefused`.
 
     All comparisons are by (dev, ino), so links, firmlinks and other spellings change nothing.
     """
-    if str(path) in ("", "."):  # Path("") is Path(".")
+    if path == "":  # realpath would answer with the current folder; Path("") is Path(".")
         raise RootRefused("empty")
     try:
         real = _short_form(os.path.realpath(path, strict=True))
@@ -457,7 +498,7 @@ def root_ok(
         reason = (
             _node_refusal(real, st, home)
             or _own_refusal(real, data_root, code_root, home, env)
-            or _chain_refusal(real, st, home)
+            or _chain_refusal(real, st, home, extra)
         )
     except (OSError, ValueError):
         raise RootRefused("unreadable") from None

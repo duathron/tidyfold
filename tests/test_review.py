@@ -1,0 +1,638 @@
+"""A14: the merge of rows and answers, the review output and the `answer` command."""
+
+import json
+import os
+import subprocess
+from dataclasses import replace
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from leakfix import leak_violations, make_fixture
+
+from tidyfold import approve, cli, ledger, lock, plan, review, run
+from tidyfold.backend import Answer
+
+CATS = [
+    {
+        "name": "Dokumente",
+        "description": "Texte Briefe und andere Schriften",
+        "extensions": [".txt"],
+    },
+    {
+        "name": "Medien",
+        "description": "Bilder Filme Musik und Tonaufnahmen",
+        "extensions": [".jpg"],
+    },
+    {
+        "name": "Software",
+        "description": "Programme und Pakete zum Installieren",
+        "extensions": [".dmg"],
+    },
+]
+SUBS = [
+    {
+        "name": "Briefe",
+        "description": "Geschriebene Briefe an andere Leute",
+        "extensions": [".txt"],
+    },
+    {"name": "Notizen", "description": "Kurze eigene Notizen und Listen", "extensions": [".md"]},
+]
+
+
+def model(pct=90, label=None, yes=90):
+    """A stand-in for `backend.ask`; `label` None picks the first offered one."""
+
+    def ask(kind, question, text, choices=None):
+        if kind == "yesno":
+            return Answer("yes", yes, yes)
+        return Answer(label or next(iter(choices)), pct, None)
+
+    return ask
+
+
+class World:
+    def __init__(self, tmp_path, capfd):
+        self.capfd = capfd
+        self.tmp = tmp_path
+        self.root = cli.data_dir()
+        (self.root / "data" / "categories.json").write_text(json.dumps(CATS))
+        self.target = tmp_path / "target"
+        self.target.mkdir()
+
+    def put(self, rel, text="x"):
+        path = self.target / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text)
+        return path
+
+    def start(self, *, private=False, **overrides):
+        real, key = lock.resolve(self.target)
+        overrides = {"young_seconds": 0, **overrides}
+        self.run = run.create(self.root, real, key, overrides=overrides, private=private)
+        return self.run
+
+    def plan(self, ask=None):
+        if not hasattr(self, "run"):
+            self.start()
+        with plan.hold(self.run):
+            return plan.plan_run(self.run, ask or model())
+
+    def cli(self, *argv, rc=0):
+        self.capfd.readouterr()
+        got = cli.main(list(argv))
+        out, err = self.capfd.readouterr()
+        assert got == rc, (got, out, err)
+        return json.loads(out) if out else err
+
+    def answer(self, *argv, rc=0):
+        return self.cli("answer", self.run.id, *argv, rc=rc)
+
+    def review(self):
+        return self.cli("review", self.run.id)
+
+    def rows(self):
+        return {r.src: r for r in review.effective_rows(self.run)}
+
+    def n(self, src):
+        return str(self.rows()[src].n)
+
+    def private(self, name="review.json"):
+        return self.run.root / self.run.rel / "private" / name
+
+    def moved(self, row, op="move", whole=False):
+        line = {"op": op, "state": "done", "src": row.src, "dst": f"{row.dst}/x"}
+        line |= {"dev": row.dev, "ino": row.ino, "whole": whole}
+        self.run.open_journal().append(line)
+
+    def subs(self, cats=SUBS):
+        path = self.tmp / "subs.json"
+        path.write_text(json.dumps(cats))
+        return str(path)
+
+
+@pytest.fixture(autouse=True)
+def no_dialog(monkeypatch):
+    """Whatever the code does, no test can put a dialog on the screen."""
+    fake = SimpleNamespace(
+        run=lambda *a, **k: pytest.fail("a real program would have been started"),
+        DEVNULL=subprocess.DEVNULL,
+        PIPE=subprocess.PIPE,
+        SubprocessError=subprocess.SubprocessError,
+    )
+    monkeypatch.setattr(approve, "subprocess", fake)
+
+
+@pytest.fixture
+def world(tmp_path, capfd):
+    return World(tmp_path, capfd)
+
+
+def stored(world):
+    return run.entry_answers(world.run)
+
+
+# -- the merge --------------------------------------------------------------------------------
+
+
+def test_answers_are_merged_by_identity(world):
+    for name in ("a.txt", "b.txt", "c.txt"):
+        world.put(name)
+    world.put("ordner/eins")
+    world.plan(model(yes=10))  # the folder is unclear
+    assert world.rows()["ordner"].dst is None and not review.movable(world.rows()["ordner"])
+    world.answer("--row", world.n("a.txt"), "--to", "medien")
+    world.answer("--row", world.n("b.txt"), "--skip")
+    world.answer("--row", world.n("ordner"), "--whole", "--to", "Software")
+    got = world.rows()
+    a, b, c, folder = (got[k] for k in ("a.txt", "b.txt", "c.txt", "ordner"))
+    assert (a.dst, a.how, a.sure, review.movable(a)) == ("Medien", "manual", True, True)
+    assert (b.how, review.movable(b)) == ("skip", False)
+    assert (c.dst, c.how) == ("Dokumente", "rule")
+    assert (folder.dst, folder.whole, folder.how) == ("Software", True, "manual")
+
+
+def test_a_folder_given_a_destination_moves_as_one_piece(world):
+    world.put("ordner/eins")
+    world.plan(model(yes=10))
+    world.answer("--row", "1", "--to", "Software")
+    assert world.rows()["ordner"].whole is True
+
+
+def test_answer_survives_new_numbers_and_new_code(world, monkeypatch):
+    """T16: the answer follows the inode, not the row number."""
+    kept = world.put("b.txt")
+    world.plan()
+    old = world.rows()["b.txt"]
+    world.answer("--row", str(old.n), "--skip")
+    monkeypatch.setattr(ledger, "code_hash", lambda pkg_dir=None: "f" * 64)
+    world.put("a.txt")
+    world.plan()
+    got = world.rows()
+    assert got["b.txt"].n != old.n
+    assert got["b.txt"].how == "skip" and got["a.txt"].how == "rule"
+    # another file under the same name: the answer applies to nothing
+    held = world.tmp / "held"
+    kept.rename(held)
+    world.put("b.txt", "other")
+    world.plan()
+    assert world.rows()["b.txt"].how == "rule"
+
+
+def test_newer_row_of_a_path_replaces_the_older(world):
+    path = world.put("a.txt")
+    world.plan()
+    path.rename(world.tmp / "held")
+    world.put("a.txt", "new")
+    world.plan()
+    assert [(r.src, r.n) for r in review.effective_rows(world.run)] == [("a.txt", 2)]
+    assert len(review.effective_rows(world.run, include_done=True)) == 2
+
+
+def test_moved_rows_are_left_out_unless_asked(world):
+    world.put("a.txt")
+    world.put("b.txt")
+    world.plan()
+    world.moved(world.rows()["a.txt"])
+    assert list(world.rows()) == ["b.txt"]
+    assert len(review.effective_rows(world.run, include_done=True)) == 2
+
+
+def test_an_undone_move_is_offered_again_and_a_second_move_is_not(world):
+    """T21, with a journal written by hand: move, undo, move."""
+    world.put("a.txt")
+    world.plan()
+    row = world.rows()["a.txt"]
+    world.moved(row)
+    assert world.rows() == {}
+    world.moved(row, op="undo_move")
+    assert world.rows() == {"a.txt": row} and review.movable(row)
+    assert world.review()["ready"] == 1
+    world.moved(row)
+    assert world.rows() == {}
+
+
+def _as_project(world):
+    world.put("ordner/.git/HEAD")
+
+
+def _as_pattern(world):
+    path = world.root / "data" / "config.json"
+    path.write_text(json.dumps({"protect_extra": ["ordner"]}))
+    world.run = run.load(world.root, world.run.id)
+    world.plan(model(yes=10))  # other settings: the old rows are refused until then
+
+
+@pytest.mark.parametrize("change", [_as_project, _as_pattern])
+def test_a_folder_that_became_protected_after_open_stays_visible(world, change):
+    world.put("ordner/innen.txt")
+    world.plan(model(yes=10))
+    world.answer("--row", "1", "--open")
+    assert world.rows() == {}  # null control: an openable folder drops out
+    change(world)
+    for _ in range(2):  # before and after planning again
+        row = world.rows()["ordner"]
+        assert (row.how, row.dst, row.reason) == ("ask", None, "cannot_open")
+        assert not review.movable(row)
+        assert [a["name"] for a in world.review()["attention"]] == ["ordner"]
+        world.plan(model(yes=10))
+    world.answer("--row", str(row.n), "--skip")
+    assert world.rows()["ordner"].how == "skip"
+
+
+def test_open_on_a_row_that_is_whole_keeps_it(world):
+    (world.tmp / "away").mkdir()
+    world.start()
+    (world.target / "verweis").symlink_to(world.tmp / "away")
+    world.plan()
+    row = world.rows()["verweis"]
+    assert row.whole
+    run.record_entry(world.run, row.src, row.dev, row.ino, "open")
+    got = world.rows()["verweis"]
+    assert (got.how, got.dst, got.reason) == ("ask", None, "cannot_open")
+
+
+def test_open_does_not_drop_a_folder_that_moves_as_a_whole(world, monkeypatch):
+    """Nothing protects it, but it was moved as one piece before: it is never looked into."""
+    world.put("ordner/innen.txt")
+    world.plan(model(yes=10))
+    world.answer("--row", "1", "--open")
+    assert world.rows() == {}  # null control
+    whole = [replace(r, whole=True) for r in plan.rows(world.run)]
+    monkeypatch.setattr(plan, "rows", lambda run: whole)
+    assert world.rows()["ordner"].reason == "cannot_open"
+
+
+def test_a_destination_that_left_the_list_is_asked_again(world):
+    world.put("a.txt")
+    world.plan()
+    assert review.movable(world.rows()["a.txt"])
+    changed = [dict(CATS[0], name="Schriften"), *CATS[1:]]
+    (world.root / "data" / "categories.json").write_text(json.dumps(changed))
+    row = world.rows()["a.txt"]
+    assert (row.dst, row.how, row.sure, row.reason) == (None, "ask", False, "invalid_destination")
+
+
+# -- review -----------------------------------------------------------------------------------
+
+
+def test_review_output_and_file(world):
+    for i in range(7):
+        world.put(f"d{i}.txt")
+    world.put("unsicher.bin")
+    world.put("belegt.txt")
+    world.put("Dokumente/belegt.txt")
+    world.put("weg.txt")
+    world.plan(model(pct=10))
+    (world.target / "weg.txt").rename(world.tmp / "weg")
+    got = world.review()
+    docs = next(d for d in got["destinations"] if d["to"] == "Dokumente")
+    assert (docs["count"], docs["sure"], len(docs["examples"])) == (9, 9, 5)
+    attention = {a["name"]: a for a in got["attention"]}
+    assert set(attention) == {"unsicher.bin", "belegt.txt", "weg.txt"}
+    assert attention["unsicher.bin"]["to"] == "_Unklar"
+    assert attention["belegt.txt"]["problem"] == "exists"
+    assert attention["weg.txt"] == {
+        **attention["weg.txt"],
+        "problem": "stale",
+        "hint": "run plan again",
+    }
+    assert got["ready"] == 8  # 7 files and the unsure one; never the taken name or the gone one
+    ready = review.ready_rows(review.check(world.run))
+    assert got["hash"] == review.list_hash(world.run, ready)
+    assert {r.src for r in ready} == {*(f"d{i}.txt" for i in range(7)), "unsicher.bin"}
+    path = Path(got["file"])
+    assert path.is_absolute() and path == world.private()
+    assert path.stat().st_mode & 0o777 == 0o600
+    rows = json.loads(path.read_text())
+    assert [r["n"] for r in rows] == sorted(r["n"] for r in rows) and len(rows) == 10
+
+
+def test_two_entries_with_one_name_for_one_folder_are_not_movable(world):
+    world.put("x/gleich.txt")
+    world.put("y/gleich.txt")
+    world.put("x/allein.txt")
+    world.start()
+    world.plan(model(yes=10))
+    for folder in ("x", "y"):
+        world.answer("--row", world.n(folder), "--open")
+    world.plan()
+    checked = {row.src: problem for row, problem in review.check(world.run)}
+    assert checked == {
+        "x/gleich.txt": "same_target",
+        "y/gleich.txt": "same_target",
+        "x/allein.txt": "",
+    }
+    world.answer("--row", world.n("y/gleich.txt"), "--skip")
+    assert {p for _, p in review.check(world.run)} == {""}
+
+
+def test_destination_that_is_no_folder_blocks(world):
+    world.put("a.txt")
+    world.plan()
+    assert [p for _, p in review.check(world.run)] == [""]
+    (world.tmp / "elsewhere").mkdir()
+    (world.target / "Dokumente").symlink_to(world.tmp / "elsewhere")
+    checked = [p for r, p in review.check(world.run) if r.src == "a.txt"]
+    assert checked == ["blocked"]
+    assert review.ready_rows(review.check(world.run)) == []
+
+
+def test_changed_file_is_stale(world):
+    path = world.put("a.txt")
+    world.plan()
+    assert world.review()["totals"]["stale"] == 0
+    path.write_text("longer than before")
+    got = world.review()
+    assert got["totals"]["stale"] == 1 and got["ready"] == 0
+
+
+def test_private_review_shows_placeholders_only(world):
+    world.put("geheimname.txt")
+    world.put("geheimordner/x")
+    world.start(private=True)
+    world.plan(model(yes=10))
+    world.capfd.readouterr()
+    assert cli.main(["review", world.run.id]) == 0
+    out = world.capfd.readouterr().out
+    assert "entry-" in out and "geheim" not in out
+    assert json.loads(out)["file"] == str(world.private())
+    assert "geheimname" in world.private().read_text()
+
+
+def test_names_that_mislead_stay_escaped_in_the_file(world):
+    name = "a\u202etxt.exe"
+    world.put(name)
+    world.plan()
+    world.review()
+    text = world.private().read_text()
+    assert "\u202e" not in text and "\\u202e" in text
+    assert json.loads(text)[0]["src"] == name
+
+
+# -- answer --row ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("dest", ["Medien/Musik", "Musik", "../x", "Dokumente/Sonstiges", ""])
+def test_invalid_destination_names_the_valid_ones(world, dest):
+    world.put("a.txt")
+    world.plan()
+    err = world.answer("--row", "1", "--to", dest, rc=2)
+    assert "Dokumente, Medien, Software, _Unklar" in err
+    assert stored(world) == {}
+
+
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--row", "1"],
+        ["--row", "1", "--to", "Medien", "--skip"],
+        ["--row", "1", "--skip", "--open"],
+        ["--row", "1", "--whole"],
+        ["--row", "1", "--whole", "--skip"],
+        ["--row", "1", "--open", "--to", "Medien"],
+        ["--row", "1", "--skip", "--subcategories", "f"],
+        ["--folder", "Medien"],
+        ["--folder", "Medien", "--subcategories", "f", "--skip"],
+        ["--from-file", "--skip"],
+        ["--row", "99", "--skip"],
+    ],
+)
+def test_one_way_of_answering(world, argv):
+    world.put("ordner/eins")
+    world.plan(model(yes=10))
+    world.answer(*argv, rc=2)
+    assert stored(world) == {}
+
+
+@pytest.mark.parametrize("flag", [["--open"], ["--whole", "--to", "Medien"]])
+def test_whole_and_open_are_for_folders(world, flag):
+    world.put("a.txt")
+    world.plan()
+    assert "folders only" in world.answer("--row", "1", *flag, rc=2)
+    assert stored(world) == {}
+
+
+def test_open_then_plan_sorts_the_content(world):
+    """T20, the answer side of `--open`."""
+    world.put("ordner/innen.txt")
+    world.plan(model(yes=10))
+    world.answer("--row", "1", "--open")
+    assert world.rows() == {}
+    world.plan()
+    row = world.rows()["ordner/innen.txt"]
+    assert (row.folder, row.dst) == ("", "Dokumente")
+
+
+def _project(world):
+    world.put("ordner/.git/HEAD")
+
+
+def _link(world):
+    (world.target / "ordner").rename(world.tmp / "away")
+    (world.target / "ordner").symlink_to(world.tmp / "away")
+
+
+def _replaced(world):
+    (world.target / "ordner").rename(world.tmp / "away")
+    world.put("ordner/neu")
+
+
+def _moved_whole_before(world):
+    row = world.rows()["ordner"]
+    world.moved(replace(row, src="elsewhere", dst="Software"), whole=True)
+
+
+@pytest.mark.parametrize("change", [_project, _link, _replaced, _moved_whole_before])
+def test_open_is_judged_on_the_entry_as_it_is_now(world, change):
+    world.put("ordner/innen.txt")
+    world.plan(model(yes=10))
+    change(world)
+    assert "cannot be opened" in world.answer("--row", "1", "--open", rc=2)
+    assert stored(world) == {}
+
+
+@pytest.mark.parametrize("klass", ["cloud_folder", "protected_pattern"])
+def test_open_refuses_a_unit_for_any_reason(world, monkeypatch, klass):
+    world.put("ordner/innen.txt")
+    world.plan(model(yes=10))
+    real = plan.protect.protection
+
+    def judged(fd, name, st, **kw):
+        if name == "ordner":
+            return plan.protect.Verdict(plan.protect.Klass.UNIT, klass)
+        return real(fd, name, st, **kw)
+
+    monkeypatch.setattr(plan.protect, "protection", judged)
+    world.answer("--row", "1", "--open", rc=2)
+    assert stored(world) == {}
+
+
+# -- answer --folder -------------------------------------------------------------------------
+
+
+def test_subcategories_and_level_two(world):
+    """T20: level 2 from the answer side."""
+    world.put("Dokumente/brief.txt")
+    world.put("neu.txt")
+    got = world.cli(
+        "answer", world.start().id, "--folder", "dokumente", "--subcategories", world.subs()
+    )
+    assert got["folder"] == "Dokumente" and got["subcategories"] == ["Briefe", "Notizen"]
+    world.plan()
+    deep = world.rows()["Dokumente/brief.txt"]
+    assert (deep.level, deep.dst) == (2, "Dokumente/Briefe")
+    n = str(deep.n)
+    world.answer("--row", n, "--to", "Dokumente/sonstiges")
+    assert world.rows()["Dokumente/brief.txt"].dst == "Dokumente/Sonstiges"
+    err = world.answer("--row", n, "--to", "Medien", rc=2)  # a level 1 folder
+    assert "Dokumente/Briefe, Dokumente/Notizen, Dokumente/Sonstiges" in err
+    world.answer("--row", world.n("neu.txt"), "--to", "Dokumente/Briefe", rc=2)
+
+
+@pytest.mark.parametrize(
+    "folder", ["Nichts", "_Unklar", "Dokumente/Sonstiges", "Dokumente/Briefe", ""]
+)
+def test_subcategories_need_a_category_folder(world, folder):
+    world.start()
+    world.answer("--folder", folder, "--subcategories", world.subs(), rc=2)
+    assert run.subcategories(world.run) == {}
+
+
+def test_depth_is_limited(world):
+    world.start(max_depth=2)
+    world.answer("--folder", "Dokumente", "--subcategories", world.subs())
+    err = world.answer("--folder", "Dokumente/Briefe", "--subcategories", world.subs(), rc=2)
+    assert "Release 2" in err
+    assert list(run.subcategories(world.run)) == ["Dokumente"]
+
+
+@pytest.mark.parametrize(
+    "content",
+    [b"not json", b'{"a": 1}', json.dumps(SUBS[:1]).encode(), b"x" * (1 << 20) + b"x", None],
+    ids=["text", "object", "one-alone", "huge", "fifo"],
+)
+def test_bad_subcategory_file_stores_nothing(world, content):
+    world.start()
+    path = world.tmp / "subs.json"
+    if content is None:
+        os.mkfifo(path)
+    else:
+        path.write_bytes(content)
+    world.answer("--folder", "Dokumente", "--subcategories", str(path), rc=2)
+    assert run.subcategories(world.run) == {}
+
+
+# -- answer --from-file -----------------------------------------------------------------------
+
+
+def reviewed(world):
+    for name in ("a.txt", "b.txt", "c.txt"):
+        world.put(name)
+    world.plan()
+    world.review()
+    return json.loads(world.private().read_text())
+
+
+def save(world, rows):
+    world.private().write_text(json.dumps(rows))
+
+
+def test_from_file_stores_the_changed_rows_only(world):
+    rows = reviewed(world)
+    rows[0]["to"] = "Medien"
+    rows[1]["to"] = "skip"
+    save(world, rows)
+    assert world.answer("--from-file")["answered"] == 2
+    got = world.rows()
+    assert (got["a.txt"].dst, got["b.txt"].how, got["c.txt"].how) == ("Medien", "skip", "rule")
+    assert len(stored(world)) == 2
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("src", "b.txt"),
+        ("n", 7),
+        ("sure", 1),
+        ("whole", True),
+        ("to", "Musik"),
+        ("to", None),
+        ("to", 3),
+        ("to", "Dokumente/Sonstiges"),
+        ("extra", 1),
+    ],
+)
+def test_one_bad_row_stores_nothing(world, field, value):
+    rows = reviewed(world)
+    rows[0]["to"] = "Medien"  # a good change before the bad one
+    rows[2][field] = value
+    save(world, rows)
+    assert "row 3" in world.answer("--from-file", rc=2)
+    assert stored(world) == {}
+    # null control: without the bad row the good change is stored
+    rows = json.loads(world.private("review.sent.json").read_text())
+    rows[0]["to"] = "Medien"
+    save(world, rows)
+    assert world.answer("--from-file")["answered"] == 1
+
+
+@pytest.mark.parametrize("edit", [lambda r: r[:-1], lambda r: [*r, r[0]], lambda r: {"rows": r}])
+def test_rows_added_or_removed_stores_nothing(world, edit):
+    rows = reviewed(world)
+    rows[0]["to"] = "Medien"
+    save(world, edit(rows))
+    world.answer("--from-file", rc=2)
+    assert stored(world) == {}
+
+
+def test_from_file_needs_a_review(world):
+    world.put("a.txt")
+    world.plan()
+    assert "run review first" in world.answer("--from-file", rc=2)
+
+
+def test_from_file_refuses_a_row_whose_entry_changed_since(world):
+    rows = reviewed(world)
+    rows[0]["to"] = "Medien"
+    save(world, rows)
+    (world.target / "a.txt").rename(world.tmp / "held")
+    world.put("a.txt", "other file")
+    world.plan()
+    assert "run review again" in world.answer("--from-file", rc=2)
+    assert stored(world) == {}
+
+
+def test_an_unchanged_row_does_not_take_back_a_later_answer(world):
+    reviewed(world)
+    world.answer("--row", "1", "--skip")
+    assert world.answer("--from-file")["answered"] == 0
+    assert world.rows()["a.txt"].how == "skip"
+
+
+# -- the lock and the leak witness -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("argv", [["review"], ["answer", "--row", "1", "--skip"], ["approve"]])
+def test_every_command_holds_the_run(world, argv):
+    world.put("a.txt")
+    world.plan()
+    with plan.hold(world.run):
+        assert "in use" in world.cli(argv[0], world.run.id, *argv[1:], rc=2)
+    assert stored(world) == {}
+
+
+@pytest.mark.parametrize("private", [False, True], ids=["plain", "private"])
+def test_leak_witness_of_these_commands(tmp_path, monkeypatch, private):
+    only = [c for c in cli.iter_commands() if c.name in ("review", "answer", "approve")]
+    assert len(only) == 3
+    monkeypatch.setattr(cli, "iter_commands", lambda package=None: only)
+    fixture = tmp_path / "fixture"
+    make_fixture(fixture)
+    for folder in ("data", "home"):
+        (tmp_path / "w" / folder).mkdir(parents=True)
+    w = tmp_path / "w"
+    checked, violations = leak_violations(
+        None, None, fixture, w / "data", w / "home", private=private
+    )
+    assert (checked, violations) == (3, [])

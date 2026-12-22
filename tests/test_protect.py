@@ -1,6 +1,7 @@
 """protect: what may be touched. Real folders in tmp_path; system paths are only looked at."""
 
 import os
+import pwd
 import socket
 import sys
 import tempfile
@@ -347,9 +348,9 @@ def world(tmp_path):
     data = folder(tmp_path, "data")
 
     def ok(path, **kw):
-        args = {"data_root": data, "code_root": code, "home": home, "env": {}}
+        args = {"data_root": data, "code_root": code, "home": home, "env": {}, "extra": ()}
         args.update(kw)
-        return protect.root_ok(path, **args)
+        return protect.root_ok(os.fspath(path), **args)
 
     def refused(path, **kw) -> str:
         with pytest.raises(RootRefused) as e:
@@ -384,10 +385,21 @@ def test_refusal_is_a_user_error(world):
 
 def test_empty_missing_and_file(world):
     w, _, refused = world
-    assert refused(Path("")) == "empty"
+    assert refused("") == "empty"
     assert refused(w.home / "nope") == "missing"
     assert refused(Path("a\0b")) == "missing"
     assert refused(file(w.home, "f")) == "not_folder"
+
+
+def test_dot_is_the_current_folder_and_judged_like_it(world, monkeypatch):
+    w, ok, refused = world
+    d = folder(w.home, "Downloads")
+    monkeypatch.chdir(d)
+    st = os.stat(d)
+    assert ok(".") == (os.path.realpath(d), (st.st_dev, st.st_ino))
+    monkeypatch.chdir(w.home)
+    assert refused(".") == "home"
+    assert refused("") == "empty"
 
 
 def test_home_and_above(world):
@@ -533,17 +545,15 @@ def test_container_of_the_given_home(world):
     w, _, _ = world
     mobile = folder(w.tmp, "h2", "Library", "Mobile Documents")
     d = folder(mobile, "ABC~com~x")
-    assert protect._chain_link_refusal(str(d), w.tmp / "h2") == "app_container"
+    assert protect._chain_link_refusal(str(d), w.tmp / "h2", ()) == "app_container"
 
 
 def test_mount_root(world, monkeypatch):
     w, ok, refused = world
     vol = folder(w.tmp, "vol")
     sub = folder(vol, "sub")
-    real = os.path.ismount
-    monkeypatch.setattr(os.path, "ismount", lambda p: str(p) == os.path.realpath(vol) or real(p))
+    volume(monkeypatch, vol)
     assert refused(vol) == "mount_root"
-    folder(vol, ".git")  # the mount root itself is not judged as an ancestor
     assert ok(sub)
 
 
@@ -642,3 +652,169 @@ def test_unreadable_ancestor(world):
         assert refused(d) == "unreadable"
     finally:
         d.parent.chmod(0o700)
+
+
+@pytest.mark.parametrize("pattern", ["Downloads", "down*", "above", "ab?ve"])
+def test_protect_extra_holds_for_the_target_and_above(world, pattern):
+    w, ok, refused = world
+    d = folder(folder(w.home, "above"), "Downloads")
+    assert ok(d, extra=("elsewhere",))[0] == os.path.realpath(d)
+    assert refused(d, extra=(pattern,)) == "protected_pattern"
+
+
+def judged(parent: Path, name: str, **kw) -> Verdict:
+    fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        args = {"root_dev": st.st_dev, "extra": (), "young_seconds": 0, "now": 2**40}
+        args.update(kw)
+        return protect.protection(fd, name, st, **args)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("name", ["Privat [alt]", "a[1]", "what?"])
+def test_a_protected_name_is_protected_literally(world, name):
+    w, ok, refused = world
+    d = folder(w.home, name)
+    assert ok(d, extra=("Privat alt",))
+    assert refused(d, extra=(name,)) == "protected_pattern"
+    assert judged(w.home, name, extra=(name,)) == Verdict(Klass.UNIT, "protected_pattern")
+
+
+@pytest.mark.parametrize("name", ["Media", "x.download"])
+def test_a_category_folder_that_was_just_written_is_free(world, name):
+    w, _ok, _refused = world
+    put = folder(w.home, name)
+    file(put, "moved-in")
+    young = {"young_seconds": 3600, "now": os.stat(put).st_mtime}
+    assert judged(w.home, name, category=True, **young) == FREE
+    assert judged(w.home, name, **young).klass is Klass.SKIP
+    # only folders: a young loose file stays skipped
+    file(w.home, "f")
+    assert judged(w.home, "f", category=True, **young) == Verdict(Klass.SKIP, "too_young")
+    # the other rules stay
+    assert judged(w.home, name, category=True, extra=(), root_dev=-1).klass is Klass.NEVER
+    folder(put, ".git")
+    assert judged(w.home, name, category=True, **young) == Verdict(Klass.UNIT, "marker")
+
+
+def test_a_container_that_cannot_be_judged_is_one(world, monkeypatch):
+    w, _ok, _refused = world
+    folder(w.home, "a~b")
+    assert judged(w.home, "a~b") == FREE
+    real = os.stat
+
+    def stat(path, *args, **kw):
+        if str(path).endswith("Mobile Documents"):
+            raise PermissionError
+        return real(path, *args, **kw)
+
+    monkeypatch.setattr(os, "stat", stat)
+    assert judged(w.home, "a~b") == Verdict(Klass.NEVER, "app_container")
+
+
+def test_a_folder_swapped_while_its_chain_is_read_is_refused(world, monkeypatch):
+    w, _ok, refused = world
+    d = folder(w.home, "Downloads")
+    monkeypatch.setattr(protect, "_listing", lambda *a: None)
+    assert refused(d) == "unreadable"
+
+
+def test_the_data_volume_spelling_is_shortened_only_for_the_same_folder(world, monkeypatch):
+    w, _ok, _refused = world
+    volume_root = folder(w.tmp, "dv")
+    other = os.path.realpath(folder(w.tmp, "target"))
+    twin = Path(os.path.realpath(volume_root) + other)
+    twin.mkdir(parents=True)
+    monkeypatch.setattr(protect, "_DATA_VOLUME", os.path.realpath(volume_root))
+    assert protect._short_form(str(twin)) == str(twin)
+
+
+def volume(monkeypatch, top: Path) -> None:
+    """`top` and all below look like another device, as a mounted volume does."""
+    real = protect._device
+    inside = os.path.realpath(top)
+    monkeypatch.setattr(
+        protect,
+        "_device",
+        lambda p: -1 if p == inside or p.startswith(inside + os.sep) else real(p),
+    )
+
+
+@pytest.mark.parametrize("marker", [".git", ".obsidian"])
+def test_a_repository_or_vault_at_the_top_of_a_volume(world, monkeypatch, marker):
+    w, ok, refused = world
+    top = folder(w.tmp, "vol")
+    d = folder(folder(top, "a"), "b")
+    volume(monkeypatch, top)
+    assert refused(top) == "mount_root"
+    assert ok(d)[0] == os.path.realpath(d)
+    folder(top, marker)
+    assert refused(d) == "marker"
+    assert refused(d.parent) == "marker"
+
+
+def test_the_top_of_a_volume_can_be_a_protected_name(world, monkeypatch):
+    w, ok, refused = world
+    top = folder(w.tmp, "vol")
+    d = folder(top, "a")
+    volume(monkeypatch, top)
+    assert ok(d)
+    assert refused(d, extra=("vol",)) == "protected_pattern"
+
+
+def test_a_volume_top_that_changes_while_read_is_refused(world, monkeypatch):
+    w, _ok, refused = world
+    top = folder(w.tmp, "vol")
+    d = folder(top, "a")
+    volume(monkeypatch, top)
+    real = protect._listing
+    monkeypatch.setattr(
+        protect,
+        "_listing",
+        lambda name, st, parent_fd=None: (
+            None if name.endswith("vol") else real(name, st, parent_fd)
+        ),
+    )
+    assert refused(d) == "unreadable"
+
+
+def test_a_marker_above_the_volume_does_not_count(world, monkeypatch):
+    w, ok, _ = world
+    top = folder(w.tmp, "vol")
+    d = folder(top, "a")
+    folder(w.tmp, ".git")
+    volume(monkeypatch, top)
+    assert ok(d)
+
+
+@pytest.mark.parametrize("suffix", [".scriv", ".vmwarevm", ".utm"])
+def test_more_packages(world, suffix):
+    w, _ok, refused = world
+    assert refused(folder(folder(w.home, "x" + suffix), "inside")) == "bundle"
+
+
+def test_the_home_rules_hold_for_every_home_not_only_the_given_one(world, monkeypatch):
+    w, ok, refused = world
+    other = folder(folder(w.tmp, "accounts"), "me")
+    kept = folder(folder(other, "Library"), "x")
+    drive = folder(folder(folder(other, "Library"), "Mobile Documents"), "com~apple~CloudDocs")
+    plain = folder(other, "Downloads")
+    for d in (other, other.parent, kept):
+        assert ok(d)  # an ordinary folder as long as it is nobody's home
+    monkeypatch.setattr(protect, "_homes", lambda: [str(other), str(w.tmp / "gone")])
+    assert refused(other) == "home"
+    assert refused(other.parent) == "contains_home"
+    assert refused(kept) == "library"
+    assert refused(folder(drive, "ok")) == "app_container"  # its iCloud Drive: refused too
+    assert ok(plain)
+
+
+def test_the_user_database_names_a_home_too(world, monkeypatch):
+    w, _ok, refused = world
+    other = folder(w.tmp, "account")
+    entry = list(pwd.getpwuid(os.getuid()))
+    entry[5] = str(other)
+    monkeypatch.setattr(pwd, "getpwuid", lambda uid: pwd.struct_passwd(entry))
+    assert refused(other) == "home"

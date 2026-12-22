@@ -9,7 +9,6 @@ import shutil
 import stat
 from pathlib import Path
 
-import leakfix
 import pytest
 from leakfix import leak_violations, make_fixture
 
@@ -127,7 +126,7 @@ def test_names_of_one_file_are_shown_and_counted_once(capfd, target, monkeypatch
     assert (group["count"], group["files"]) == (3, 2)
     assert group["same_file"] == [["a.bin", "b.bin"]]
     assert group["further_copy_bytes"] == len(b"same content")
-    assert len(seen) == 2
+    assert seen == ["a.bin", "c.bin", "a.bin", "c.bin"]
 
 
 def test_empty_files_and_unique_sizes_are_not_read(capfd, target, monkeypatch):
@@ -303,8 +302,19 @@ def test_folder_swapped_after_judging_is_not_entered(capfd, target, tmp_path, mo
     assert out["not_checkable"] == [{"path": "sub", "reason": "changed"}]
 
 
+def test_folders_below_level_100_are_counted_not_entered(capfd, target):
+    last = "/".join(["d"] * 100)
+    put(target, last + "/a")
+    put(target, "b")
+    out = found(capfd, target)
+    assert (members(out), out["skipped"]) == ([["b", last + "/a"]], {})
+    put(target, last + "/e/inside")  # level 101
+    out = found(capfd, target)
+    assert (members(out), out["skipped"]) == ([["b", last + "/a"]], {"too_deep": 1})
+
+
 def test_deep_tree_needs_only_a_few_open_folders(capfd, target):
-    deep = "/".join(["d"] * 200)
+    deep = "/".join(["d"] * 100)
     put(target, deep + "/a")
     put(target, "b")
     used = len(os.listdir("/dev/fd"))
@@ -399,7 +409,7 @@ def test_members_are_checked_again_before_the_report(capfd, target, monkeypatch,
     def digest(dir_fd, name, ident):
         result = real(dir_fd, name, ident)
         count.append(name)
-        if len(count) == 3:
+        if len(count) == 6:  # after the second reading of all three
             edit(target / "a", how)
         return result
 
@@ -427,13 +437,15 @@ def test_two_names_with_one_digest_and_a_same_size_stranger_are_no_group(capfd, 
 
 
 def test_a_group_that_loses_its_second_file_is_gone(capfd, target, monkeypatch):
+    seen: list[str] = []
     put(target, "a")
     put(target, "b")
     real = dupes._digest
 
     def digest(dir_fd, name, ident):
         result = real(dir_fd, name, ident)
-        if name == "b":
+        seen.append(name)
+        if seen.count("b") == 2:
             edit(target / "a", "gone")
         return result
 
@@ -444,13 +456,15 @@ def test_a_group_that_loses_its_second_file_is_gone(capfd, target, monkeypatch):
 
 
 def test_member_that_becomes_a_placeholder_is_left_out(capfd, target, monkeypatch):
+    seen: list[str] = []
     put(target, "a")
     put(target, "b")
     real = dupes._digest
 
     def digest(dir_fd, name, ident):
         result = real(dir_fd, name, ident)
-        if name == "b":
+        seen.append(name)
+        if seen.count("b") == 2:
             monkeypatch.setattr(icloud, "of_stat", lambda st: icloud.Status.CLOUD)
         return result
 
@@ -479,19 +493,21 @@ def test_another_file_under_the_name_is_not_read(capfd, target, monkeypatch):
     assert found(capfd, target)["not_checkable"] == [{"path": "a", "reason": "changed"}]
 
 
-def test_a_link_to_the_walked_file_is_not_followed(capfd, target, tmp_path, monkeypatch):
+@pytest.mark.skipif(os.geteuid() == 0, reason="root opens everything")
+def test_a_link_swapped_in_is_not_followed(capfd, target, tmp_path, monkeypatch):
     put(target, "a")
     put(target, "b")
+    locked = put(tmp_path, "locked")
+    locked.chmod(0)  # following the link would say "unreadable"
     real = dupes._digest
 
     def digest(dir_fd, name, ident):
-        if name == "a":
-            os.rename(target / "a", tmp_path / "moved")
-            os.symlink(tmp_path / "moved", target / "a")
+        if name == "a" and not (target / "a").is_symlink():
+            (target / "a").unlink()
+            os.symlink(locked, target / "a")
         return real(dir_fd, name, ident)
 
     monkeypatch.setattr(dupes, "_digest", digest)
-    monkeypatch.setattr(dupes, "_still", lambda *a: True)
     out = found(capfd, target)
     assert out["groups"] == []
     assert out["not_checkable"] == [{"path": "a", "reason": "changed"}]
@@ -557,14 +573,6 @@ def test_leak_witness_of_this_command(tmp_path, monkeypatch, private):
     """The registry witness for `duplicates` alone (test_leak runs every command)."""
     only = [c for c in cli.iter_commands() if c.name == "duplicates"]
     monkeypatch.setattr(cli, "iter_commands", lambda package=None: only)
-    real_env = leakfix.child_env
-
-    # The witness puts the target beside its TMPDIR, and on macOS `root_ok` accepts below
-    # /private only the own temp folder: make the folder that holds both the temp folder.
-    def env(src, **more):
-        return real_env(src, **{**more, "TMPDIR": str(Path(more["TMPDIR"]).parent)})
-
-    monkeypatch.setattr(leakfix, "child_env", env)
     fixture = tmp_path / "fixture"
     make_fixture(fixture)
     checked, violations = leak_violations(
@@ -590,6 +598,17 @@ def test_refused_target_writes_nothing(capfd, tmp_path, bad):
     assert not (tmp_path / "data" / "runs").exists()
 
 
+def test_a_protected_target_is_refused_and_nothing_written(capfd, target, tmp_path):
+    put(target, "a")
+    config = tmp_path / "data" / "data"
+    config.mkdir(mode=0o700)
+    (config / "config.json").write_text('{"protect_extra": ["target"]}')
+    rc, out, err = run(capfd, target)
+    assert (rc, out) == (2, None)
+    assert "protected by protect_extra" in err
+    assert not (tmp_path / "data" / "runs").exists()
+
+
 def test_refusal_in_private_mode_is_fixed_text(capfd, tmp_path):
     rc, _out, err = run(capfd, tmp_path / "kanarie", "--private-names")
     assert rc == 2
@@ -605,18 +624,194 @@ def test_setting_out_of_range_is_refused(capfd, target):
 # ---------------------------------------------------------------- resume
 
 
-def test_second_run_reads_nothing_again(capfd, target, tmp_path, monkeypatch):
+def test_second_run_reads_only_the_members_of_groups(capfd, target, monkeypatch):
     put(target, "a")
     put(target, "b")
+    put(target, "c", b"SAME CONTENT")
     first = found(capfd, target)
     seen = spy_digest(monkeypatch)
-    assert members(found(capfd, target)) == members(first)
-    assert seen == []
+    assert members(found(capfd, target)) == members(first) == [["a", "b"]]
+    assert seen == ["a", "b"]
+
+
+def poison(tmp_path, target, digest: str) -> None:
+    """Give every cached row the same digest: what a stale cache on exFAT amounts to."""
+    path = state_dir(tmp_path, target) / "private" / "hashes.jsonl"
+    header = path.read_text().splitlines()[0]
+    rows = [[*row[:5], digest] for row in ledger_rows(tmp_path, target)]
+    path.write_text(header + "\n" + json.dumps({"rows": rows}) + "\n")
+
+
+def test_a_cached_digest_never_makes_a_group(capfd, target, tmp_path):
+    put(target, "a", b"one")
+    put(target, "b", b"two")
+    assert found(capfd, target)["groups"] == []
+    poison(tmp_path, target, "0" * 64)
+    out = found(capfd, target)
+    assert (out["groups"], out["not_checkable"]) == ([], [])
+    # and the cache has been put right
+    assert {row[5] for row in ledger_rows(tmp_path, target)[-2:]} == {
+        hashlib.sha256(word).hexdigest() for word in (b"one", b"two")
+    }
+
+
+def test_a_digest_of_this_call_does_not_make_a_group_either(capfd, target, monkeypatch):
+    put(target, "a", b"one")
+    put(target, "b", b"two")
+    real = dupes._digest
+    seen: list[str] = []
+
+    def digest(dir_fd, name, ident):
+        seen.append(name)
+        return real(dir_fd, name, ident) if seen.count(name) > 1 else "0" * 64
+
+    monkeypatch.setattr(dupes, "_digest", digest)
+    assert found(capfd, target)["groups"] == []
+
+
+@pytest.mark.parametrize("how", ["size", "gone"])
+def test_a_cached_member_that_changed_is_not_checkable(capfd, target, monkeypatch, how):
+    for name in "abc":
+        put(target, name)
+    found(capfd, target)
+    real = dupes._digest
+
+    def digest(dir_fd, name, ident):
+        if name == "a":
+            edit(target / "a", how)
+        return real(dir_fd, name, ident)
+
+    monkeypatch.setattr(dupes, "_digest", digest)
+    out = found(capfd, target)
+    assert members(out) == [["b", "c"]]
+    assert out["not_checkable"] == [{"path": "a", "reason": "changed"}]
+
+
+def test_files_of_a_folder_that_changed_are_listed_once(capfd, target, monkeypatch):
+    put(target, "sub/a")
+    put(target, "sub/b")
+    found(capfd, target)  # both digests are cached now
+    real, calls = dupes._open_folder, []
+
+    def open_folder(root_fd, rel, key):
+        if rel == "sub":
+            calls.append(rel)
+            if len(calls) > 1:  # the walk still gets in
+                raise dupes.folders.FolderRefused
+        return real(root_fd, rel, key)
+
+    monkeypatch.setattr(dupes, "_open_folder", open_folder)
+    out = found(capfd, target)
+    assert out["groups"] == []
+    assert out["not_checkable"] == [
+        {"path": "sub/a", "reason": "changed"},
+        {"path": "sub/b", "reason": "changed"},
+    ]
+
+
+def test_a_folder_that_cannot_be_listed_is_skipped(capfd, target, monkeypatch):
+    put(target, "a")
+    put(target, "b")
+    put(target, "sub/c")
+    inode = (target / "sub").stat().st_ino
+    real, calls = os.listdir, []
+
+    def listdir(path="."):
+        if isinstance(path, int) and os.fstat(path).st_ino == inode:
+            calls.append(path)
+            if len(calls) > 1:  # `protect` still could
+                raise PermissionError
+        return real(path)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    out = found(capfd, target)
+    assert members(out) == [["a", "b"]]
+    assert out["skipped"] == {"unreadable": 1}
+
+
+def test_folder_that_turns_into_a_placeholder_is_not_listed(capfd, target, monkeypatch):
+    put(target, "sub/a")
+    put(target, "sub/b")
+    inode = (target / "sub").stat().st_ino
+    real = dupes._open_folder
+
+    def open_folder(root_fd, rel, key):
+        if rel == "sub":
+            monkeypatch.setattr(
+                icloud,
+                "of_stat",
+                lambda st: icloud.Status.CLOUD if st.st_ino == inode else icloud.Status.LOCAL,
+            )
+        return real(root_fd, rel, key)
+
+    monkeypatch.setattr(dupes, "_open_folder", open_folder)
+    out = found(capfd, target)
+    assert out["groups"] == []
+    assert out["not_checkable"] == [{"path": "sub", "reason": "changed"}]
+
+
+def test_a_file_that_never_ends_is_given_up(capfd, target, monkeypatch):
+    put(target, "a")
+    put(target, "b")
+    calls: list[int] = []
+
+    def read(fd, n):
+        calls.append(fd)
+        assert len(calls) < 100, "reading past the size does not stop"
+        return b"x" * 8
+
+    monkeypatch.setattr(os, "read", read)
+    out = found(capfd, target)
+    assert out["groups"] == []
+    assert [e["reason"] for e in out["not_checkable"]] == ["changed", "changed"]
+
+
+def test_a_short_read_is_not_a_digest(capfd, target, monkeypatch):
+    put(target, "a", b"one")
+    put(target, "b", b"two")
+    monkeypatch.setattr(os, "read", lambda fd, n: b"")  # identity stays, nothing comes
+    out = found(capfd, target)
+    assert out["groups"] == []
+    assert [e["reason"] for e in out["not_checkable"]] == ["changed", "changed"]
+
+
+def test_placeholders_are_stored_before_they_are_shown(capfd, target, tmp_path, monkeypatch):
+    put(target, "a")
+    put(target, "b")
+    stored: list[str] = []
+    real = cli.emit
+
+    def emit(payload):
+        path = state_dir(tmp_path, target) / "private" / "names.json"
+        stored.append(path.read_text() if path.exists() else "")
+        real(payload)
+
+    monkeypatch.setattr(cli, "emit", emit)
+    out = found(capfd, target, "--private-names")
+    assert all(member in stored[0] for member in out["groups"][0]["members"])
+
+
+def test_new_content_with_the_old_size_and_mtime_is_read_again(capfd, target, monkeypatch):
+    put(target, "a")
+    put(target, "b")
+    assert found(capfd, target)["totals"]["groups"] == 1
     st = (target / "a").stat()
     (target / "a").write_bytes(b"SAME CONTENT")
-    os.utime(target / "a", ns=(st.st_atime_ns, st.st_mtime_ns - 1_000_000_000))
+    os.utime(target / "a", ns=(st.st_atime_ns, st.st_mtime_ns))
+    now = (target / "a").stat()
+    assert (now.st_ino, now.st_size, now.st_mtime_ns) == (st.st_ino, st.st_size, st.st_mtime_ns)
+    seen = spy_digest(monkeypatch)
     assert found(capfd, target)["groups"] == []
     assert seen == ["a"]
+
+
+def test_dot_names_the_current_folder(capfd, target, monkeypatch):
+    put(target, "a")
+    put(target, "b")
+    monkeypatch.chdir(target)
+    assert members(found(capfd, ".")) == [["a", "b"]]
+    rc, out, err = run(capfd, "")  # empty is not the current folder
+    assert (rc, out, err) == (2, None, "tidyfold: name the folder to sort\n")
 
 
 def test_interrupted_run_continues(capfd, target, monkeypatch):
@@ -636,7 +831,8 @@ def test_interrupted_run_continues(capfd, target, monkeypatch):
     monkeypatch.setattr(dupes, "_digest", real)
     again = spy_digest(monkeypatch)
     assert found(capfd, target)["totals"]["members"] == 5
-    assert sorted(again + seen) == [f"f{i}" for i in range(5)]
+    # three were kept; the run reads the other two, then all five as a group
+    assert again == ["f3", "f4"] + [f"f{i}" for i in range(5)]
 
 
 def test_rows_are_written_in_batches(capfd, target, tmp_path, monkeypatch):
@@ -682,7 +878,7 @@ def test_state_holds_no_path_and_only_the_user_can_read_it(capfd, target, tmp_pa
         assert stat.S_IMODE(path.stat().st_mode) == 0o600
         assert b"kanarie" not in path.read_bytes()
     digest = hashlib.sha256(b"same content").hexdigest()
-    assert [row[4] for row in ledger_rows(tmp_path, target)] == [digest, digest]
+    assert [row[5] for row in ledger_rows(tmp_path, target)] == [digest, digest]
 
 
 def test_a_second_command_on_the_folder_is_refused(capfd, target, tmp_path):
