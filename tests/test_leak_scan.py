@@ -446,6 +446,32 @@ def test_home_path_variants(text):
     assert hits(text) == ["path"]
 
 
+BREW = "/" + "home/" + "linuxbrew"
+
+
+@pytest.mark.parametrize("rest", ["", "/.linuxbrew/bin", " x", '"', "\\x", "'"])
+def test_linuxbrew_folder_is_no_user(rest):
+    assert hits("PATH=" + BREW + rest) == []
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        BREW + "er/x",
+        BREW + "er",
+        BREW + ".",
+        BREW + "-2/x",
+        "/" + "home/" + "linuxbre/x",
+        "/" + "home/" + "alinuxbrew/x",
+        "/" + "Users/" + "linuxbrew/x",
+        "C:\\" + "Users\\" + "linuxbrew",
+        BREW + " and " + "/" + "home/" + "bob/x",
+    ],
+)
+def test_only_that_one_name_is_skipped(text):
+    assert hits(text) == ["path"]
+
+
 def test_home_path_overlong_and_plain_no_hit():
     assert hits("/" + "Users/" + "a" * 70) == []
     assert hits("/Users and /home only") == []

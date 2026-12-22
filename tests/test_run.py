@@ -112,6 +112,9 @@ TARGET_PATCHES = {
     "dev-text": {"dev": "1"},
     "ino-bool": {"ino": True},
     "extra-key": {"extra": 1},
+    "volume-number": {"volume": 1},
+    "devs-not-a-list": {"devs": 1},
+    "devs-bool": {"devs": [True]},
 }
 
 
@@ -590,3 +593,219 @@ def test_protect_extra_refuses_start_and_load_of_that_folder_but_not_undo(target
         run.load(data_root(), out["id"])
     assert e.value.code == "protected_pattern"
     assert run.load_for_undo(data_root(), out["id"]).target == os.path.realpath(target)
+
+
+# ---------------------------------------------------------------- another device number
+
+VOLUME = "vol-a"
+
+
+def inject(monkeypatch, identity):
+    monkeypatch.setattr(run.volume, "identity", lambda fd: identity)
+
+
+def target_json(made):
+    return private_dir(made) / "target.json"
+
+
+def stored(made):
+    return json.loads(target_json(made).read_text())
+
+
+def rewrite(made, **patch):
+    target_json(made).write_text(json.dumps({**stored(made), **patch}))
+
+
+def replugged(root, target, monkeypatch, *, then=VOLUME, now=VOLUME):
+    """A run made while the volume had another number: (run, the old number, the number now)."""
+    inject(monkeypatch, then)
+    made = make(root, target)
+    new = made.key[0]
+    rewrite(made, dev=new + 1000)
+    inject(monkeypatch, now)
+    return made, new + 1000, new
+
+
+def line(dev, ino=5):
+    return {"op": "move", "src": "a", "dev": dev, "ino": ino}
+
+
+def put_records(made, dev, ino=5):
+    """One record of each kind with `dev`, written past the translation."""
+    for name, binding, record in (
+        ("journal", f"journal:{made.id}", line(dev, ino)),
+        ("answers", f"answers:{made.id}", {"type": "entry", "src": "a", "dev": dev, "ino": ino,
+                                           "action": "skip", "dst": None}),
+        ("rows", made._rows_binding(), {"n": dev, "dev": dev, "ino": ino}),
+    ):  # fmt: skip
+        ledger.open(made.root, made.rel / "private" / f"{name}.jsonl", binding).append(record)
+
+
+def devs_of(records):
+    return [r["dev"] for r in records]
+
+
+READERS = ("journal", "answers", "rows")
+
+
+def test_create_stores_the_volume(root, target, monkeypatch):
+    inject(monkeypatch, VOLUME)
+    made = make(root, target)
+    assert (stored(made)["volume"], stored(made)["devs"]) == (VOLUME, [])
+
+
+def test_create_without_an_identity(root, target, monkeypatch):
+    inject(monkeypatch, None)
+    assert stored(make(root, target))["volume"] is None
+
+
+def test_create_takes_no_identity_of_another_object(root, target, monkeypatch):
+    inject(monkeypatch, VOLUME)
+    real, key = lock.resolve(target)
+    made = run.create(root, real, (key[0], key[1] + 1), overrides={}, private=False)
+    assert stored(made)["volume"] is None
+
+
+@pytest.mark.parametrize("loader", [run.load, run.load_for_undo])
+def test_same_volume_under_another_number(root, target, monkeypatch, loader):
+    made, old, new = replugged(root, target, monkeypatch)
+    put_records(made, old)
+    files = {n: (private_dir(made) / f"{n}.jsonl").read_bytes() for n in READERS}
+    got = loader(root, made.id)
+    assert got.key == (new, made.key[1])
+    assert (stored(made)["dev"], stored(made)["devs"]) == (old, [new])
+    full = run.load(root, made.id)
+    for name in READERS:
+        assert devs_of(getattr(full, f"read_{name}")()) == [new]
+        assert devs_of(getattr(full, f"open_{name}")().entries) == [new]
+        assert (private_dir(made) / f"{name}.jsonl").read_bytes() == files[name]
+    assert devs_of(got.read_journal()) == [new]
+    assert ("a", new, 5) in run.entry_answers(full)
+
+
+def test_two_replugs(root, target, monkeypatch):
+    made, first, now = replugged(root, target, monkeypatch)
+    second = first + 1
+    rewrite(made, devs=[second])
+    put_records(made, first, 5)
+    put_records(made, second, 6)
+    put_records(made, now, 7)
+    got = run.load(root, made.id)
+    assert stored(made)["devs"] == [second, now]
+    for name in READERS:
+        assert devs_of(getattr(got, f"read_{name}")()) == [now, now, now]
+
+
+def test_back_to_the_first_number(root, target, monkeypatch):
+    inject(monkeypatch, VOLUME)
+    made = make(root, target)
+    other = made.key[0] + 1000
+    rewrite(made, devs=[other])
+    put_records(made, other)
+    before = target_json(made).read_bytes()
+    got = run.load(root, made.id)
+    assert got.key == made.key
+    assert devs_of(got.read_journal()) == [made.key[0]]
+    assert target_json(made).read_bytes() == before
+
+
+def test_a_foreign_number_is_never_translated(root, target, monkeypatch):
+    made, old, new = replugged(root, target, monkeypatch)
+    foreign = old + 7
+    for dev in (old, foreign, None):
+        put_records(made, dev)
+    got = run.load(root, made.id)
+    for name in READERS:
+        assert devs_of(getattr(got, f"read_{name}")() if name != "answers" else got.read_answers()) \
+            == [new, foreign, None]  # fmt: skip
+
+
+def test_the_new_number_is_stored_before_it_is_used(root, target, monkeypatch):
+    made, _old, _new = replugged(root, target, monkeypatch)
+
+    def full(*args):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(datafs, "atomic_write", full)
+    for loader in (run.load, run.load_for_undo):
+        with pytest.raises(run.RunError, match="cannot write"):
+            loader(root, made.id)
+
+
+NOT_RECOGNISED = {
+    "other-volume": (VOLUME, "vol-b"),
+    "unknown-now": (VOLUME, None),
+    "unknown-at-start": (None, VOLUME),
+    "never-known": (None, None),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_RECOGNISED))
+def test_another_number_without_a_recognised_volume(root, target, monkeypatch, case):
+    then, now = NOT_RECOGNISED[case]
+    made, old, _new = replugged(root, target, monkeypatch, then=then, now=now)
+    put_records(made, old)
+    before = target_json(made).read_bytes()
+    with pytest.raises(run.RunError, match="could not be recognised"):
+        run.load(root, made.id)
+    with pytest.raises(run.RunError, match="could not be recognised"):
+        run.load_for_undo(root, made.id, made.target)
+    bare = run.load_for_undo(root, made.id)
+    assert bare.key == (old, made.key[1])
+    assert devs_of(bare.read_journal()) == [old]
+    assert target_json(made).read_bytes() == before
+
+
+@pytest.mark.parametrize("old_file", [True, False], ids=["without-fields", "with-fields"])
+def test_a_run_of_before_loads_as_before(root, target, monkeypatch, old_file):
+    inject(monkeypatch, VOLUME)
+    made = make(root, target)
+    if old_file:
+        data = {k: v for k, v in stored(made).items() if k in ("path", "dev", "ino")}
+        target_json(made).write_text(json.dumps(data))
+    for loader in (run.load, run.load_for_undo):
+        assert loader(root, made.id).key == made.key
+    if old_file:
+        rewrite(made, dev=made.key[0] + 1000)
+        with pytest.raises(run.RunError, match="could not be recognised"):
+            run.load(root, made.id)
+
+
+@pytest.mark.parametrize("loader", [run.load, run.load_for_undo])
+def test_same_number_on_another_volume(root, target, monkeypatch, loader):
+    """Device numbers are reused: another disk can get the old one."""
+    inject(monkeypatch, VOLUME)
+    made = make(root, target)
+    inject(monkeypatch, "vol-b")
+    with pytest.raises(run.RunError, match="could not be recognised"):
+        loader(root, made.id)
+    inject(monkeypatch, None)
+    assert loader(root, made.id).key == made.key
+
+
+@pytest.mark.parametrize("renumbered", [True, False], ids=["new-number", "same-number"])
+def test_undo_finds_the_folder_the_command_names(root, target, tmp_path, monkeypatch, renumbered):
+    made, old, new = replugged(root, target, monkeypatch)
+    if not renumbered:
+        rewrite(made, dev=new)
+    target.rename(tmp_path / "renamed")
+    assert run.load_for_undo(root, made.id, tmp_path / "renamed").key == made.key
+    if renumbered:
+        rewrite(made, devs=[])
+        assert run.load_for_undo(root, made.id).key == (old, made.key[1])
+
+
+def test_the_named_folder_must_have_the_inode(root, target, tmp_path, monkeypatch):
+    made, old, _new = replugged(root, target, monkeypatch)
+    target.rename(tmp_path / "renamed")
+    other = tmp_path / "other"
+    other.mkdir()
+    assert run.load_for_undo(root, made.id, other).key == (old, made.key[1])
+
+
+@pytest.mark.parametrize("loader", [run.load, run.load_for_undo])
+def test_a_volume_of_the_wrong_type_is_damage(root, target, loader):
+    made = make(root, target)
+    rewrite(made, volume=1)
+    with pytest.raises(run.RunError, match="damaged"):
+        loader(root, made.id)

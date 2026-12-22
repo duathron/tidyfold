@@ -25,7 +25,9 @@ _NAME = r"[^/\\\s\"']"
 BUILTIN: dict[str, re.Pattern[str]] = {
     "email": re.compile(rf"(?![\"'<>]+@)[^{_L}]{{1,64}}@[^{_D}]{{1,253}}\.[^{_D}.]{{2,63}}"),
     "path": re.compile(
-        rf"(?:/(?:users|home)/|[a-z]:{_SEP}users{_SEP}){_NAME}{{1,64}}(?!{_NAME})",
+        # Homebrew has one fixed folder below home on Linux: public, not a user
+        rf"(?:/(?:users/|home/(?!linuxbrew(?!{_NAME})))|[a-z]:{_SEP}users{_SEP})"
+        rf"{_NAME}{{1,64}}(?!{_NAME})",
         re.IGNORECASE,
     ),
     "privkey": re.compile(r"-----BEGIN [A-Z ]{0,20}PRIVATE KEY-----"),
