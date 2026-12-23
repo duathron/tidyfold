@@ -9,10 +9,10 @@ number of moved entries would be a guess.
 An entry is one object (device and inode). Its standing moves are chained, so it has one count and
 one current place however many levels it went down, and of its rows only the current one counts.
 
-The state comes from the records alone (rows, answers, journal), the same way for one run and
-for the list: after a move it is `moved` only if every planned entry is moved or was skipped by
-the user. What is approved does not count, so a stopped move never reads as done. `waiting` says
-apart from that what `move` would take now. A moved entry that is no longer at its place is
+The state says only what the journal and the existence of rows say, the same way for one run
+and for the list; it never says that nothing is left. That is the folder's to say: `still_there`
+is what `plan.entries` offers on this call and the user has not skipped, whether it was planned or
+not. `waiting` says what `move` would take now. A moved entry that is no longer at its place is
 `moved_missing`, not `moved`.
 
 Without RUN the runs are listed, to find an earlier one.
@@ -73,6 +73,7 @@ _PROBLEM_GROUPS = {
     ),
 }
 _OTHER_PROBLEM = "left_out"
+_SORTED = "category_folder"
 
 
 class ReportError(view.UserError):
@@ -145,10 +146,17 @@ def _rows(run: runs.Run | None) -> tuple[str, list[plan.Row] | None, str | None]
     return "current", list(newest.values()), last
 
 
-def _population(run: runs.Run, root_fd: int) -> tuple[dict[str, int], list[str]]:
-    """(entries left alone per reason, unsorted entries that are cloud placeholders)."""
+def _population(run: runs.Run, root_fd: int) -> tuple[dict[str, int], list[str], list[str]]:
+    """(entries left alone per reason, unsorted entries that are cloud placeholders, unsorted
+    entries the user has not skipped).
+
+    A folder that cannot be looked into counts as an entry itself: nothing says it is empty.
+    """
+    answers = runs.entry_answers(run)
+    opened = {src for (src, _, _), answer in answers.items() if answer.action == "open"}
     skipped: Counter = Counter()
     cloud = []
+    still: set[str] = set()
     for folder in ["", *(f for f, has_subs in levels.folders_of(run) if has_subs)]:
         try:
             found = plan.entries(run, root_fd, folder)
@@ -156,11 +164,18 @@ def _population(run: runs.Run, root_fd: int) -> tuple[dict[str, int], list[str]]
             if not folder:
                 raise
             skipped["folder_refused"] += 1
+            still.add(folder)
             continue
         skipped.update(found.skipped)
         cloud += [i.src for i in found.items if icloud.of_stat(i.st).cloud]
-    skipped.pop("category_folder", None)  # the sorted folders themselves
-    return dict(skipped), cloud
+        for item in found.items:
+            answer = answers.get((item.src, item.st.st_dev, item.st.st_ino))
+            if answer is None or answer.action != "skip":
+                still.add(item.src)
+        # opened, not walked, for whatever reason: nothing says its content is sorted
+        still |= {src for src, why in found.left.items() if why != _SORTED and src in opened}
+    skipped.pop(_SORTED, None)  # the sorted folders themselves
+    return dict(skipped), cloud, sorted(still)
 
 
 Entry = tuple[int, int, str]  # (dev, ino, path it had before its first move)
@@ -220,9 +235,12 @@ def _places(root_fd: int, chains: list, back: list[Entry]) -> tuple[list, list, 
     return kept, missing, set(taken_back), [place for _, place, _, cloud in seen if cloud]
 
 
-def _opened_away(src: str, answer: str | None, sources: set[str]) -> bool:
+def _opened_away(row: plan.Row, answers: dict, sources: set[str]) -> bool:
     """A folder the user opened is no entry any more once its contents have rows."""
-    return answer == "open" and any(other.startswith(f"{src}/") for other in sources)
+    answer = answers.get((row.src, row.dev, row.ino))
+    if answer is None or answer.action != "open":
+        return False
+    return any(other.startswith(f"{row.src}/") for other in sources)
 
 
 def _current(rows: list[plan.Row], origin: dict[Entry, Entry]) -> dict[Entry, plan.Row]:
@@ -235,25 +253,28 @@ def _current(rows: list[plan.Row], origin: dict[Entry, Entry]) -> dict[Entry, pl
 
 
 def _on_disk(run: runs.Run, chains: list, back: list[Entry]) -> dict:
-    """What only the target folder can say: problems of rows, what still waits, entries left
+    """What only the target folder can say, without a row: what is still to sort, what is left
     alone, where the moved entries are."""
-    checked = review.check(run)
-    waiting = sum(approve.ready(run, row) for row in checked)
     root_fd = folders.open_root(run.target, run.key)
     try:
-        skipped, cloud = _population(run, root_fd)
+        skipped, cloud, still = _population(run, root_fd)
         chains, missing, there, moved_cloud = _places(root_fd, chains, back)
     finally:
         os.close(root_fd)
     return {
-        "problems": {row.n: row.problem for row in checked},
-        "waiting": waiting,
         "chains": chains,
         "missing": missing,
         "there": there,
         "cloud": sorted({*cloud, *moved_cloud}),
         "skipped": skipped,
+        "still": still,
     }
+
+
+def _of_the_rows(run: runs.Run) -> tuple[dict[int, str], int]:
+    """(problem of every open row, how many of them `move` would take now)."""
+    checked = review.check(run)
+    return {row.n: row.problem for row in checked}, sum(approve.ready(run, row) for row in checked)
 
 
 def _started(run_id: str) -> str:
@@ -265,59 +286,30 @@ def _last(done: Sequence[dict], op: str) -> str | None:
     return max((e["time"] for e in done if e["op"] == op), default=None)
 
 
-def _records(bare: runs.Bare) -> tuple[list | None, dict]:
-    """(row records, (src, dev, ino) -> answered action), as stored and whatever their binding.
-
-    The rows are None if they cannot be read: then nothing can be said to be left or not.
-    """
+def _planned(bare: runs.Bare) -> bool:
+    """There are rows, set aside or not; rows that cannot be read are rows."""
     private = bare.rel / "private"
-    answers: dict = {}
     try:
-        found = ledger.read(bare.root, private / "answers.jsonl")
-        for r in found.entries if found else []:
-            if r.get("type") == "entry":
-                answers[r["src"], r["dev"], r["ino"]] = r["action"]
         found = ledger.read(bare.root, private / "rows.jsonl")
-        if found is None:
-            aside = any((bare.root / private).glob("rows.jsonl.stale.*"))
-            return (None if aside else []), answers
-        return sorted(found.entries, key=lambda r: r["n"]), answers
-    except (view.UserError, ledger.LedgerError, OSError, ValueError, KeyError, TypeError):
-        return None, answers
-
-
-def _left(rows: list, answers: dict, standing: list) -> bool:
-    """A planned entry is neither moved nor skipped by the user."""
-    moves = [e for e in standing if e["op"] == "move"]
-    moved = {(e["src"], e["dev"], e["ino"]) for e in moves}
-    removed = {(e["src"], e["dev"], e["ino"]) for e in standing if e["op"] == "rmdir"}
-    sources = {row["src"] for row in rows}
-    # of a replaced file the newer row counts
-    for row in {row["src"]: row for row in rows}.values():
-        key = row["src"], row["dev"], row["ino"]
-        answer = answers.get(key)
-        if key in moved or key in removed or _opened_away(row["src"], answer, sources):
-            continue
-        if answer == "skip" or (answer is None and row["how"] == "skip"):
-            continue
-        if any(row["src"].startswith(f"{e['src']}/") for e in moves):
-            continue  # it went along with its folder, which was moved as a whole
+    except (view.UserError, ledger.LedgerError, OSError, ValueError):
         return True
-    return False
+    if found is None:
+        return any((bare.root / private).glob("rows.jsonl.stale.*"))
+    return bool(found.entries)
 
 
-def _state(rows: list | None, answers: dict, unfinished: list, done: list, standing: list) -> str:
-    """Where the run stands, from its records alone."""
+def _state(planned: bool, unfinished: list, done: list, standing: list) -> str:
+    """Where the run stands by its journal; it says nothing about what is left."""
     if unfinished:
         return "interrupted"
     changes = [e["op"] for e in done if e["op"] != "ds_store"]
     if standing and changes[-1].startswith("undo_"):
         return "partly_undone"  # an undo stopped, or left what it could not take back
     if any(e["op"] == "move" for e in standing):
-        return "partly_moved" if rows is None or _left(rows, answers, standing) else "moved"
+        return "entries_moved"
     if any(e["op"] == "move" for e in done):
         return "undone"
-    return "new" if rows == [] else "planned"
+    return "planned" if planned else "new"
 
 
 def _journal(bare: runs.Bare) -> tuple[list, list, list]:
@@ -345,31 +337,33 @@ def _collect(bare: runs.Bare, run: runs.Run | None, target: str) -> tuple[dict, 
     status, rows, last_plan = _rows(run)
     known = rows is not None
     rows = rows or []
-    records, answers = _records(bare)
     sources = {r.src for r in rows}
-    disk = None
-    if target == "ok" and run is not None and known:
+    answers = runs.entry_answers(run) if rows else {}
+    folder, problems, waiting = None, None, None
+    if target == "ok" and run is not None:
         try:
-            disk = _on_disk(run, chains, back)
+            folder = _on_disk(run, chains, back)
+        except (view.UserError, OSError):
+            target = "unreadable"
+    if folder and known:
+        try:
+            problems, waiting = _of_the_rows(run)
         except (view.UserError, OSError):
             target = "unreadable"
     missing = None
-    if disk:
-        chains, missing = disk["chains"], disk["missing"]
-        rows = [replace(r, problem=disk["problems"].get(r.n, r.problem)) for r in rows]
+    if folder:
+        chains, missing = folder["chains"], folder["missing"]
+    if problems is not None:
+        rows = [replace(r, problem=problems.get(r.n, r.problem)) for r in rows]
     by_entry = _current(rows, origin)
     # an opened folder that `move` removed once it was empty is not a lost entry
     for line in standing:
         if line["op"] == "rmdir":
             by_entry.pop((line["dev"], line["ino"], line["src"]), None)
-    by_entry = {
-        k: r
-        for k, r in by_entry.items()
-        if not _opened_away(r.src, answers.get((r.src, r.dev, r.ino)), sources)
-    }
-    if disk:  # an entry that `undo` took back is, by the journal, where it came from
+    by_entry = {k: r for k, r in by_entry.items() if not _opened_away(r, answers, sources)}
+    if folder:  # an entry that `undo` took back is, by the journal, where it came from
         by_entry = {
-            k: r for k, r in by_entry.items() if r.problem != "gone" or k not in disk["there"]
+            k: r for k, r in by_entry.items() if r.problem != "gone" or k not in folder["there"]
         }
     rows = list(by_entry.values())
 
@@ -384,6 +378,7 @@ def _collect(bare: runs.Bare, run: runs.Run | None, target: str) -> tuple[dict, 
         return [r.src for r in found] if known else None
 
     groups = {
+        "still_there": folder and folder["still"],
         "moved": [entry[2] for entry, _ in chains],
         "moved_missing": None if missing is None else [entry[2] for entry, _ in missing],
         "moved_back": [entry[2] for entry in back],
@@ -399,25 +394,27 @@ def _collect(bare: runs.Bare, run: runs.Run | None, target: str) -> tuple[dict, 
     }
     for group in (*dict.fromkeys(_PROBLEM_GROUPS.values()), _OTHER_PROBLEM):
         groups[group] = None
-        if disk:
+        if problems is not None:
             groups[group] = [
                 r.src
                 for r in rows
                 if r.problem and _PROBLEM_GROUPS.get(r.problem, _OTHER_PROBLEM) == group
             ]
-    groups["cloud"] = disk and disk["cloud"]
-    problem_of = {r.src: r.problem for r in rows if r.problem} if disk else None
+    groups["cloud"] = folder and folder["cloud"]
+    problem_of = None
+    if problems is not None:
+        problem_of = {r.src: r.problem for r in rows if r.problem}
     facts = {
         "run": bare.id,
-        "state": _state(records, answers, unfinished, done, standing),
-        "waiting": disk and disk["waiting"],
+        "state": _state(_planned(bare), unfinished, done, standing),
+        "waiting": waiting,
         "target": target,
         "settings": "ok" if run is not None else "unusable",
         "plan": {
             "status": status,
             "earlier_set_aside": any((bare.root / bare.rel / "private").glob("rows.jsonl.stale.*")),
         },
-        "skipped": disk and disk["skipped"],
+        "skipped": folder and folder["skipped"],
         "problems": None if problem_of is None else dict(Counter(problem_of.values())),
         "folders": {
             "made": sum(e["op"] == "mkdir" for e in standing),
@@ -478,9 +475,8 @@ def _one_of_the_list(root, run_id: str, shown: view.View) -> dict:
         if not (shown.private or bare.private):  # a private run never shows its path
             out["folder"] = shown.escape(bare.target)
         entries, done, standing = _journal(bare)
-        rows, answers = _records(bare)
         _, chains, _ = _moves(done, standing)
-        out["state"] = _state(rows, answers, journal.pending(entries), done, standing)
+        out["state"] = _state(_planned(bare), journal.pending(entries), done, standing)
         out["moved"] = len(chains)
     except (view.UserError, OSError, ValueError):
         pass  # listed as unreadable

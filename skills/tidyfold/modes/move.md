@@ -24,8 +24,8 @@ Report the same fields. `left` names at most the first 200; `left_total` is the 
 What each reason means and what the user can do: [reasons.md](reasons.md).
 
 Big folders take minutes (2000 entries: about 2). Run `move --confirm` and `undo --confirm` with
-a timeout of 600000 ms or in the background. A run that was stopped is not finished: see
-`partly_moved` below.
+a timeout of 600000 ms or in the background. A stopped `move` or `undo` is run again;
+whether something is left, only `still_there` of the report says.
 
 ## Report
 
@@ -33,33 +33,40 @@ a timeout of 600000 ms or in the background. A run that was stopped is not finis
 tidyfold report RUN
 ```
 
-`state` says where the run stands:
+`state` says what was done, never what is left:
 
 | State | Meaning |
 | :- | :- |
 | `new` | nothing is planned yet |
-| `planned` | nothing is moved yet |
-| `moved` | every planned entry is moved, or the user skipped it |
-| `partly_moved` | entries are moved, and others are neither moved nor skipped |
-| `interrupted` | a step was cut off: run `move` or `undo` again |
+| `planned` | there is a plan, nothing is moved |
+| `entries_moved` | entries were moved; it says nothing about what is left |
+| `interrupted` | a step was cut off: run `move` or `undo` again; see [reasons.md](reasons.md) |
 | `partly_undone` | an undo stopped, or left something where it is: run `undo` again |
 | `undone` | everything that was moved is taken back |
 | `unreadable` | only in the list: the records of that run cannot be read |
 
-Only `moved` means finished. For `partly_moved`, take each group in this order:
+`still_there` is taken from the folder on this call: what is not sorted and not skipped by the
+user, planned or not. Say that nothing is left only if its `count` is 0 and `state` is neither
+`interrupted` nor `partly_undone`. `null` means the folder could not be looked at: never say that
+nothing is left then. Entries tidyfold leaves alone are not in it but in `skipped`; name them too,
+`too_young` ones can be planned two minutes later.
+
+If `still_there` is above 0:
 
 1. `waiting` above 0 (approved entries that `move` would take now): run `move` again.
-2. Entries not approved, or without a folder: `tidyfold review RUN`, answer and `approve`, then
-   `move`.
-3. The rest stays where it is. `collisions`, `stale`, `gone`, `folder_closed` and `left_out` say
-   why; so does `left` of `move`. Tell the user; the run may stay `partly_moved`.
+2. Entries in `open` that are not approved, or without a folder: `tidyfold review RUN`, answer and
+   `approve`, then `move`.
+3. Entries without a row (in `still_there`, not in `open`): `tidyfold plan RUN` again, then review,
+   `approve` and `move`.
+4. The rest stays where it is. `collisions`, `stale`, `gone`, `folder_closed` and `left_out` say
+   why; so does `left` of `move`. Tell the user.
 
 If `partly_undone` stays after another `undo`, the `reasons` of its output say why; some of them
 (see [reasons.md](reasons.md)) do not go away by repeating.
 
 - `target`: `ok`, or what is wrong with the folder of the run. `settings` `unusable`: the
   settings file is broken; `tidyfold doctor` says more.
-- `open` (not moved), `moved` (each entry once, however deep it went), `moved_missing`,
+- `still_there`, `open` (planned, not moved), `moved` (each entry once, however deep it went), `moved_missing`,
   `moved_back`, `unfinished`, `unsure`, `asking`, `skipped_by_user`, `suspicious`, `collisions`
   (destination taken, blocked or protected), `stale` (changed), `gone`, `folder_closed`,
   `left_out` and `cloud` (only in iCloud): each has a `count` and some `examples`. `null` means

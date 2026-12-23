@@ -357,13 +357,33 @@ def undescribed(codes: set[str], text: str) -> list[str]:
     return sorted(codes - set(re.findall(r"^\| `([a-z_]+)` \| [^|]+ \|$", text, re.MULTILINE)))
 
 
+def gone_states(codes: set[str], text: str) -> list[str]:
+    """Rows of the state table for a state `report` does not say."""
+    table = text.partition("| State | Meaning |")[2].partition("\n\n")[0]
+    return sorted(set(re.findall(r"^\| `([a-z_]+)` \|", table, re.MULTILINE)) - codes)
+
+
 def test_every_state_and_uncounted_folder_is_explained():
     found = states(_read(ROOT / "src" / "tidyfold" / "report.py"))
-    assert {"new", "partly_moved", "interrupted", "undone", "unreadable"} <= found
-    assert undescribed(found, _read(SKILL_DIR / "modes" / "move.md")) == []
+    assert {"new", "entries_moved", "interrupted", "undone", "unreadable"} <= found
+    move = _read(SKILL_DIR / "modes" / "move.md")
+    assert undescribed(found, move) == []
+    assert gone_states(found, move) == []
     levels = reason_codes("levels", _read(ROOT / "src" / "tidyfold" / "levels.py"))
     assert {"refused", "not_a_folder", "unreadable"} <= levels
     assert unexplained(levels, _read(SKILL_DIR / "modes" / "reasons.md")) == []
+
+
+def test_nothing_is_left_has_one_rule():
+    said = " ".join(_read(SKILL_DIR / "modes" / "move.md").split())
+    assert (
+        "Say that nothing is left only if its `count` is 0 and `state` is neither "
+        "`interrupted` nor `partly_undone`." in said
+    )
+    for path in [ROOT / "README.md", *sorted(SKILL_DIR.rglob("*.md"))]:
+        assert "partly_moved" not in _read(path), path
+    reasons = _read(SKILL_DIR / "modes" / "reasons.md")
+    assert "`outside_target`" in reasons and "`mode` (with" in reasons
 
 
 def test_state_extraction_null_control():
@@ -376,6 +396,8 @@ out = {"state": "l_one"}
 """
     assert states(source) == {"a_one", "a_two", "l_one"}
     assert undescribed({"a", "b"}, "| `a` | means |\n`b`") == ["b"]
+    table = "| State | Meaning |\n| :- | :- |\n| `a` | means |\n| `old` | means |\n\n| `x` |"
+    assert gone_states({"a"}, table) == ["old"]
 
 
 def test_reason_extraction_null_control():

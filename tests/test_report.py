@@ -1,4 +1,4 @@
-"""`report` (A19): every state of a run, derived from rows, answers and the journal."""
+"""`report` (A19): every state of a run, from the journal, the rows and the folder."""
 
 import json
 import os
@@ -101,7 +101,8 @@ def test_before_the_first_plan(root, target, capfd):
     out = report(capfd, run)
     assert (out["state"], out["target"]) == ("new", "ok")
     assert out["plan"] == {"status": "none", "earlier_set_aside": False}
-    assert set(counts(out).values()) == {0}
+    assert out["still_there"]["count"] == 3  # not planned yet, and there all the same
+    assert {v for k, v in counts(out).items() if k != "still_there"} == {0}
     assert (out["times"]["last_plan"], out["times"]["last_move"]) == (None, None)
     assert out["times"]["started"].replace("-", "").replace(":", "")[:8] == run.id[:8]
     assert out["overrides"] == {"young_seconds": 0}
@@ -162,7 +163,7 @@ def test_moved_then_undone(root, target, capfd):
     run = make(root, target)
     moved(capfd, run, target)
     out = report(capfd, run)
-    assert (out["state"], counts(out)["moved"], counts(out)["open"]) == ("moved", 3, 0)
+    assert (out["state"], counts(out)["moved"], counts(out)["open"]) == ("entries_moved", 3, 0)
     assert out["moved_back"]["count"] == 0
     assert out["skipped"] == {}  # the category folders are not "left alone"
     assert out["unsure"]["count"] == 1  # still known after the move
@@ -205,7 +206,7 @@ def test_partly_moved(root, target, capfd):
     call(capfd, "move", str(target), "--run", run.id, "--confirm")
     out = report(capfd, run)
     assert (out["state"], out["moved"]["count"], out["open"]["examples"]) == (
-        "partly_moved",
+        "entries_moved",
         2,
         ["zqbrief.txt"],
     )
@@ -232,10 +233,14 @@ def test_rows_set_aside(root, target, capfd, monkeypatch):
     moved(capfd, run, target)
     monkeypatch.setattr(ledger, "code_hash", lambda pkg_dir=None: "0" * 64)
     out = report(capfd, run)
-    assert (out["plan"]["status"], out["state"], out["moved"]["count"]) == ("set_aside", "moved", 3)
+    assert (out["plan"]["status"], out["state"], out["moved"]["count"]) == (
+        "set_aside",
+        "entries_moved",
+        3,
+    )
     for name in ("open", "unsure", "asking", "skipped_by_user", "suspicious", "collisions"):
         assert out[name] is None
-    assert out["skipped"] is None
+    assert (out["skipped"], out["still_there"]["count"]) == ({}, 0)  # the folder needs no row
     call(capfd, "plan", run.id)  # everything is moved: the new plan is empty
     assert report(capfd, run)["plan"] == {"status": "none", "earlier_set_aside": True}
     (target / "zqneu.txt").write_text("x")
@@ -262,7 +267,7 @@ def test_target_not_usable(root, target, capfd, what):
         if what == "replaced":
             target.mkdir()
     out = report(capfd, run)
-    assert (out["target"], out["moved"]["count"], out["state"]) == (what, 3, "moved")
+    assert (out["target"], out["moved"]["count"], out["state"]) == (what, 3, "entries_moved")
     for name in ("collisions", "stale", "gone", "folder_closed", "left_out", "problems"):
         assert out[name] is None, name
     assert out["skipped"] is None and out["cloud"] is None
@@ -498,7 +503,7 @@ def test_two_levels_count_each_entry_once(root, target, capfd, tmp_path):
     two_levels(capfd, run, target, tmp_path)
     assert (target / "Papiere/Briefe/zqbrief.txt").exists()
     out = report(capfd, run)
-    assert (out["state"], out["waiting"]) == ("moved", 0)
+    assert (out["state"], out["waiting"]) == ("entries_moved", 0)
     assert (out["moved"]["count"], out["open"]["count"], out["gone"]["count"]) == (4, 0, 0)
     assert out["unsure"]["count"] == 1  # zqvage, once
     full = full_list(out)
@@ -532,7 +537,7 @@ def test_an_opened_folder_that_move_removed_is_not_gone(root, target, capfd):
     assert done["folders_removed"] == 1
     out = report(capfd, run)
     assert (out["gone"]["count"], out["moved"]["count"]) == (0, 4)
-    assert out["state"] == "moved"  # the opened folder itself is nothing left to do
+    assert out["state"] == "entries_moved"  # the opened folder itself is nothing left to do
     undo(capfd, run, target)  # the folder made again is another object
     out = report(capfd, run)
     assert (out["open"]["count"], out["stale"]["count"], out["gone"]["count"]) == (4, 0, 0)
@@ -627,18 +632,18 @@ def test_a_move_stopped_between_two_entries_is_not_finished(root, target, capfd,
     stop_after_first(monkeypatch, "move")
     call(capfd, "move", str(target), "--run", run.id, "--confirm", code=130)
     out = report(capfd, run)
-    assert (out["state"], out["waiting"], out["moved"]["count"]) == ("partly_moved", 2, 1)
-    assert call(capfd, "report")["runs"][0]["state"] == "partly_moved"
+    assert (out["state"], out["waiting"], out["moved"]["count"]) == ("entries_moved", 2, 1)
+    assert call(capfd, "report")["runs"][0]["state"] == "entries_moved"
     lists = (root / "data" / "categories.json").read_text()
     (root / "data" / "categories.json").write_text(
         json.dumps([{**c, "name": f"Neu{c['name']}"} for c in CATS])
     )
     out = report(capfd, run)
-    assert (out["state"], out["waiting"]) == ("partly_moved", 1)  # one approval no longer holds
+    assert (out["state"], out["waiting"]) == ("entries_moved", 1)  # one approval no longer holds
     (root / "data" / "categories.json").write_text(lists)
     call(capfd, "move", str(target), "--run", run.id, "--confirm")
     out = report(capfd, run)
-    assert (out["state"], out["waiting"], out["moved"]["count"]) == ("moved", 0, 3)
+    assert (out["state"], out["waiting"], out["moved"]["count"]) == ("entries_moved", 0, 3)
 
 
 def test_a_taken_name_does_not_wait(root, target, capfd):
@@ -680,7 +685,7 @@ def test_an_undo_that_leaves_an_entry(root, target, capfd):
     [
         (["move", "undo_move", "ds_store"], ["mkdir"], "partly_undone"),
         (["move", "undo_move", "ds_store"], [], "undone"),
-        (["move", "undo_move", "move"], ["move"], "moved"),
+        (["move", "undo_move", "move"], ["move"], "entries_moved"),
         (["mkdir"], ["mkdir"], "planned"),  # stopped before the first entry
     ],
 )
@@ -689,69 +694,143 @@ def test_state_of_the_journal(ops, standing, state):
         return {"op": op, "src": "x", "dst": "K/x", "dev": 1, "ino": 2}
 
     done, left = ([line(op) for op in found] for found in (ops, standing))
-    moved_row = {"src": "x", "dev": 1, "ino": 2, "n": 1, "how": "model"}
-    assert report_module._state([moved_row], {}, [], done, left) == state
+    assert report_module._state(True, [], done, left) == state
 
 
-def _row(n, src, ino, how="model"):
-    return {"n": n, "src": src, "dev": 1, "ino": ino, "how": how}
+def still(out):
+    return None if out["still_there"] is None else sorted(out["still_there"]["examples"])
 
 
-def _line(src, ino, op="move"):
-    return {"op": op, "src": src, "dst": f"K/{src}", "dev": 1, "ino": ino}
+def test_nothing_is_left_after_a_full_move(root, target, capfd):
+    (target / ".zqversteckt").write_text("x")  # left alone: in `skipped`, not in `still_there`
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    assert still(report(capfd, run)) == ["zqbrief.txt", "zqfoto.jpg", "zqvage.txt"]
+    approved(capfd, run)
+    call(capfd, "move", str(target), "--run", run.id, "--confirm")
+    out = report(capfd, run)
+    assert (still(out), out["state"]) == ([], "entries_moved")
 
 
-@pytest.mark.parametrize(
-    ("rows", "answers", "standing", "left"),
-    [
-        ([_row(1, "a", 1)], {}, [_line("a", 1)], False),
-        ([_row(1, "a", 1), _row(2, "b", 2)], {}, [_line("a", 1)], True),
-        ([_row(1, "a", 1), _row(2, "b", 2)], {("b", 1, 2): "skip"}, [_line("a", 1)], False),
-        ([_row(1, "a", 1), _row(2, "b", 2, "skip")], {}, [_line("a", 1)], False),
-        # a later answer takes the skip back
-        ([_row(1, "a", 1), _row(2, "b", 2, "skip")], {("b", 1, 2): "to"}, [_line("a", 1)], True),
-        # the file was replaced before the move: the newer row counts
-        ([_row(1, "a", 1), _row(2, "a", 9)], {}, [_line("a", 9)], False),
-        ([_row(1, "a", 9), _row(2, "a", 1)], {}, [_line("a", 9)], True),
-        # the next level of a moved entry is still to do
-        ([_row(1, "a", 1), _row(2, "K/a", 1)], {}, [_line("a", 1)], True),
-        ([_row(1, "a", 1), _row(2, "K/a", 1)], {}, [_line("a", 1), _line("K/a", 1)], False),
-        # hard links are two entries
-        ([_row(1, "a", 1), _row(2, "b", 1)], {}, [_line("a", 1)], True),
-        # an opened folder: nothing planned below it, or all of it moved, or the folder removed
-        ([_row(1, "d", 3)], {("d", 1, 3): "open"}, [], True),
-        ([_row(1, "d", 3), _row(2, "d/x", 4)], {("d", 1, 3): "open"}, [_line("d/x", 4)], False),
-        ([_row(1, "d", 3)], {("d", 1, 3): "open"}, [_line("d", 3, "rmdir")], False),
-        # its folder was moved as a whole
-        ([_row(1, "d", 3), _row(2, "d/x", 4)], {}, [_line("d", 3)], False),
-        ([_row(1, "d", 3), _row(2, "dx", 4)], {}, [_line("d", 3)], True),
-    ],
-)
-def test_what_is_left(rows, answers, standing, left):
-    assert report_module._left(rows, answers, standing) is left
-
-
-def test_a_skipped_entry_leaves_a_run_moved(root, target, capfd):
+def test_a_skipped_entry_is_not_left_but_another_under_its_name_is(root, target, capfd):
     run = make(root, target)
     call(capfd, "plan", run.id)
     n = next(r.n for r in plan.rows(run) if r.src == "zqvage.txt")
     call(capfd, "answer", run.id, "--row", str(n), "--skip")
     approved(capfd, run)
     call(capfd, "move", str(target), "--run", run.id, "--confirm")
-    assert report(capfd, run)["state"] == "moved"
-    assert call(capfd, "report")["runs"][0]["state"] == "moved"
+    assert still(report(capfd, run)) == []
+    other = target / "other"
+    other.write_text("another file")
+    other.rename(target / "zqvage.txt")  # the same name, not the entry the user skipped
+    assert still(report(capfd, run)) == ["zqvage.txt"]
 
 
-@pytest.mark.parametrize("damage", ["damaged", "set_aside"])
-def test_rows_that_cannot_be_read_never_read_as_finished(root, target, capfd, damage):
+def test_a_skipped_entry_under_another_name_is_left(root, target, capfd):
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    n = next(r.n for r in plan.rows(run) if r.src == "zqvage.txt")
+    call(capfd, "answer", run.id, "--row", str(n), "--skip")
+    (target / "zqvage.txt").rename(target / "zqneu.txt")
+    assert still(report(capfd, run)) == ["zqbrief.txt", "zqfoto.jpg", "zqneu.txt"]
+
+
+def test_a_partial_plan_after_a_stop_hides_nothing(root, target, capfd, monkeypatch):
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    approved(capfd, run)
+    stop_after_first(monkeypatch, "move")
+    call(capfd, "move", str(target), "--run", run.id, "--confirm", code=130)
+    left = sorted(p.name for p in target.iterdir() if p.is_file())
+    (root / "data" / "config.json").write_text(json.dumps({"excerpt_chars": 500}))
+    call(capfd, "plan", run.id, "--limit", "1")
+    out = report(capfd, run)
+    assert (still(out), len(left)) == (left, 2)
+    assert out["state"] == "entries_moved"
+    assert call(capfd, "report")["runs"][0]["state"] == "entries_moved"
+
+
+def test_what_was_never_planned_is_still_there(root, target, capfd):
+    run = make(root, target)
+    call(capfd, "plan", run.id, "--limit", "1")
+    approved(capfd, run)
+    call(capfd, "move", str(target), "--run", run.id, "--confirm")
+    left = sorted(p.name for p in target.iterdir() if p.is_file())
+    assert still(report(capfd, run)) == left and len(left) == 2
+
+
+def test_a_new_folder_with_the_name_of_a_moved_one_is_looked_into(root, target, capfd, monkeypatch):
+    (target / "zqmappe").mkdir()
+    (target / "zqmappe" / "eins.txt").write_text("1")
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    n = next(r.n for r in plan.rows(run) if r.src == "zqmappe")
+    call(capfd, "answer", run.id, "--row", str(n), "--whole", "--to", "Papiere")
+    approved(capfd, run)
+    call(capfd, "move", str(target), "--run", run.id, "--confirm")
+    assert still(report(capfd, run)) == []
+    (target / "zqmappe").mkdir()
+    for name in ("zwei.txt", "drei.txt"):
+        (target / "zqmappe" / name).write_text(name)
+    call(capfd, "plan", run.id)
+    assert still(report(capfd, run)) == ["zqmappe"]
+    n = max(r.n for r in plan.rows(run) if r.src == "zqmappe")
+    call(capfd, "answer", run.id, "--row", str(n), "--open")
+    call(capfd, "plan", run.id)
+    approved(capfd, run)
+    stop_after_first(monkeypatch, "move")
+    call(capfd, "move", str(target), "--run", run.id, "--confirm", code=130)
+    left = sorted(f"zqmappe/{p.name}" for p in (target / "zqmappe").iterdir())
+    assert still(report(capfd, run)) == left and len(left) == 1
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+@pytest.mark.parametrize("mode", [0, 0o300], ids=["closed", "no_listing"])
+def test_an_opened_folder_that_cannot_be_read_counts_itself(root, target, capfd, mode):
+    (target / "zqzu").mkdir()
+    (target / "zqzu" / "innen.txt").write_text("x")
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    n = next(r.n for r in plan.rows(run) if r.src == "zqzu")
+    call(capfd, "answer", run.id, "--row", str(n), "--open")
+    (target / "zqzu").chmod(mode)
+    try:
+        assert "zqzu" in still(report(capfd, run))
+    finally:
+        (target / "zqzu").chmod(0o700)
+
+
+def test_a_folder_that_cannot_be_looked_at_gives_no_number(root, target, capfd):
     run = make(root, target)
     moved(capfd, run, target)
+    target.rename(Path(f"{target}-away"))
+    out = report(capfd, run)
+    assert (out["target"], out["still_there"], out["state"]) == ("gone", None, "entries_moved")
+
+
+def test_rows_set_aside_hide_nothing(root, target, capfd):
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    (root / "data" / "config.json").write_text(json.dumps({"excerpt_chars": 500}))
+    out = report(capfd, run)
+    assert (out["plan"]["status"], len(still(out)), out["waiting"]) == ("set_aside", 3, None)
+    assert out["target"] == "ok"  # rows that are set aside say nothing against the folder
+
+
+def test_planned_is_that_there_are_rows(root, target, capfd, tmp_path):
+    (tmp_path / "empty").mkdir()
+    empty = make(root, tmp_path / "empty")
+    call(capfd, "plan", empty.id)
+    assert report(capfd, empty)["state"] == "new"  # a plan that found nothing wrote no row
+    run = make(root, target)
+    call(capfd, "plan", run.id)
     rows = root / run.rel / "private" / "rows.jsonl"
-    if damage == "damaged":
-        rows.write_bytes(b"not json\n")
-    else:
-        rows.rename(rows.with_name("rows.jsonl.stale.1"))
-    assert report(capfd, run)["state"] == "partly_moved"
+    rows.rename(rows.with_name("rows.jsonl.stale.1"))
+    assert report(capfd, run)["state"] == "planned"
+    listed = {r["run"]: r["state"] for r in call(capfd, "report")["runs"]}
+    assert (listed[run.id], listed[empty.id]) == ("planned", "new")
+    rows.write_bytes(b"not json\n")
+    assert report(capfd, run)["state"] == "planned"
 
 
 def test_a_moved_entry_that_is_not_there_any_more_is_not_counted(root, target, capfd, tmp_path):
@@ -763,7 +842,7 @@ def test_a_moved_entry_that_is_not_there_any_more_is_not_counted(root, target, c
     out = report(capfd, run)
     assert (out["moved"]["count"], out["moved_missing"]["count"]) == (1, 2)
     assert list(full_list(out)["moved_to"]) == ["zqvage.txt"]
-    assert out["state"] == "moved"  # the records say so; the group says what differs
+    assert out["state"] == "entries_moved"  # the journal says so; the group says what differs
     place = target / full_list(out)["moved_to"]["zqvage.txt"]
     other = place.with_name("other.txt")
     other.write_text("another file")
@@ -829,7 +908,9 @@ def test_the_subfolders_are_looked_into(root, target, capfd, tmp_path, monkeypat
         return real(run, root_fd, folder)
 
     monkeypatch.setattr(plan, "entries", refused)
-    assert report(capfd, run)["skipped"] == {"folder_refused": 1}
+    out = report(capfd, run)
+    assert out["skipped"] == {"folder_refused": 1}
+    assert "Papiere" in out["still_there"]["examples"]
 
 
 def test_a_skipped_row_is_not_asking(root, target, capfd):
@@ -903,7 +984,7 @@ def test_the_runs_are_listed_newest_first(root, target, capfd, tmp_path):
     assert out["total"] == 2
     found = {r["run"]: r for r in out["runs"]}
     assert [r["run"] for r in out["runs"]] == sorted(found, reverse=True)
-    assert (found[old.id]["state"], found[old.id]["moved"]) == ("moved", 3)
+    assert (found[old.id]["state"], found[old.id]["moved"]) == ("entries_moved", 3)
     assert found[old.id]["folder"] == old.target
     assert (found[secret.id]["state"], found[secret.id]["folder"]) == ("new", None)
     assert found[old.id]["started"].replace("-", "").replace(":", "")[:8] == old.id[:8]
@@ -924,3 +1005,62 @@ def test_the_list_is_capped(root, target, capfd, monkeypatch):
     assert (len(out["runs"]), out["total"], out["not_shown"]) == (2, 3, 1)
     out = call(capfd, "report", "--all")
     assert (len(out["runs"]), out["total"], out["not_shown"]) == (3, 3, 0)
+
+
+def open_folder(capfd, run, src, how="--open"):
+    call(capfd, "plan", run.id)
+    n = next(r.n for r in plan.rows(run) if r.src == src)
+    call(capfd, "answer", run.id, "--row", str(n), how)
+
+
+def test_an_answer_that_is_no_skip_leaves_the_entry_there(root, target, capfd):
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    n = next(r.n for r in plan.rows(run) if r.src == "zqfoto.jpg")
+    call(capfd, "answer", run.id, "--row", str(n), "--to", "Papiere")
+    assert still(report(capfd, run)) == ["zqbrief.txt", "zqfoto.jpg", "zqvage.txt"]
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads every folder")
+def test_a_skipped_folder_that_is_left_alone_is_not_still_there(root, target, capfd):
+    (target / "zqzu").mkdir()
+    run = make(root, target)
+    open_folder(capfd, run, "zqzu", "--skip")
+    (target / "zqzu").chmod(0)
+    try:
+        assert "zqzu" not in still(report(capfd, run))
+    finally:
+        (target / "zqzu").chmod(0o700)
+
+
+def test_an_opened_folder_that_is_a_category_folder_now_is_sorted(root, target, capfd):
+    (target / "zqzu").mkdir()
+    (target / "zqzu" / "innen.txt").write_text("x")
+    run = make(root, target)
+    open_folder(capfd, run, "zqzu")
+    lists = [*CATS, {"name": "zqzu", "description": "a folder of the lists from now on"}]
+    (root / "data" / "categories.json").write_text(json.dumps(lists))
+    assert still(report(capfd, run)) == ["zqbrief.txt", "zqfoto.jpg", "zqvage.txt"]
+
+
+def test_an_opened_folder_that_vanished_before_it_was_planned_is_gone(root, target, capfd):
+    (target / "zqzu").mkdir()
+    run = make(root, target)
+    open_folder(capfd, run, "zqzu")
+    (target / "zqzu").rename(target.parent / "zqweg")
+    assert report(capfd, run)["gone"]["examples"] == ["zqzu"]
+
+
+def test_a_new_folder_under_an_opened_name_is_an_entry_of_its_own(root, target, capfd):
+    (target / "zqzu").mkdir()
+    (target / "zqzu" / "innen.txt").write_text("x")
+    run = make(root, target)
+    open_folder(capfd, run, "zqzu")
+    call(capfd, "plan", run.id)
+    approved(capfd, run)
+    call(capfd, "move", str(target), "--run", run.id, "--confirm")
+    (target / "zqzu").mkdir()
+    call(capfd, "plan", run.id)
+    n = max(r.n for r in plan.rows(run) if r.src == "zqzu")
+    call(capfd, "answer", run.id, "--row", str(n), "--skip")
+    assert "zqzu" in report(capfd, run)["skipped_by_user"]["examples"]

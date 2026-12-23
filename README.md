@@ -135,7 +135,8 @@ category list names.
 ./bin/tidyfold report RUN
 ```
 
-`report RUN` says where the run stands; only `moved` means that nothing planned is left.
+`report RUN` says what was done; `still_there` says what is left to sort, taken from the folder.
+Nothing is left only if its count is 0 and the state is neither `interrupted` nor `partly_undone`.
 `./bin/tidyfold report` without `RUN` lists the newest 50 runs, to find an earlier one; with
 `--all` it lists every run.
 
