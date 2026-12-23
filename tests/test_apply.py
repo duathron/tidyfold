@@ -973,7 +973,9 @@ def test_move_that_cannot_be_taken_back_stays_open(world):
     hook_rename(world, around)
     got = world.move()
     assert got["moved"] == 0 and states(world) == ["intent"]
-    assert got["left"] == [{"name": "a.txt", "reason": "stranded", "now": None}]
+    place = str(os.path.realpath(away / "a.txt"))
+    wanted = {"name": "a.txt", "reason": "stranded", "now": place, "outside_target": True}
+    assert got["left"] == [wanted], got
     assert (away / "a.txt").read_text() == "a.txt"
     assert (world.target / "a.txt").read_text() == "newcomer"
     again = world.move()
@@ -997,6 +999,7 @@ def test_taking_back_into_a_folder_that_left_too_stays_open(world):
     hook_rename(world, around)
     got = world.move()
     assert got["reasons"]["stranded"] == 1 and states(world) == ["intent"], got
+    assert got["left"][0]["now"] == os.path.realpath(world.tmp / "box" / "a.txt")
     assert (world.tmp / "box" / "a.txt").exists()
 
 
@@ -1013,6 +1016,9 @@ def test_not_durable_move_is_done_only_if_it_arrived(world, away):
     hook_rename(world, around)
     world.move(rc=2)
     assert states(world) == (["intent"] if away else ["intent", "done"])
+    if not away:  # our rename is known also from a line written on this path
+        (done,) = [e for e in world.journal() if e["op"] == "move" and e["state"] == "done"]
+        assert done["ctime_ns"] == os.lstat(world.target / "Dokumente" / "a.txt").st_ctime_ns
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -1323,3 +1329,180 @@ def test_second_name_of_a_hardlinked_file_is_not_too_young(world):
     assert (got["moved"], got["left"]) == (2, []), got
     got = both(world.undo)
     assert (got["moved_back"], got["left"]) == (2, []), got
+
+
+# round 2: both folders are checked after the rename
+
+
+@pytest.mark.parametrize("where", ["outside", "inside"])
+def test_source_folder_taken_away_takes_the_entry_back_into_it(world, where):
+    world.put("Inbox/a.txt")
+    opened(world, "Inbox")
+    box = world.tmp / "box" if where == "outside" else world.target / "Elsewhere"
+
+    def around(do):
+        os.rename(world.target / "Inbox", box)
+        return do()
+
+    hook_rename(world, around)
+    got = world.move()
+    now = os.path.realpath(box / "a.txt") if where == "outside" else "Elsewhere/a.txt"
+    wanted = {"name": "Inbox/a.txt", "reason": "stranded", "now": now}
+    if where == "outside":
+        wanted["outside_target"] = True
+    assert got["moved"] == 0 and got["left"] == [wanted], got
+    assert (box / "a.txt").read_text() == "Inbox/a.txt"
+    assert not (world.target / "Dokumente" / "a.txt").exists() and states(world) == ["intent"]
+    if where == "inside":  # still open at the next call, which looks for it in the target
+        again = world.move()["left"]
+        assert [i["now"] for i in again if i["reason"] == "unsettled"] == [now], again
+    os.rename(box, world.target / "Inbox")
+    world.move()  # the path leads there again: settled as not moved
+    assert states(world)[:2] == ["intent", "failed"]
+
+
+def test_swapped_says_where_the_entry_went(world):
+    one_file(world)
+    end = world.target / "Dokumente" / "a.txt"
+
+    def around(do):
+        got = do()
+        os.rename(end, world.target / "kept.txt")
+        end.write_text("other")
+        return got
+
+    hook_rename(world, around)
+    got = world.move()
+    wanted = {"name": "a.txt", "reason": "swapped", "now": "kept.txt"}
+    assert got["left"] == [wanted], got
+
+
+@pytest.mark.parametrize("private", [False, True])
+def test_a_place_outside_the_target_is_shown_through_the_view(world, private):
+    world.put("geheim.txt")
+    world.start(private=private)
+    world.plan()
+    world.approve()
+
+    def around(do):
+        os.rename(world.target / "Dokumente", world.tmp / "away")
+        got = do()
+        (world.target / "geheim.txt").write_text("newcomer")
+        return got
+
+    hook_rename(world, around)
+    (left,) = world.move()["left"]
+    assert left["outside_target"] is True
+    assert ("geheim" in left["now"]) != private, left
+    assert left["now"].startswith("entry-" if private else "/")
+
+
+def test_nothing_is_tried_in_a_folder_that_can_no_longer_be_written_to(world):
+    world.put("a.txt")
+    world.put("b.txt")
+    world.ready()
+    during_first(world, lambda: os.chmod(world.target, 0o500))
+    got = world.move()
+    os.chmod(world.target, 0o700)
+    assert got["moved"] == 1 and got["reasons"] == {"not_writable": 1}, got
+    assert states(world) == ["intent", "done"]  # no line for the second one
+
+
+# round 2: what changes while `move` runs is judged when its turn comes
+
+
+def during_first(world, action):
+    def around(do):
+        got = do()
+        action()
+        return got
+
+    hook_rename(world, around)
+
+
+def test_entry_that_gets_protected_mid_run_stays(world):
+    world.put("a.txt")
+    world.put("proj/code.c")
+    world.start()
+    world.answer("proj", "whole", "Software")
+    world.plan()
+    world.approve()
+    during_first(world, lambda: os.chmod(world.target / "proj", 0o500))
+    got = world.move()
+    os.chmod(world.target / "proj", 0o700)
+    assert got["reasons"] == {"not_writable": 1} and (world.target / "proj").exists(), got
+
+
+def test_entry_that_gets_young_mid_run_stays(world):
+    world.put("a.txt")
+    world.put("b.txt")
+    default_age(world)
+    lying(world, "a.txt", "b.txt")
+    world.plan()
+    world.approve()
+    during_first(world, lambda: os.chmod(world.target / "b.txt", 0o600))
+    got = world.move()
+    assert got["reasons"] == {"too_young": 1} and (world.target / "b.txt").exists(), got
+
+
+def test_no_folder_is_made_below_one_that_became_a_repository_mid_run(world):
+    world.put("a.txt")
+    world.put("x.jpg")
+    (world.target / "Medien").mkdir()
+    world.start()
+    world.subcategories()
+    world.answer("x.jpg", "to", "Medien")
+    world.plan()
+    world.approve()
+    during_first(world, (world.target / "Medien" / ".git").mkdir)
+    got = world.move()
+    assert os.listdir(world.target / "Medien") == [".git"], got
+    assert got["moved"] == 1, got
+
+
+# round 2: only our own rename is exempt from the age limit
+
+
+def overwrite(path):
+    st = os.lstat(path)
+    path.write_text("X" * st.st_size)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns))
+
+
+def change_mode(path):
+    os.chmod(path, 0o600)
+
+
+def change_attribute(path):
+    if MAC:
+        subprocess.run(["/usr/bin/xattr", "-w", "user.note", "n", str(path)], check=True)
+    else:
+        os.setxattr(path, "user.note", b"n")
+
+
+def away_and_back(path):
+    os.rename(path, path.with_name("meanwhile"))
+    os.rename(path.with_name("meanwhile"), path)
+
+
+@pytest.mark.parametrize("change", [None, overwrite, change_mode, change_attribute, away_and_back])
+def test_an_entry_changed_after_our_rename_is_young_again(world, change):
+    """`a.txt` was moved and taken back; `c.txt`, never moved, is the control."""
+    world.put("a.txt")
+    default_age(world)
+    lying(world, "a.txt")
+    world.plan()
+    world.approve()
+    assert both(world.move)["moved"] == 1
+    assert both(world.undo)["moved_back"] == 1
+    world.put("c.txt")
+    lying(world, "c.txt")
+    world.plan()
+    world.approve()
+    if change:
+        time.sleep(0.05)  # the clock of file times is coarse on Linux
+        change(world.target / "a.txt")
+        change(world.target / "c.txt")
+    got = both(world.move)
+    assert got["reasons"].get("too_young", 0) == (2 if change else 0), got
+    assert got["moved"] == (0 if change else 2), got

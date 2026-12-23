@@ -16,8 +16,13 @@ A stop around a move leaves one of these, and `settle` answers each:
 - entry at the path it was to go to: done;
 - edited in place since (same object, other size or time), the other name free: the same answers;
   the line keeps the planned size and time, so `undo` judges the edit as after any move;
-- neither name holds the object (the destination folder was taken away or swapped, the entry was
-  replaced by an atomic save): stays open and is reported; once it is back, a later call settles.
+- neither name holds the object (a folder on either side was taken away or swapped, the entry
+  was replaced by an atomic save): stays open and is reported; once it is back, a later call
+  settles.
+
+The `done` line of a move made while the command runs also holds `ctime_ns`, read right after the
+rename: with it `plan.young_seconds_for` tells our rename from a later change. A line without it
+(written by `settle`, or for an entry someone else moved back) claims nothing.
 
 `effects` is what is still in force: moves, made folders and removed folders that no `undo_*`
 line has taken back.
@@ -28,9 +33,12 @@ lines are kept in memory so that both kinds of run see the same state.
 
 import contextlib
 import errno
+import fcntl
 import os
 import stat
+import sys
 import time
+import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
@@ -47,7 +55,9 @@ _KEYS = frozenset(
 )
 _TWO_PATHS = ("move", "undo_move")
 _DST_ONLY = ("mkdir", "undo_mkdir")
+LOST = ("stranded", "swapped", "unsettled")  # reasons for which the entry is searched for
 _FULL = (errno.ENOSPC, errno.EDQUOT)
+_PC_CASE_SENSITIVE = 11  # macOS <unistd.h>; `os.pathconf_names` does not list it
 
 
 class JournalError(view.UserError):
@@ -59,9 +69,14 @@ class Unsettled(view.UserError):
 
 
 class Stranded(view.UserError):
-    """An entry was moved, the move did not hold and could not be taken back."""
+    """An entry was moved, the move did not hold and it is not back at its path; `now` is where
+    it is, None if that is not known."""
 
-    private_text = "an entry could not be moved back; its change stays open in the journal"
+    private_text = "an entry is not back where it was; its change stays open in the journal"
+
+    def __init__(self, now: str | None = None) -> None:
+        super().__init__(self.private_text)
+        self.now = now
 
 
 class Stopped(view.UserError):
@@ -84,6 +99,7 @@ class Line:
     mode: int | None
     whole: bool
     time: str
+    ctime_ns: int | None = None
 
 
 def record(
@@ -129,7 +145,7 @@ def _relative(path: object) -> bool:
 
 def parse(entry: Mapping) -> Line:
     """The line `entry` as written by `record`; any other shape is a damaged journal."""
-    if entry.keys() != _KEYS:
+    if entry.keys() - {"ctime_ns"} != _KEYS:
         raise JournalError("a journal line does not have the expected fields")
     line = Line(**entry)
     op = line.op
@@ -150,6 +166,8 @@ def parse(entry: Mapping) -> Line:
         numbers += [line.size, line.mtime_ns]
     if op in ("rmdir", "undo_rmdir"):
         numbers.append(line.mode)
+    if "ctime_ns" in entry:
+        numbers.append(line.ctime_ns)
     if any(type(n) is not int for n in numbers):
         raise JournalError("a journal line lacks a number")
     return line
@@ -291,6 +309,48 @@ def whereabouts(
     return found[0][0] if replaced and len(found) == 1 else None
 
 
+def path_of(fd: int) -> str | None:
+    """Where the open folder `fd` is now."""
+    try:
+        if sys.platform == "darwin":
+            raw = fcntl.fcntl(fd, fcntl.F_GETPATH, bytes(1024))
+            return os.fsdecode(raw.split(b"\0", 1)[0])
+        return os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+
+
+def seen_at(root_fd: int, fd: int, name: str, dev: int, ino: int) -> str | None:
+    """The path of `name` in the open folder `fd` if that is the entry: relative to the target,
+    absolute if the folder is outside it, None if it cannot be told."""
+    try:
+        st = stat_at(fd, name)
+    except OSError:
+        return None
+    folder, root = path_of(fd), path_of(root_fd)
+    if not _same_object(st, dev, ino) or folder is None or root is None:
+        return None
+    path = os.path.join(folder, name)
+    return path.removeprefix(root + os.sep)
+
+
+def find(root_fd: int, dev: int, ino: int) -> str | None:
+    """Search the target for the object; its path, or None. Only for an entry that is lost."""
+    for base, dirs, files, fd in os.fwalk(".", dir_fd=root_fd):
+        below = []
+        for name in [*dirs, *files]:
+            try:
+                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
+            except OSError:
+                continue
+            if _same_object(st, dev, ino):
+                return os.path.normpath(os.path.join(base, name))
+            if name in dirs and st.st_dev == dev:
+                below.append(name)
+        dirs[:] = below
+    return None
+
+
 def why_open(root_fd: int, entry: Mapping) -> str:
     """The reason reported for an intent that `settle` leaves open."""
     if entry["op"] in _TWO_PATHS:
@@ -307,6 +367,39 @@ def lookup(root_fd: int, path: str) -> os.stat_result | None:
             return stat_at(fd, name)
     except FileNotFoundError:
         return None
+
+
+def _ignores_case(root_fd: int) -> bool:
+    if sys.platform == "darwin":
+        try:
+            return os.fpathconf(root_fd, _PC_CASE_SENSITIVE) == 0
+        except (OSError, ValueError):
+            return True  # the default of macOS
+    # elsewhere the volume is asked: does a name in another case lead to the same entry?
+    for name in listing(root_fd):
+        other = name.swapcase()
+        if other != name:
+            st, twin = stat_at(root_fd, name), stat_at(root_fd, other)
+            return twin is not None and st is not None and _same_object(twin, st.st_dev, st.st_ino)
+    return False
+
+
+def folding(root_fd: int) -> Callable[[str], str]:
+    """The names the volume of the target treats as one give the same result.
+
+    macOS volumes ignore the Unicode form of a name and, by default, its case. Elsewhere names
+    are bytes unless the volume ignores case.
+    """
+    if _ignores_case(root_fd):
+
+        def fold(name: str) -> str:
+            folded = unicodedata.normalize("NFD", name).casefold()
+            return unicodedata.normalize("NFD", folded)
+
+        return fold
+    if sys.platform == "darwin":
+        return lambda name: unicodedata.normalize("NFD", name)
+    return lambda name: name
 
 
 @dataclass(eq=False)
@@ -328,12 +421,20 @@ class Below:
 
     def __init__(self, root_fd: int, *, virtual: bool) -> None:
         self.root_fd, self.virtual = root_fd, virtual
-        self._edits: dict[object, dict[str, object]] = {}  # folder node -> name -> node or None
+        self._fold = folding(root_fd) if virtual else str
+        # folder -> folded name -> (name, node or None for "gone")
+        self._edits: dict[object, dict[str, tuple[str, object]]] = {}
+
+    def _folder(self, node: object) -> object:
+        """The key of a folder in `_edits`: two spellings of one path are one folder."""
+        if isinstance(node, str):
+            return "/".join(self._fold(part) for part in node.split("/"))
+        return node
 
     def _child(self, node: object, name: str) -> object:
-        edits = self._edits.get(node, {})
-        if name in edits:
-            return edits[name]
+        edits, folded = self._edits.get(self._folder(node), {}), self._fold(name)
+        if folded in edits:
+            return edits[folded][1]
         if isinstance(node, _Made):
             return None
         path = f"{node}/{name}" if node else name
@@ -375,13 +476,15 @@ class Below:
                 found = set(listing(fd))
             finally:
                 os.close(fd)
-        for name, child in self._edits.get(node, {}).items():
-            (found.discard if child is None else found.add)(name)
+        edits = self._edits.get(self._folder(node), {})
+        found = {name for name in found if self._fold(name) not in edits}
+        found |= {name for name, child in edits.values() if child is not None}
         return sorted(found)
 
     def _put(self, path: str, node: object) -> None:
         above, _, name = path.rpartition("/")
-        self._edits.setdefault(self._node(above), {})[name] = node
+        edits = self._edits.setdefault(self._folder(self._node(above)), {})
+        edits[self._fold(name)] = name, node
 
     def move(self, src: str, dst: str) -> None:
         if self.virtual:

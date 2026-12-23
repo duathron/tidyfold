@@ -28,7 +28,7 @@ import os
 import stat
 import time
 from collections import Counter
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 
 from tidyfold import (
@@ -254,24 +254,26 @@ def _names(fd: int) -> list[str]:
         os.close(fresh)
 
 
-def moved_by_us(journal: Sequence[dict]) -> frozenset[tuple[int, int]]:
-    """(dev, ino) of every entry that tidyfold moved or moved back."""
-    return frozenset(
-        (line.get("dev"), line.get("ino"))
+def moved_by_us(journal: Sequence[dict]) -> dict[tuple[int, int], int | None]:
+    """(dev, ino) of every entry that tidyfold moved or moved back, with the ctime that its last
+    such rename left (None if the line does not say)."""
+    return {
+        (line.get("dev"), line.get("ino")): line.get("ctime_ns")
         for line in journal
         if line.get("state") == "done" and line.get("op") in ("move", "undo_move")
-    )
+    }
 
 
 def young_seconds_for(
-    st: os.stat_result, young_seconds: int, moved: frozenset[tuple[int, int]]
+    st: os.stat_result, young_seconds: int, moved: Mapping[tuple[int, int], int | None]
 ) -> int:
     """The `young_seconds` to judge this entry with; `moved` is `moved_by_us` of the journal.
 
-    Our own rename sets ctime, so for an entry that tidyfold moved only mtime counts: 0 once that
-    is old enough.
+    Our own rename sets ctime, so where the ctime is still the one that rename left, only mtime
+    counts: 0 once that is old enough. Any later change (content, mode, attribute, another
+    rename, a new file with a used inode) gives another ctime.
     """
-    ours = (st.st_dev, st.st_ino) in moved
+    ours = moved.get((st.st_dev, st.st_ino)) == st.st_ctime_ns
     return 0 if ours and time.time() - st.st_mtime >= young_seconds else young_seconds
 
 

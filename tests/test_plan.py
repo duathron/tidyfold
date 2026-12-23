@@ -108,7 +108,7 @@ def listed(run, folder=""):
         os.close(fd)
 
 
-def moved(run, src, dst, *, op="move", whole=False, st=None):
+def moved(run, src, dst, *, op="move", whole=False, st=None, ctime_ns=None):
     """A finished journal line as `apply` writes it."""
     st = st or os.lstat(Path(run.target) / (dst if op == "move" else src))
     book = run.open_journal()
@@ -121,6 +121,7 @@ def moved(run, src, dst, *, op="move", whole=False, st=None):
             "dev": st.st_dev,
             "ino": st.st_ino,
             "whole": whole,
+            **({} if ctime_ns is None else {"ctime_ns": ctime_ns}),
         }
     )
 
@@ -822,6 +823,10 @@ def test_a_moved_entry_is_not_young_because_of_our_rename(root, target, op):
     assert listed(run).skipped == {"too_young": 2}  # null control: never moved, as before
     st = os.lstat(target / "moved.txt")
     moved(run, "moved.txt", "moved.txt", op=op, st=st)
+    assert listed(run).skipped == {"too_young": 2}  # a line without the ctime claims nothing
+    moved(run, "moved.txt", "moved.txt", op=op, st=st, ctime_ns=st.st_ctime_ns - 1)
+    assert listed(run).skipped == {"too_young": 2}  # changed after our rename
+    moved(run, "moved.txt", "moved.txt", op=op, st=st, ctime_ns=st.st_ctime_ns)
     found = listed(run)
     assert [i.src for i in found.items] == ["moved.txt"]
     assert found.left == {"other.txt": "too_young"}
@@ -950,8 +955,11 @@ def test_a_protect_pattern_or_bundle_name_does_not_close_a_destination(root, tar
 
 def test_only_finished_moves_count_as_ours():
     line = {"op": "move", "dev": 1, "ino": 2}
-    assert plan.moved_by_us([{**line, "state": "intent"}]) == frozenset()
-    assert plan.moved_by_us([{**line, "state": "done"}]) == {(1, 2)}
+    assert plan.moved_by_us([{**line, "state": "intent"}]) == {}
+    assert plan.moved_by_us([{**line, "state": "done"}]) == {(1, 2): None}
+    done = {**line, "state": "done", "ctime_ns": 5}
+    assert plan.moved_by_us([done]) == {(1, 2): 5}
+    assert plan.moved_by_us([done, {**line, "state": "done"}]) == {(1, 2): None}  # the last counts
 
 
 def test_the_server_is_checked_again_after_three_more(root, target):

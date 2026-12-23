@@ -10,7 +10,8 @@ object. Whatever changed in the meantime is reported and left alone, the rest go
 call goes on where the first stopped.
 
 A folder that is there with another mode (a stop inside the restore, or a folder the user made)
-is never removed or changed: it is reported (`folder_mode_differs`), the entries go back into it,
+is never removed or changed: it is reported (`folder_mode_differs`, with the recorded mode), the
+entries go back into it,
 and a later call counts it as restored once the mode is right. A stop inside the restore can only
 leave fewer permissions than recorded, never more.
 """
@@ -135,14 +136,15 @@ class _Undo:
     def step(self, line: journal.Line) -> None:
         if self.held is not None:
             self.held.check()
+        seen = None
         try:
             reason = getattr(self, line.op)(line)
         except (fsguard.NotDurable, fsguard.NoReplaceUnsupported):
             raise
         except apply.MovedBack as e:
             reason = e.reason
-        except journal.Stranded:
-            reason = "stranded"
+        except journal.Stranded as e:
+            reason, seen = "stranded", e.now
         except journal.Unsettled:
             reason = "unsettled"
         except folders.FolderRefused:
@@ -155,10 +157,13 @@ class _Undo:
             path = line.src or line.dst
             other = line.dst if line.op == "move" else None
             replaced = line.op != "move" or reason == "changed"
-            now = journal.whereabouts(
+            now = seen or journal.whereabouts(
                 self.root_fd, path, other, line.dev, line.ino, replaced=replaced, view=self.below
             )
-            self.report.keep(path, reason, now)
+            if now is None and reason in journal.LOST:
+                now = journal.find(self.root_fd, line.dev, line.ino)
+            mode = line.mode if reason == "folder_mode_differs" else None
+            self.report.keep(path, reason, now, mode=mode)
 
 
 def _undo_run(args: argparse.Namespace, run: runs.Bare, root_fd: int) -> dict:
