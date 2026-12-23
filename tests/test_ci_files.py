@@ -198,26 +198,74 @@ def test_t8_collect_step_runs_first_and_feeds_the_count(tmp_path):
     assert "ran 3 of 4" in err
 
 
-# T9: check.sh passes the exit code through and starts in the repo root.
+# T9: check.sh passes the exit code through and starts in the repo root. On macOS the check gets
+# a temp folder of its own below /private/tmp, which is gone afterwards.
+
+MACOS = sys.platform == "darwin"
+
+
+def run_check(tmp_path, stub: str, **env):
+    """check.sh with `stub` in place of ci-local.sh: (exit code, stdout lines, stderr, repo)."""
+    work = copy_scripts(tmp_path)
+    (work / "scripts" / "ci-local.sh").write_text("#!/bin/sh\n" + textwrap.dedent(stub))
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    env = {**child_env(), **env}
+    command = ["sh", str(work / "scripts" / "check.sh")]
+    rc, out, err = run_group(command, env=env, cwd=elsewhere, timeout=60)
+    return rc, out.splitlines(), err, work
+
+
+def check_folder(line: str) -> Path:
+    assert re.fullmatch(r"/private/tmp/tidyfold-check\.[A-Za-z0-9]{6}", line), line
+    return Path(line)
 
 
 @pytest.mark.parametrize("code", [0, 7])
 def test_t9_check_sh(tmp_path, code):
-    work = copy_scripts(tmp_path)
-    (work / "scripts" / "ci-local.sh").write_text(
-        textwrap.dedent(f"""\
-        #!/bin/sh
+    stub = f"""\
         pwd
+        echo "${{TMPDIR-}}"
+        if [ -d "${{TMPDIR-}}" ]; then mkdir "$TMPDIR/left" && : > "$TMPDIR/left/file"; fi
         exit {code}
-        """)
-    )
-    elsewhere = tmp_path / "elsewhere"
-    elsewhere.mkdir()
-    rc, out, _err = run_group(
-        ["sh", str(work / "scripts" / "check.sh")], env=child_env(), cwd=elsewhere, timeout=60
-    )
+        """
+    rc, out, _err, work = run_check(tmp_path, stub, TMPDIR=str(tmp_path))
     assert rc == code
-    assert Path(out.strip()).resolve() == work.resolve()
+    assert Path(out[0]).resolve() == work.resolve()
+    if MACOS:
+        assert not check_folder(out[1]).exists()
+    else:
+        assert out[1] == str(tmp_path)
+
+
+@pytest.mark.skipif(not MACOS, reason="only macOS gets a folder of its own")
+def test_t9_interrupted_check_leaves_no_folder(tmp_path):
+    # the signal goes to the parent only if that is check.sh, never to the test run
+    stub = """\
+        echo "$TMPDIR"
+        case $(ps -o command= -p $PPID) in
+            *scripts/check.sh*) kill -TERM $PPID ;;
+        esac
+        """
+    rc, out, _err, _work = run_check(tmp_path, stub)
+    assert rc == 143
+    assert not check_folder(out[0]).exists()
+
+
+@pytest.mark.skipif(not MACOS, reason="only macOS gets a folder of its own")
+@pytest.mark.parametrize("answer", ["exit 1", ":", "echo VICTIM", "echo VICTIM; exit 1"])
+def test_t9_without_a_new_folder_nothing_runs(tmp_path, answer):
+    victim = tmp_path / "victim"  # what a wrong removal would hit: only ever below tmp_path
+    victim.mkdir()
+    (victim / "file").write_text("x")
+    fake = tmp_path / "bin" / "mktemp"
+    fake.parent.mkdir()
+    fake.write_text(f"#!/bin/sh\n{answer.replace('VICTIM', str(victim))}\n")
+    fake.chmod(0o755)
+    path = f"{fake.parent}:{child_env()['PATH']}"
+    rc, out, _err, _work = run_check(tmp_path, "echo ran\n", PATH=path)
+    assert rc != 0 and out == []
+    assert (victim / "file").read_text() == "x"
 
 
 # --- S2 rows T5, T5b, T6, T11, T12 -------------------------------------------------------------
