@@ -127,18 +127,17 @@ class RowOutdated(ReviewError):
     private_text: ClassVar[str] = "a changed row of the edited review file is not current; " + (
         _UNDO_ROW
     )
+    way_out: ClassVar[str] = _UNDO_ROW
 
     def __init__(self, n: int, problem: str) -> None:
-        super().__init__(f"row {n} is not current ({problem}); {_UNDO_ROW}")
+        super().__init__(f"row {n} is not current ({problem}); {self.way_out}")
 
 
 class HalfReadRowOutdated(RowOutdated):
     """A row that an unfinished `--from-file` changed: no `to` in the file makes it current."""
 
     private_text: ClassVar[str] = "a row of an unfinished `--from-file` is not current; " + _DROP
-
-    def __init__(self, n: int, problem: str) -> None:
-        ReviewError.__init__(self, f"row {n} is not current ({problem}); {_DROP}")
+    way_out: ClassVar[str] = _DROP
 
 
 Lists = tuple[Sequence[taxonomy.Category], Mapping[str, Sequence[taxonomy.Category]]]
