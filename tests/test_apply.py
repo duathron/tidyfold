@@ -1016,9 +1016,9 @@ def test_not_durable_move_is_done_only_if_it_arrived(world, away):
     hook_rename(world, around)
     world.move(rc=2)
     assert states(world) == (["intent"] if away else ["intent", "done"])
-    if not away:  # our rename is known also from a line written on this path
+    if not away:  # a line written on this path claims nothing
         (done,) = [e for e in world.journal() if e["op"] == "move" and e["state"] == "done"]
-        assert done["ctime_ns"] == os.lstat(world.target / "Dokumente" / "a.txt").st_ctime_ns
+        assert "ctime_ns" not in done  # the lstat of the rename was lost with the sync
 
 
 @pytest.mark.parametrize("swap", [False, True])
@@ -1347,21 +1347,21 @@ def test_source_folder_taken_away_takes_the_entry_back_into_it(world, where):
     hook_rename(world, around)
     got = world.move()
     now = os.path.realpath(box / "a.txt") if where == "outside" else "Elsewhere/a.txt"
+    later = None  # a later call does not search for it
     wanted = {"name": "Inbox/a.txt", "reason": "stranded", "now": now}
     if where == "outside":
         wanted["outside_target"] = True
     assert got["moved"] == 0 and got["left"] == [wanted], got
     assert (box / "a.txt").read_text() == "Inbox/a.txt"
     assert not (world.target / "Dokumente" / "a.txt").exists() and states(world) == ["intent"]
-    if where == "inside":  # still open at the next call, which looks for it in the target
-        again = world.move()["left"]
-        assert [i["now"] for i in again if i["reason"] == "unsettled"] == [now], again
+    again = world.move()["left"]  # still open at the next call
+    assert [i["now"] for i in again if i["reason"] == "unsettled"] == [later], again
     os.rename(box, world.target / "Inbox")
     world.move()  # the path leads there again: settled as not moved
     assert states(world)[:2] == ["intent", "failed"]
 
 
-def test_swapped_says_where_the_entry_went(world):
+def test_swapped_entry_that_went_elsewhere_has_no_known_place(world):
     one_file(world)
     end = world.target / "Dokumente" / "a.txt"
 
@@ -1373,7 +1373,7 @@ def test_swapped_says_where_the_entry_went(world):
 
     hook_rename(world, around)
     got = world.move()
-    wanted = {"name": "a.txt", "reason": "swapped", "now": "kept.txt"}
+    wanted = {"name": "a.txt", "reason": "swapped", "now": None}
     assert got["left"] == [wanted], got
 
 
@@ -1458,6 +1458,27 @@ def test_no_folder_is_made_below_one_that_became_a_repository_mid_run(world):
     got = world.move()
     assert os.listdir(world.target / "Medien") == [".git"], got
     assert got["moved"] == 1, got
+
+
+def test_a_change_right_after_the_rename_is_not_taken_for_ours(world):
+    """`a.txt` is changed before the command has finished its checks; `b.txt` is the control."""
+    world.put("a.txt")
+    world.put("b.txt")
+    default_age(world)
+    lying(world, "a.txt", "b.txt")
+    world.plan()
+    world.approve()
+    end = world.target / "Dokumente"
+
+    def change():
+        time.sleep(0.05)  # the clock of file times is coarse on Linux
+        os.chmod(end / "a.txt", 0o600)
+
+    during_first(world, change)
+    assert world.move()["moved"] == 2
+    ours = plan.moved_by_us(world.journal())
+    young = [plan.young_seconds_for(os.lstat(end / n), 120, ours) for n in ("a.txt", "b.txt")]
+    assert young == [120, 0]
 
 
 # round 2: only our own rename is exempt from the age limit

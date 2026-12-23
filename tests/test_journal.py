@@ -7,8 +7,9 @@ import sys
 from types import SimpleNamespace
 
 import pytest
+from test_volume import images  # noqa: F401 (a fixture)
 
-from tidyfold import fsguard, journal, run, view
+from tidyfold import fsguard, journal, run, view, volume
 
 
 @pytest.fixture
@@ -271,16 +272,39 @@ def test_two_spellings_of_a_virtual_folder_are_one(target, root_fd):
     assert below.lookup("d/b") is not None and below.listing("d") == ["b"]
 
 
-def test_find_searches_the_target_only(target, root_fd, tmp_path):
-    (target / "d" / "e").mkdir(parents=True)
-    (target / "d" / "e" / "f").write_text("x")
-    (tmp_path / "far").mkdir()
-    (tmp_path / "far" / "g").write_text("x")
-    os.symlink(tmp_path / "far", target / "link")
-    st = os.lstat(target / "d" / "e" / "f")
-    assert journal.find(root_fd, st.st_dev, st.st_ino) == "d/e/f"
-    st = os.lstat(tmp_path / "far" / "g")
-    assert journal.find(root_fd, st.st_dev, st.st_ino) is None
+def test_seen_at_names_only_the_entry_itself(target, root_fd):
+    (target / "a").write_text("x")
+    (target / "b").write_text("x")
+    st = os.lstat(target / "a")
+    assert journal.seen_at(root_fd, root_fd, "a", st.st_dev, st.st_ino) == "a"
+    assert journal.seen_at(root_fd, root_fd, "b", st.st_dev, st.st_ino) is None
+
+
+@pytest.mark.parametrize(
+    ("fs", "one", "two"),
+    [
+        ("Case-sensitive APFS", ["\u00e9"], ["A"]),
+        ("HFS+", ["\u00e9", "A"], ["stra\u00dfe", "\ufb01x"]),
+        ("APFS", ["\u00e9", "A", "stra\u00dfe", "\ufb01x"], []),
+    ],
+)
+def test_folding_on_real_volumes(images, tmp_path, fs, one, two):  # noqa: F811
+    """`one`: names that the volume treats as one with their other spelling; `two`: not."""
+    other = {"\u00e9": "e\u0301", "A": "a", "stra\u00dfe": "STRASSE", "\ufb01x": "fix"}
+    at = tmp_path / "mnt"
+    images.attach(images.make("one", fs), at)
+    for name in one + two:
+        (at / name).write_text("x")
+    fd = os.open(at, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fold = journal.folding(fd)
+        assert volume.file_system(fd) == (b"hfs" if fs == "HFS+" else b"apfs")
+    finally:
+        os.close(fd)
+    for name in one + two:
+        same = (at / other[name]).exists()
+        assert same == (name in one), name
+        assert (fold(name) == fold(other[name])) == same, name
 
 
 # effects

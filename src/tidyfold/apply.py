@@ -139,18 +139,14 @@ def shift(
                 return "folder_changed"
             return "" if st is not None and plan.same_identity(line, st) else "swapped"
 
-        def fields() -> dict:
-            st = journal.stat_at(to_fd, new)
-            return {} if st is None else {"ctime_ns": st.st_ctime_ns}
-
         def stranded(fd: int, at: str) -> journal.Stranded:
             return journal.Stranded(journal.seen_at(root_fd, fd, at, line.dev, line.ino))
 
         def act() -> dict:
-            fsguard.move_noreplace(from_fd, name, to_fd, new)
+            moved = fsguard.move_noreplace(from_fd, name, to_fd, new)
             reason = wrong()
             if not reason:
-                return fields()
+                return {"ctime_ns": moved.st_ctime_ns}
             try:
                 fsguard.move_noreplace(to_fd, new, from_fd, name)
             except fsguard.NotDurable:
@@ -162,7 +158,7 @@ def shift(
             raise MovedBack(reason)
 
         def after() -> dict:
-            return {} if wrong() else {"ino": line.ino, **fields()}
+            return {} if wrong() else {"ino": line.ino}
 
         return journal.change(log, entry, act, after=after)
 
@@ -338,8 +334,6 @@ class Report:
     def unsettled(self, root_fd: int, entry: dict) -> None:
         src, dst = entry["src"], entry["dst"]
         now = journal.whereabouts(root_fd, src, dst, entry["dev"], entry["ino"], replaced=True)
-        if now is None and entry["op"] in ("move", "undo_move"):
-            now = journal.find(root_fd, entry["dev"], entry["ino"])
         self.keep(src or dst, journal.why_open(root_fd, entry), now)
 
     def payload(self, run: runs.Bare, held, **counts: int) -> dict:
@@ -568,8 +562,6 @@ class _Move:
             now = seen or journal.whereabouts(
                 self.root_fd, row.src, None, row.dev, row.ino, view=self.below
             )
-            if now is None and reason in journal.LOST:
-                now = journal.find(self.root_fd, row.dev, row.ino)
             self.report.keep(row.src, reason, now)
 
     def _is_category(self, path: str) -> bool:
