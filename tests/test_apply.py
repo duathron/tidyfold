@@ -15,6 +15,7 @@ from tidyfold import (
     cli,
     fsguard,
     icloud,
+    journal,
     lock,
     plan,
     protect,
@@ -540,7 +541,9 @@ def test_one_refused_entry_does_not_stop_the_rest(world):
 
     world.monkeypatch.setattr(fsguard, "move_noreplace", refuse_b)
     got = world.move()
-    assert got["moved"] == 2 and got["left"] == [{"name": "b.txt", "reason": "not_permitted"}]
+    assert got["moved"] == 2 and got["left"] == [
+        {"name": "b.txt", "reason": "not_permitted", "now": "b.txt"}
+    ]
 
 
 @pytest.mark.skipif(not MAC, reason="chflags is BSD")
@@ -605,6 +608,7 @@ def test_source_swapped_between_check_and_move_is_reported_and_undoable(world):
     real = fsguard.move_noreplace
 
     def swapping(*args):
+        world.monkeypatch.setattr(fsguard, "move_noreplace", real)
         os.rename(world.target / "a.txt", world.target / "original")
         (world.target / "a.txt").write_text("intruder")
         return real(*args)
@@ -612,7 +616,8 @@ def test_source_swapped_between_check_and_move_is_reported_and_undoable(world):
     world.monkeypatch.setattr(fsguard, "move_noreplace", swapping)
     got = world.move()
     assert got["reasons"] == {"swapped": 1} and got["moved"] == 0
-    world.monkeypatch.setattr(fsguard, "move_noreplace", real)
+    assert (world.target / "a.txt").read_text() == "intruder"  # taken back at once
+    assert [e["state"] for e in world.journal() if e["op"] == "move"] == ["intent", "failed"]
     world.undo()
     assert (world.target / "a.txt").read_text() == "intruder"
     assert (world.target / "original").read_text() == "a.txt"
@@ -811,3 +816,394 @@ def test_opened_folder_that_became_a_repository_gives_nothing_up(world):
     (world.target / "Inbox" / ".git").mkdir()
     got = world.move()
     assert got["reasons"] == {"folder_refused": 1} and (world.target / "Inbox" / "a.txt").exists()
+
+
+# the one rename: judged folders, the check after it, taking back
+
+
+def hook_rename(world, around, name=None):
+    """Once, for the next rename (of `name`): `around(do)` runs instead of it."""
+    real = fsguard.move_noreplace
+
+    def hooked(*args):
+        if name not in (None, args[1]):
+            return real(*args)
+        world.monkeypatch.setattr(fsguard, "move_noreplace", real)
+        return around(lambda: real(*args))
+
+    world.monkeypatch.setattr(fsguard, "move_noreplace", hooked)
+
+
+def states(world, op="move"):
+    return [e["state"] for e in world.journal() if e["op"] == op]
+
+
+def one_file(world):
+    world.put("a.txt")
+    world.ready()
+    (world.target / "Dokumente").mkdir()
+
+
+@pytest.mark.parametrize("what", ["nothing", "leaves", "replaced_by_repository"])
+def test_destination_folder_taken_away_before_the_rename(world, what):
+    one_file(world)
+    folder, away = world.target / "Dokumente", world.tmp / "away"
+
+    def around(do):
+        if what != "nothing":
+            os.rename(folder, away)
+        if what == "replaced_by_repository":
+            (folder / ".git").mkdir(parents=True)
+        return do()
+
+    hook_rename(world, around)
+    got = world.move()
+    if what == "nothing":
+        assert got["moved"] == 1 and got["left"] == [] and states(world) == ["intent", "done"]
+        return
+    assert got["moved"] == 0, got
+    assert got["left"] == [{"name": "a.txt", "reason": "folder_changed", "now": "a.txt"}]
+    assert (world.target / "a.txt").read_text() == "a.txt" and os.listdir(away) == []
+    assert states(world) == ["intent", "failed"]
+    if what == "replaced_by_repository":
+        assert os.listdir(folder) == [".git"]
+
+
+@pytest.mark.parametrize("what", ["nothing", "gets_marker", "another_folder"])
+def test_destination_is_judged_again_on_the_folder_used(world, what):
+    """Between the first look at the destination and the rename."""
+    one_file(world)
+    folder = world.target / "Dokumente"
+    real = apply._Move._make
+
+    def make(self, *args):
+        key = real(self, *args)
+        if what == "gets_marker":
+            (folder / ".git").mkdir()
+        elif what == "another_folder":
+            os.rename(folder, world.tmp / "old")
+            folder.mkdir()
+        return key
+
+    world.monkeypatch.setattr(apply._Move, "_make", make)
+    got = world.move()
+    if what == "nothing":
+        assert got["moved"] == 1
+        return
+    assert got["moved"] == 0 and got["reasons"] == {"folder_refused": 1}, got
+    assert states(world) == [] and (world.target / "a.txt").exists()
+
+
+@pytest.mark.parametrize("what", ["nothing", "gets_marker", "another_folder"])
+def test_source_folder_is_judged_again_on_the_folder_used(world, what):
+    world.put("Inbox/a.txt")
+    opened(world, "Inbox")
+    box = world.target / "Inbox"
+    real = apply._Move._make
+
+    def make(self, *args):
+        key = real(self, *args)
+        if what == "gets_marker":
+            (box / ".git").mkdir()
+        elif what == "another_folder":
+            os.rename(box, world.tmp / "old")
+            box.mkdir()
+            os.rename(world.tmp / "old" / "a.txt", box / "a.txt")
+        return key
+
+    world.monkeypatch.setattr(apply._Move, "_make", make)
+    got = world.move()
+    if what == "nothing":
+        assert got["moved"] == 1
+        return
+    assert got["moved"] == 0 and got["reasons"] == {"folder_refused": 1}, got
+    assert states(world) == [] and (box / "a.txt").exists()
+
+
+def test_move_that_cannot_be_taken_back_stays_open(world):
+    one_file(world)
+    folder, away = world.target / "Dokumente", world.tmp / "away"
+
+    def around(do):
+        os.rename(folder, away)
+        got = do()
+        (world.target / "a.txt").write_text("newcomer")  # the way back is taken
+        return got
+
+    hook_rename(world, around)
+    got = world.move()
+    assert got["moved"] == 0 and states(world) == ["intent"]
+    assert got["left"] == [{"name": "a.txt", "reason": "stranded", "now": None}]
+    assert (away / "a.txt").read_text() == "a.txt"
+    assert (world.target / "a.txt").read_text() == "newcomer"
+    again = world.move()
+    assert again["reasons"] == {"unsettled_replaced": 1} and states(world) == ["intent"]
+    os.rename(away, folder)
+    os.rename(world.target / "a.txt", world.tmp / "newcomer")
+    assert world.undo()["moved_back"] == 1
+    assert (world.target / "a.txt").read_text() == "a.txt" and states(world) == ["intent", "done"]
+
+
+def test_taking_back_into_a_folder_that_left_too_stays_open(world):
+    world.put("Inbox/a.txt")
+    opened(world, "Inbox")
+    (world.target / "Dokumente").mkdir()
+
+    def around(do):
+        os.rename(world.target / "Inbox", world.tmp / "box")
+        os.rename(world.target / "Dokumente", world.tmp / "docs")
+        return do()
+
+    hook_rename(world, around)
+    got = world.move()
+    assert got["reasons"]["stranded"] == 1 and states(world) == ["intent"], got
+    assert (world.tmp / "box" / "a.txt").exists()
+
+
+@pytest.mark.parametrize("away", [False, True])
+def test_not_durable_move_is_done_only_if_it_arrived(world, away):
+    one_file(world)
+
+    def around(do):
+        if away:
+            os.rename(world.target / "Dokumente", world.tmp / "away")
+        do()
+        raise fsguard.NotDurable
+
+    hook_rename(world, around)
+    world.move(rc=2)
+    assert states(world) == (["intent"] if away else ["intent", "done"])
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_folder_that_is_not_the_one_made_gets_nothing(world, swap):
+    world.put("a.txt")
+    world.ready()
+    real = fsguard.mkdir_one
+    folder = world.target / "Dokumente"
+
+    def make(*args, **kwargs):
+        got = real(*args, **kwargs)
+        if swap:
+            os.rename(folder, world.tmp / "made")
+            folder.mkdir()
+        return got
+
+    world.monkeypatch.setattr(fsguard, "mkdir_one", make)
+    got = world.move()
+    if not swap:
+        assert got["moved"] == 1
+        return
+    assert got["moved"] == 0 and got["reasons"] == {"folder_refused": 1}, got
+    assert os.listdir(folder) == []
+
+
+def test_vanished_entry_has_no_known_place(world):
+    one_file(world)
+    os.rename(world.target / "a.txt", world.tmp / "gone")
+    assert world.move()["left"] == [{"name": "a.txt", "reason": "vanished", "now": None}]
+
+
+@pytest.mark.parametrize(
+    ("code", "text"),
+    [(None, None), (errno.ENOSPC, "disk is full"), (errno.EDQUOT, "disk is full"),
+     (errno.EACCES, "cannot be written"), (errno.EIO, "cannot be written")],
+)  # fmt: skip
+def test_probe_that_fails_gives_a_fixed_message(world, code, text):
+    one_file(world)
+    if code is not None:
+
+        def fails(fd):
+            raise OSError(code, "from the volume")
+
+        world.monkeypatch.setattr(fsguard, "noreplace_supported", fails)
+    if code is None:
+        assert world.move()["moved"] == 1
+        return
+    err = world.move(rc=2)
+    assert text in err and "internal error" not in err
+    assert (world.target / "a.txt").exists() and world.journal() == []
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_lock_is_checked_before_a_folder_is_pruned(world, lost):
+    world.put("Inbox/a.txt")
+    opened(world, "Inbox")
+    real = apply._Move.prune
+
+    def prune(self):
+        def check():
+            raise lock.LockError("own lock file lost")
+
+        if lost:
+            self.held.check = check
+        real(self)
+
+    world.monkeypatch.setattr(apply._Move, "prune", prune)
+    world.move(rc=2 if lost else 0)
+    assert (world.target / "Inbox").exists() == lost
+
+
+@pytest.mark.skipif(not MAC, reason="macOS access lists")
+def test_access_list_is_seen(tmp_path):
+    plain, listed = tmp_path / "plain", tmp_path / "listed"
+    plain.mkdir()
+    listed.mkdir()
+    assert os.system(f"/bin/chmod +a 'everyone deny delete' '{listed}'") == 0
+    try:
+        for path, wanted in ((plain, False), (listed, True)):
+            fd = os.open(path, os.O_RDONLY)
+            try:
+                assert apply._has_acl(fd) is wanted
+            finally:
+                os.close(fd)
+    finally:
+        os.system(f"/bin/chmod -N '{listed}'")
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_folder_of_another_user_is_never_eligible(tmp_path, monkeypatch, own):
+    (tmp_path / "f").mkdir()
+    parent = os.open(tmp_path, os.O_RDONLY)
+    fd = os.open(tmp_path / "f", os.O_RDONLY)
+    try:
+        if not own:
+            other = os.geteuid() + 1
+            monkeypatch.setattr(os, "geteuid", lambda: other)
+        assert apply.prune_eligible(parent, fd, restore=False) is own
+    finally:
+        os.close(fd)
+        os.close(parent)
+
+
+@pytest.mark.parametrize("marker", [False, True])
+@pytest.mark.parametrize("where", ["Inbox", "Medien/Sub"])
+def test_weak_marker_in_an_opened_folder_after_approval(world, where, marker):
+    """Opened folders are no category folders, at any depth below a level folder."""
+    world.put(f"{where}/a.txt")
+    world.start()
+    if where != "Inbox":
+        world.subcategories()
+    world.answer(where, "open")
+    world.plan()
+    world.approve()
+    if marker:
+        world.put(f"{where}/package.json")
+    got = world.move()
+    assert got["moved"] == (0 if marker else 1), got
+    assert (world.target / where / "a.txt").exists() == marker
+
+
+def test_weak_marker_in_a_category_folder_does_not_stop_its_level(world):
+    world.put("Medien/x.jpg")
+    world.start()
+    world.subcategories()
+    world.plan()
+    world.approve()
+    world.put("Medien/package.json")
+    assert world.move()["moved"] == 1
+
+
+@pytest.mark.parametrize("outside", ["file", "folder"])
+def test_link_is_moved_and_taken_back_and_never_followed(world, outside):
+    far = world.tmp / "far"
+    if outside == "file":
+        far.write_text("outside")
+    else:
+        far.mkdir()
+        (far / "inside").write_text("outside")
+    os.symlink(far, world.target / "ln")
+    start = world.tree()
+    before = os.lstat(far)
+    world.ready()
+    assert world.move()["moved"] == 1
+    moved = list(world.target.rglob("ln"))
+    assert len(moved) == 1 and moved[0].is_symlink() and moved[0].parent != world.target
+    assert [e["kind"] for e in world.journal() if e["op"] == "move"] == ["link", "link"]
+    assert world.undo()["left"] == []
+    assert os.readlink(world.target / "ln") == str(far) and os.lstat(far) == before
+    assert world.tree()["ln"][3] == start["ln"][3]
+
+
+@pytest.mark.skipif(
+    len(set(os.getgroups()) - {os.getegid()}) == 0, reason="the user has only one group"
+)
+@pytest.mark.parametrize("foreign", [False, True])
+def test_folder_with_a_group_a_new_folder_would_not_get_is_kept(world, foreign):
+    world.put("Inbox/a.txt")
+    opened(world, "Inbox")
+    if foreign:
+        own = os.lstat(world.target).st_gid
+        other = next(g for g in os.getgroups() if g not in (own, os.getegid()))
+        os.chown(world.target / "Inbox", -1, other)
+    got = world.move()
+    assert got["moved"] == 1 and got["folders_removed"] == (0 if foreign else 1), got
+
+
+@pytest.mark.parametrize("error", [None, errno.EACCES])
+def test_folder_that_cannot_be_removed_is_reported_kept(world, error):
+    world.put("Inbox/a.txt")
+    opened(world, "Inbox")
+    if error:
+
+        def fails(*args):
+            raise OSError(error, "no")
+
+        world.monkeypatch.setattr(fsguard, "rmdir_at", fails)
+    got = world.move()
+    kept = [{"name": "Inbox", "reason": "folder_kept", "now": "Inbox"}]
+    assert got["left"] == (kept if error else []) and got["moved"] == 1, got
+
+
+def test_no_replace_lost_midway_stops_the_command(world):
+    world.put("a.txt")
+    world.put("b.txt")
+    world.ready()
+    calls = []
+
+    def fails(*args):
+        calls.append(1)
+        raise fsguard.NoReplaceUnsupported
+
+    world.monkeypatch.setattr(fsguard, "move_noreplace", fails)
+    world.move(rc=2)
+    assert len(calls) == 1 and (world.target / "b.txt").exists()
+
+
+def test_dry_run_prunes_nested_opened_folders_as_the_real_run(world):
+    world.put("Alt/Neu/a.txt")
+    opened(world, "Alt", "Alt/Neu")
+    dry = world.move(confirm=False)
+    real = world.move()
+    assert dry["folders_removed"] == real["folders_removed"] == 2
+
+
+@pytest.mark.skipif(
+    sys.platform != "darwin" or len(set(os.getgroups()) - {os.getegid()}) == 0,
+    reason="macOS gives a new folder its parent's group; needs a second group",
+)
+def test_folder_with_the_group_of_its_parent_is_removed(world):
+    world.put("Inbox/a.txt")
+    opened(world, "Inbox")
+    other = next(g for g in os.getgroups() if g != os.getegid())
+    for path in (world.target, world.target / "Inbox"):
+        os.chown(path, -1, other)
+    assert world.move()["folders_removed"] == 1
+
+
+def test_destination_taken_away_while_it_is_walked(world):
+    """Listed, then gone before it is looked at: the entry stays, no internal error."""
+    world.put("a.txt")
+    world.ready()
+    (world.target / "Dokumente").mkdir()
+    real = journal.Below.listing
+
+    def listing(self, path):
+        found = real(self, path)
+        if path == "" and (world.target / "Dokumente").exists():
+            os.rename(world.target / "Dokumente", world.tmp / "away")
+        return found
+
+    world.monkeypatch.setattr(journal.Below, "listing", listing)
+    got = world.move()
+    assert got["reasons"] == {"vanished": 1} and (world.target / "a.txt").exists(), got

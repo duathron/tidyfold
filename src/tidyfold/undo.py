@@ -4,10 +4,15 @@ It needs `run.json`, `private/target.json` and the journal, nothing else (B2): n
 category list, no `root_ok` and no protection rule can stop it. It keeps `O_NOFOLLOW`, the same
 device and the identity of every object. The approval is emptied before the first step.
 
-A move is taken back by `move_noreplace`; a removed folder is made again with its mode; a folder
+A move is taken back by `apply.shift`; a removed folder is made again with its mode; a folder
 tidyfold made is removed only if `apply.prune_eligible` says it is empty and it is still the same
 object. Whatever changed in the meantime is reported and left alone, the rest goes on. A second
 call goes on where the first stopped.
+
+A folder that is there with another mode (a stop inside the restore, or a folder the user made)
+is never removed or changed: it is reported (`folder_mode_differs`), the entries go back into it,
+and a later call counts it as restored once the mode is right. A stop inside the restore can only
+leave fewer permissions than recorded, never more.
 """
 
 import argparse
@@ -24,19 +29,11 @@ class _Undo:
     def __init__(self, root_fd: int, held, log: journal.Journal, report: apply.Report) -> None:
         self.root_fd, self.held, self.log, self.report = root_fd, held, log, report
         self.back = self.restored = self.removed = self.already = 0
-        # dry run only
-        self.now_at: dict[str, str] = {}  # path -> where the entry really still is
-        self.restorable: set[str] = set()
-        self.gone: dict[str, set[str]] = {}
-
-    def _take_out(self, path: str) -> None:
-        above, _, name = path.rpartition("/")
-        self.gone.setdefault(above, set()).add(name)
+        self.below = journal.Below(root_fd, virtual=held is None)
 
     def move(self, line: journal.Line) -> str:
-        at = self.now_at.get(line.dst, line.dst)
-        there = journal.lookup(self.root_fd, at)
-        home = journal.lookup(self.root_fd, line.src)
+        there = self.below.lookup(line.dst)
+        home = self.below.lookup(line.src)
         entry = journal.record(
             "undo_move",
             src=line.src,
@@ -57,45 +54,48 @@ class _Undo:
         if home is not None:
             return "source_taken"
         above = line.src.rpartition("/")[0]
-        if above and above not in self.restorable and journal.lookup(self.root_fd, above) is None:
+        if above and self.below.lookup(above) is None:
             return "source_folder_missing"
         if self.held is None:
             journal.change(self.log, entry, None)
-            self.now_at[line.src] = at
-            self._take_out(line.dst)
+            self.below.move(line.dst, line.src)
         else:
-            with (
-                journal.parent(self.root_fd, at) as (from_fd, old),
-                journal.parent(self.root_fd, line.src) as (to_fd, new),
-            ):
-
-                def act() -> None:
-                    fsguard.move_noreplace(from_fd, old, to_fd, new)
-
-                journal.change(self.log, entry, act)
-            moved = journal.lookup(self.root_fd, line.src)
-            if moved is None or not plan.same_identity(line, moved):
-                return "swapped"
+            apply.shift(
+                self.log,
+                entry,
+                self.root_fd,
+                line,
+                (line.dst, self._folder_of(line.dst)),
+                (line.src, self._folder_of(line.src)),
+            )
         self.back += 1
         return ""
+
+    def _folder_of(self, path: str) -> tuple[int, int]:
+        with journal.parent(self.root_fd, path) as (fd, _):
+            st = os.fstat(fd)
+        return st.st_dev, st.st_ino
 
     def mkdir(self, line: journal.Line) -> str:
         entry = journal.record("undo_mkdir", dst=line.dst, dev=line.dev, ino=line.ino)
         try:
-            with journal.parent(self.root_fd, line.dst) as (parent_fd, name):
+            real = self.below.real(line.dst)
+            if real is None:
+                raise FileNotFoundError
+            with journal.parent(self.root_fd, real) as (parent_fd, name):
                 st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                 if not stat.S_ISDIR(st.st_mode) or (st.st_dev, st.st_ino) != (line.dev, line.ino):
                     return "changed"
                 with apply.child(parent_fd, name) as fd:
-                    gone = self.gone.get(line.dst, ())
-                    if not apply.prune_eligible(parent_fd, fd, gone=gone, restore=False):
+                    there = self.below.listing(line.dst) if self.held is None else None
+                    if not apply.prune_eligible(parent_fd, fd, there=there, restore=False):
                         return "not_empty"
                     apply.remove_folder(self.log, "undo_mkdir", parent_fd, fd, line.dst, self.held)
         except FileNotFoundError:
             journal.change(self.log, entry, None)  # someone removed it
             self.already += 1
             return ""
-        self._take_out(line.dst)
+        self.below.remove(line.dst)
         self.removed += 1
         return ""
 
@@ -104,13 +104,20 @@ class _Undo:
         entry = journal.record(
             "undo_rmdir", src=line.src, dev=line.dev, ino=line.ino, mode=line.mode
         )
-        if journal.lookup(self.root_fd, line.src) is not None:
-            return "place_taken"
-        if above and above not in self.restorable and journal.lookup(self.root_fd, above) is None:
+        st = self.below.lookup(line.src)
+        if st is not None:
+            if not stat.S_ISDIR(st.st_mode):
+                return "place_taken"
+            if stat.S_IMODE(st.st_mode) != line.mode:
+                return "folder_mode_differs"
+            journal.change(self.log, entry, None)  # someone made it, or a stop after the mode
+            self.already += 1
+            return ""
+        if above and self.below.lookup(above) is None:
             return "source_folder_missing"
         if self.held is None:
             journal.change(self.log, entry, None)
-            self.restorable.add(line.src)
+            self.below.mkdir(line.src, line.mode)
         else:
             with journal.parent(self.root_fd, line.src) as (parent_fd, name):
 
@@ -118,19 +125,10 @@ class _Undo:
                     fsguard.restore_dir(parent_fd, name, line.mode)
 
                 def after() -> dict:
-                    # restored only with its mode; else the intent stays open and is redone
                     st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                     return {"mode": line.mode} if stat.S_IMODE(st.st_mode) == line.mode else {}
 
-                try:
-                    journal.change(self.log, entry, act, after=after)
-                except FileExistsError:
-                    raise
-                except OSError as e:
-                    if journal.stat_at(parent_fd, name) is None:
-                        raise
-                    # nothing may move into a half-made folder: the next call makes it again
-                    raise journal.Stopped("a folder was only half restored; run undo again") from e
+                journal.change(self.log, entry, act, after=after)
         self.restored += 1
         return ""
 
@@ -141,6 +139,12 @@ class _Undo:
             reason = getattr(self, line.op)(line)
         except (fsguard.NotDurable, fsguard.NoReplaceUnsupported):
             raise
+        except apply.MovedBack as e:
+            reason = e.reason
+        except journal.Stranded:
+            reason = "stranded"
+        except journal.Unsettled:
+            reason = "unsettled"
         except folders.FolderRefused:
             reason = "folder_refused"
         except fsguard.NameRefused:
@@ -148,28 +152,13 @@ class _Undo:
         except OSError as e:
             reason = apply.reason_of(e)
         if reason:
-            self.report.keep(line.src or line.dst, reason)
-
-
-def _drop_half_restored(log: journal.Journal, root_fd: int) -> None:
-    """A stop inside `restore_dir` can leave the empty folder with the wrong mode: take it away,
-    so that the undo makes it again. Its open intent shows that it is ours."""
-    for entry in journal.pending(log.entries):
-        if entry["op"] != "undo_rmdir":
-            continue
-        try:
-            with journal.parent(root_fd, entry["src"]) as (parent_fd, name):
-                st = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-                if not stat.S_ISDIR(st.st_mode) or stat.S_IMODE(st.st_mode) == entry["mode"]:
-                    continue
-                with apply.child(parent_fd, name) as fd:
-                    if not apply.prune_eligible(parent_fd, fd, restore=False):
-                        continue
-                    if journal.listing(fd):
-                        continue
-                fsguard.rmdir_at(parent_fd, name, (st.st_dev, st.st_ino))
-        except (FileNotFoundError, folders.FolderRefused):
-            continue
+            path = line.src or line.dst
+            other = line.dst if line.op == "move" else None
+            replaced = line.op != "move" or reason == "changed"
+            now = journal.whereabouts(
+                self.root_fd, path, other, line.dev, line.ino, replaced=replaced, view=self.below
+            )
+            self.report.keep(path, reason, now)
 
 
 def _undo_run(args: argparse.Namespace, run: runs.Bare, root_fd: int) -> dict:
@@ -178,11 +167,15 @@ def _undo_run(args: argparse.Namespace, run: runs.Bare, root_fd: int) -> dict:
     if held is not None:
         approve.clear(run.root, run)
     log = journal.Journal(run, root_fd, write=held is not None)
-    if held is not None:
-        _drop_half_restored(log, root_fd)
     for entry in journal.settle(log):
-        report.keep(entry["src"] or entry["dst"], "unsettled")
-    already = sum(e["op"] == "undo_move" and e["state"] == "done" for e in log.entries)
+        report.unsettled(root_fd, entry)
+    # entries that an earlier undo took back and no later move moved again
+    last = {
+        (e["src"], e["dev"], e["ino"]): e["op"]
+        for e in log.entries
+        if e["state"] == "done" and e["op"] in ("move", "undo_move")
+    }
+    already = sum(op == "undo_move" for op in last.values())
     undo = _Undo(root_fd, held, log, report)
     for entry in reversed(journal.effects(log.entries)):
         undo.step(journal.parse(entry))

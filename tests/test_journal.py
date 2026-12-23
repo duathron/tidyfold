@@ -128,11 +128,9 @@ def test_settle_restore(target, root_fd):
     assert settled(root_fd, entry) == "failed"
     (target / "f").mkdir()
     os.chmod(target / "f", 0o755)
-    assert settled(root_fd, entry) == "open"
+    assert settled(root_fd, entry) == "failed"  # reported by undo, not removed
     os.chmod(target / "f", 0o700)
     assert settled(root_fd, entry) == "done"
-    (target / "f" / "theirs").write_text("")
-    assert settled(root_fd, entry) == "open"
 
 
 def test_settle_ds_store(target, root_fd):
@@ -148,6 +146,53 @@ def test_a_closed_intent_is_not_settled_again(target, root_fd):
     entry = folder_line(None, "mkdir")
     log = Memory(root_fd, entry, {**entry, "state": "failed"})
     assert journal.pending(log.entries) == []
+
+
+@pytest.mark.parametrize(("where", "op", "wanted"), [
+    ("d/a", "move", "done"),
+    ("a", "move", "failed"),
+    ("a", "undo_move", "done"),
+    ("d/a", "undo_move", "failed"),
+])  # fmt: skip
+def test_settle_entry_edited_in_place_since(target, root_fd, where, op, wanted):
+    (target / "d").mkdir()
+    (target / where).write_text("x")
+    entry = move_line(target / where, op=op)
+    with open(target / where, "a") as f:
+        f.write("more")
+    assert settled(root_fd, entry) == wanted
+    # the line keeps the planned size and time, so undo sees the edit
+    other = "a" if where == "d/a" else "d/a"
+    (target / other).write_text("another")
+    assert settled(root_fd, entry) == "open"
+
+
+def test_open_intent_cannot_be_hidden_by_a_later_one(target, root_fd):
+    entry = journal.record("move", src="a", dst="d/a", dev=1, ino=2, size=0, mtime_ns=0)
+    log = Memory(root_fd, entry)
+    with pytest.raises(journal.Unsettled):
+        journal.change(log, {**entry, "ino": 3}, None)
+    assert log.entries == [entry]
+    journal.change(log, {**entry, "dst": "e/a"}, None)  # other paths: its own matter
+    assert journal.pending(log.entries) == [entry]
+
+
+@pytest.mark.parametrize("op", ["rmdir", "undo_rmdir"])
+def test_a_removed_folder_needs_its_mode(op):
+    line = journal.record(op, src="a", dev=1, ino=2, mode=0o700)
+    assert journal.parse(line).mode == 0o700
+    with pytest.raises(journal.JournalError):
+        journal.parse({**line, "mode": None})
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_settle_claims_only_an_own_folder(target, root_fd, monkeypatch, own):
+    (target / "f").mkdir()
+    if not own:
+        other = os.geteuid() + 1
+        monkeypatch.setattr(os, "geteuid", lambda: other)
+    entry = journal.record("mkdir", dst="f")
+    assert settled(root_fd, entry) == ("done" if own else "failed")
 
 
 # effects
