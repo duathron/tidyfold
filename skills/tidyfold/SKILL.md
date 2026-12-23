@@ -47,7 +47,8 @@ The mode files write `tidyfold` for short: run `"${CLAUDE_PLUGIN_ROOT}/bin/tidyf
 - Output is JSON. Exit codes: 0 done, 1 `doctor` found a problem or internal
   error, 2 refused or invalid, 3 folder in use by another run, 4 planning stopped, 5 not approved.
 - If the user does not want names sent to you, put `--private-names` before the command:
-  `tidyfold --private-names start '/absolute/path'`. The run remembers it.
+  `tidyfold --private-names start '/absolute/path'`. The run remembers it; `duplicates` has no
+  run, so there it goes in front every time.
 
 ## Modes
 
@@ -58,8 +59,9 @@ Read only the file for the step at hand.
 | First use, checks, category list | [modes/setup.md](modes/setup.md) |
 | Sort a folder: start and plan | [modes/sort.md](modes/sort.md) |
 | Review with the user and approve | [modes/review.md](modes/review.md) |
-| Move, report, undo | [modes/move.md](modes/move.md) |
+| Move, report, undo, also of an earlier run | [modes/move.md](modes/move.md) |
 | Subfolders for full folders | [modes/deeper.md](modes/deeper.md) |
 | Files with identical content | [modes/duplicates.md](modes/duplicates.md) |
+| Why an entry was left | [modes/reasons.md](modes/reasons.md) |
 
 A full sort goes: setup, sort, review, move, then deeper if the user wants it.

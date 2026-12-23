@@ -133,11 +133,11 @@ print(choices[0][0] + " 40%")
 
 # argv: fault, file for the dialog texts, then the arguments of tidyfold
 DRIVER = r"""
-import os, subprocess, sys
+import os, subprocess, sys, time
 
 src, fault, dialogs = sys.argv[1:4]
 sys.path.insert(0, src)
-from tidyfold import approve, cli, fsguard, journal, lock
+from tidyfold import approve, cli, fsguard, journal, ledger, lock
 
 lock._home = lambda: os.environ["HOME"]
 
@@ -184,6 +184,21 @@ elif fault == "skip-one":  # an undo that forgets one moved entry
         return found
 
     journal.effects = effects
+elif fault.startswith("between:"):  # the process ends between two entries, after N moved lines
+    left = [int(fault[8:])]
+    real_append = ledger.Ledger.append
+
+    def append(self, record):
+        real_append(self, record)
+        if record.get("op") in ("move", "undo_move") and record.get("state") == "done":
+            left[0] -= 1
+            if not left[0]:
+                os._exit(77)
+
+    ledger.Ledger.append = append
+elif fault == "later":  # the clock of this command is ahead: new files are old enough
+    real_time = time.time
+    time.time = lambda: real_time() + 1000
 elif fault:
     raise SystemExit("test driver: unknown fault")
 sys.argv = ["tidyfold", *sys.argv[4:]]
@@ -296,8 +311,15 @@ class World:
         assert shutil.which("ollama", path=self.env["PATH"]) == str(fake / "ollama")
         self.port = port
         self.run = ""
+        self.clock = ""  # the fault "later" while set
+        # before the first command: the port of a real Ollama is never asked
+        self.config = self.data / "data" / "config.json"
+        self.config.parent.mkdir(parents=True)
+        self.config.write_text(json.dumps({"ollama_port": port}), encoding="utf-8")
 
     def _start(self, argv: list[str], args: tuple, expect: int) -> dict:
+        configured = json.loads(self.config.read_text(encoding="utf-8")).get("ollama_port")
+        assert configured == self.port, "a command could ask the real Ollama port"
         marker = uuid4().hex
         rc, out, err = run_group(
             argv, env={**self.env, MARKER_VAR: marker}, cwd=self.tmp, timeout=30
@@ -313,22 +335,22 @@ class World:
     def launch(self, *args: str, expect: int = 0) -> dict:
         if "--confirm" in args or (MAC and args[0] == "approve"):
             raise AssertionError("this step must go through the test driver")
+        if self.clock:
+            return self.driver(*args, expect=expect)
         return self._start([str(LAUNCHER), *self._args(args)], args, expect)
 
     def driver(self, *args: str, fault: str = "", expect: int = 0) -> dict:
         head = [sys.executable, "-P", "-B", "-c", DRIVER, str(SRC), fault, str(self.dialogs)]
+        head[6] = fault or self.clock
         return self._start([*head, *self._args(args)], args, expect)
 
-    def setup(self) -> None:
+    def setup(self, *settings: str) -> None:
         self.launch("doctor", expect=1)  # no category list yet
         self.launch("categories", "--init", "de")
-        config = self.data / "data" / "config.json"
-        config.write_text(json.dumps({"ollama_port": self.port}), encoding="utf-8")
         checked = self.launch("doctor", str(self.target))
         assert checked["ok"] is True, checked
-        started = self.launch(
-            "start", str(self.target), "--set", "young_seconds=0", "fill_threshold=2"
-        )
+        settings = settings or ("young_seconds=0",)
+        started = self.launch("start", str(self.target), "--set", *settings, "fill_threshold=2")
         self.run = started["id"]
 
     def plan(self) -> dict:
@@ -451,6 +473,10 @@ def flow(world: World) -> dict:
     assert world.move()["folders_made"] >= 2
     assert (target / "Finanzen/Energie/Rechnung Strom.txt").exists()
     assert (target / "Finanzen/Trinkwasser/Rechnung Wasser.txt").exists()
+    report = world.launch("report", world.run)
+    # one count per entry: only the file that was in Finanzen before is new
+    assert (report["moved"]["count"], report["waiting"]) == (moved["moved"] + 1, 0), report
+    assert report["gone"]["count"] == 0
 
     young = ["--young-seconds", "0"]
     twins = world.launch("duplicates", str(target), *young)
@@ -460,7 +486,10 @@ def flow(world: World) -> dict:
 
     back = world.undo()
     assert back["reasons"] == {} and back["folders_restored"] == 1, back
-    assert world.launch("report", world.run)["state"] == "undone"
+    report = world.launch("report", world.run)
+    assert (report["state"], report["moved"]["count"], report["gone"]["count"]) == ("undone", 0, 0)
+    assert report["moved_back"]["count"] == moved["moved"] + 1, report
+    assert [r["run"] for r in world.launch("report")["runs"]] == [world.run]
     return back
 
 
@@ -518,6 +547,71 @@ def test_a_stop_in_the_middle_of_move(tmp_path, port):
     assert done["reasons"] == {"not_approved": 1, "no_destination": 2}, done
     assert world.undo()["reasons"] == {}
     assert differences(before, snapshot(world.target), touched={"Finanzen"}) == []
+
+
+def test_two_levels_with_the_default_age(tmp_path, port):
+    """The age limit of a real run. A new file cannot be made old, so the first level is run with
+    the clock ahead; the second one is real: only what tidyfold moved passes, by its old mtime."""
+    world = World(tmp_path, port)
+    before = snapshot(world.target)
+    world.clock = "later"
+    world.setup("young_seconds=120")
+    world.plan()
+    world.approve()
+    moved = world.move()
+    assert moved["moved"] > 10
+
+    world.clock = ""
+    listed = world.launch("entries", world.run, "--folder", "Finanzen")
+    assert listed["total"] > 0 and listed["skipped"]["too_young"] == 1  # the file made just now
+    subfile = world.tmp / "sub.json"
+    subfile.write_text(json.dumps(SUBCATEGORIES), encoding="utf-8")
+    world.launch("answer", world.run, "--folder", "Finanzen", "--subcategories", str(subfile))
+    assert world.plan()["planned"] == listed["total"]
+    world.approve()
+    deeper = world.move()
+    assert deeper["moved"] == listed["total"], deeper
+    # what stayed at the top was never moved, so it is still new; nothing below is held back
+    assert [e for e in deeper["left"] if e["name"].startswith("Finanzen/")] == []
+    report = world.launch("report", world.run)
+    assert (report["state"], report["waiting"]) == ("moved", 0), report
+    assert (report["moved"]["count"], report["gone"]["count"]) == (moved["moved"], 0), report
+
+    assert world.undo()["reasons"] == {}
+    report = world.launch("report", world.run)
+    assert (report["state"], report["moved"]["count"], report["gone"]["count"]) == ("undone", 0, 0)
+    assert differences(before, snapshot(world.target), touched={"Finanzen"}) == []
+
+
+def test_a_stop_between_two_entries(tmp_path, port):
+    world = World(tmp_path, port)
+    before = snapshot(world.target)
+    world.setup()
+    world.plan()
+    world.approve()
+    args = ("move", str(world.target), "--run", world.run, "--confirm")
+    world.driver(*args, fault="between:5", expect=STOPPED)
+    report = world.launch("report", world.run)
+    assert report["state"] == "moved" and report["waiting"] > 0, report
+    assert report["moved"]["count"] == 5
+    done = world.driver(*args)
+    report = world.launch("report", world.run)
+    assert (report["waiting"], report["moved"]["count"]) == (0, 5 + done["moved"]), report
+
+    args = ("undo", str(world.target), "--run", world.run, "--confirm")
+    world.driver(*args, fault="between:5", expect=STOPPED)
+    report = world.launch("report", world.run)
+    assert report["state"] == "partly_undone" and report["moved"]["count"] == done["moved"], report
+    world.driver(*args)
+    assert world.launch("report", world.run)["state"] == "undone"
+    assert differences(before, snapshot(world.target), touched={"Finanzen"}) == []
+
+
+def test_no_command_runs_without_the_fake_port(tmp_path, port):
+    world = World(tmp_path, port)
+    world.config.write_text("{}", encoding="utf-8")
+    with pytest.raises(AssertionError, match="real Ollama port"):
+        world.launch("doctor")
 
 
 def test_the_comparison_finds_planted_faults(tmp_path, port):

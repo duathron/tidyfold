@@ -231,6 +231,23 @@ def test_no_ollama_program(env, capfd, monkeypatch):
     assert checks["model"]["text"] == plan._MODEL["no_program"]
 
 
+def test_every_model_problem_is_named(env, capfd, monkeypatch):
+    put_list(env.data)
+    monkeypatch.setattr(backend, "verify", lambda spec, **kw: ["remote", "no_decision"])
+    rc, _out, checks = run(capfd)
+    assert rc == 1
+    assert all(
+        doctor._MODEL_PROBLEMS[p] in checks["model"]["text"] for p in ("remote", "no_decision")
+    )
+
+
+def test_a_check_that_was_not_made_is_no_failure(env, capfd, monkeypatch):
+    put_list(env.data)
+    monkeypatch.setattr(backend, "verify", lambda spec, **kw: ["unreachable"])
+    rc, out, checks = run(capfd)
+    assert (rc, out["ok"], checks["model"]["ok"]) == (0, True, None)
+
+
 def test_folder_refused(env, capfd):
     put_list(env.data)
     (env.folder / ".git").mkdir()

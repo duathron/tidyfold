@@ -46,10 +46,18 @@ With `--private-names` Claude sees placeholders instead of names.
 
 ## Install
 
-Clone this repository to a place where it can stay. With the plugin loaded from that clone, your
-category list, the run records and the undo journals are kept in its `data/` and `runs/` folders:
-deleting the clone deletes them. (A copy that Claude Code holds in its plugin cache uses
-`~/tidyfold-data` instead. `TIDYFOLD_DATA_DIR` overrides both.)
+Clone this repository to a place where it can stay. Then set one data folder, in your shell
+profile, before you start Claude Code or tidyfold:
+
+```sh
+export TIDYFOLD_DATA_DIR="$HOME/tidyfold-data"
+```
+
+It holds your category list, the run records and the undo journals. Without that line there are
+two separate stores: the clone itself (command line and `--plugin-dir`; deleting the clone deletes
+them) and `~/tidyfold-data` (the installed plugin, which runs from the plugin cache). A list or a
+run of one is then not seen by the other. `./bin/tidyfold categories` prints the path of the list
+in use.
 
 As a Claude Code plugin, in a Claude Code session:
 
@@ -127,10 +135,11 @@ category list names.
 ./bin/tidyfold report RUN
 ```
 
+`./bin/tidyfold report` without `RUN` lists the runs, to find an earlier one.
+
 Optional: subfolders for full folders, and identical files. `REL` is a category folder, `list.json`
 a list of at least two `{"name": ..., "description": ...}`. After `answer`, run `plan`, `review`,
-`approve` and `move` again. Right after a move, `entries` and `plan` can still count the moved
-files as changed too recently; wait two minutes then.
+`approve` and `move` again.
 
 ```sh
 ./bin/tidyfold levels RUN

@@ -191,3 +191,12 @@ def test_target_gone_is_refused_with_fixed_text(root, target, capfd):
     rc = cli.main(["levels", run.id])
     out, err = capfd.readouterr()
     assert (rc, out) == (2, "") and err.startswith("tidyfold: ")
+
+
+def test_a_private_run_keeps_its_errors_fixed(root, target, capfd):
+    """`levels` takes the view of the run: without it the call would print the full reason."""
+    real, key = lock.resolve(target)
+    run = runstate.create(root, real, key, overrides={}, private=True)
+    (root / run.rel / "private" / "answers.jsonl").write_bytes(b"not json\n")
+    assert cli.main(["levels", run.id]) == 2
+    assert capfd.readouterr().err == "tidyfold: the run state is not usable\n"

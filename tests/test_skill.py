@@ -4,6 +4,7 @@ Every check is a function over a text that returns its findings, so each has a p
 """
 
 import argparse
+import ast
 import re
 import shlex
 from pathlib import Path
@@ -242,3 +243,107 @@ def test_no_personal_data():
     slash, at = "/", "@"  # kept apart: the leak scan reads this file too
     home, mail = f"{slash}Users{slash}someone", f"a{at}b.de"
     assert personal_data(f"{home} {mail}") == [home, mail]
+
+
+def unprivate_duplicates(lines: list[str]) -> bool:
+    """`duplicates` has no run that remembers the choice: the text must show the option."""
+    return not any(
+        line.startswith("--private-names duplicates ") or line == "--private-names duplicates"
+        for line in lines
+    )
+
+
+def test_duplicates_can_be_called_without_sending_names():
+    assert not unprivate_duplicates(command_lines(_read(SKILL_DIR / "modes" / "duplicates.md")))
+    assert unprivate_duplicates(command_lines("`tidyfold duplicates '/f'`"))
+
+
+# Where the program says why an entry stays. Refusals of a whole target folder are not here:
+# `doctor` and `start` print their text.
+_REASON_FILES = ("apply", "undo", "journal", "collision", "review", "classify", "plan", "protect")
+_NO_REASON = {"ok", "file", "dir", "link", "other"}
+_ENTRY_CHECKS = {"_never"}  # the only returns of `protect` that are about an entry
+_REASON_CALLS = {"keep", "leave", "_asked", "MovedBack"}
+
+
+def _texts(node: ast.AST):
+    """The code-like strings a value can be."""
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        if re.fullmatch(r"[a-z]+(_[a-z]+)*", node.value):
+            yield node.value
+    elif isinstance(node, ast.IfExp):
+        yield from _texts(node.body)
+        yield from _texts(node.orelse)
+
+
+def reason_codes(module: str, source: str) -> set[str]:
+    found: list[str] = []
+    tree = ast.parse(source)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef):
+            if module != "protect" or node.name in _ENTRY_CHECKS:
+                for inner in ast.walk(node):
+                    if isinstance(inner, ast.Return) and inner.value is not None:
+                        found += _texts(inner.value)
+            if node.name == "reason_of":
+                for inner in ast.walk(node):
+                    if isinstance(inner, ast.Dict):
+                        found += [t for v in inner.values for t in _texts(v)]
+                    elif isinstance(inner, ast.Call) and len(inner.args) == 2:
+                        found += _texts(inner.args[1])
+        elif isinstance(node, ast.Assign):
+            names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+            if "reason" in names or any(n.endswith("_PROTECTED") for n in names):
+                found += _texts(node.value)
+            if "_COLLISIONS" in names:
+                found += [t for v in node.value.elts for t in _texts(v)]
+        elif isinstance(node, ast.keyword) and node.arg in ("reason", "problem"):
+            found += _texts(node.value)
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value == "reason":
+                    found += _texts(value)
+        elif isinstance(node, ast.Call):
+            name = getattr(node.func, "attr", getattr(node.func, "id", ""))
+            if name in _REASON_CALLS:
+                found += [t for a in node.args for t in _texts(a)]
+            elif name == "Verdict" and ast.unparse(node.args[0]) in ("Klass.NEVER", "Klass.SKIP"):
+                found += [t for a in node.args[1:] for t in _texts(a)]
+    return set(found) - _NO_REASON
+
+
+def unexplained(codes: set[str], text: str) -> list[str]:
+    """The codes that have no line in the table: `| `code` | what happened | what to do |`."""
+    rows = re.findall(r"^\| `([a-z_]+)` \| [^|]+ \| [^|]+ \|$", text, re.MULTILINE)
+    return sorted(codes - set(rows))
+
+
+def test_every_reason_of_the_program_is_explained():
+    codes: set[str] = set()
+    for module in _REASON_FILES:
+        path = ROOT / "src" / "tidyfold" / f"{module}.py"
+        codes |= reason_codes(module, _read(path))
+    assert {"not_approved", "vanished", "too_young", "suspicious", "cannot_open"} <= codes
+    assert unexplained(codes, _read(SKILL_DIR / "modes" / "reasons.md")) == []
+
+
+def test_reason_extraction_null_control():
+    source = """
+_DST_PROTECTED = "p_one"
+_COLLISIONS = ("p_two",)
+def row():
+    reason = "a_one" if x else "a_two"
+    report.keep(path, "k_one")
+    out.problem(problem="k_two")
+    return "r_one" if x else "r_two"
+def reason_of(e):
+    return {1: "d_one"}.get(e, "d_two")
+where = {"reason": "w_one"}
+Verdict(Klass.SKIP, "v_one")
+Verdict(Klass.UNIT, "not_one")
+"""
+    expected = {"p_one", "p_two", "a_one", "a_two", "k_one", "k_two", "r_one", "r_two"}
+    expected |= {"d_one", "d_two", "w_one", "v_one"}
+    assert reason_codes("apply", source) == expected
+    assert reason_codes("protect", "def f():\n    return 'no_entry'\n") == set()
+    assert unexplained({"x", "y"}, "| `x` | happened | do |\n`y`") == ["y"]
