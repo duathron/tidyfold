@@ -160,8 +160,6 @@ class _Undo:
             now = seen or journal.whereabouts(
                 self.root_fd, path, other, line.dev, line.ino, replaced=replaced, view=self.below
             )
-            if now is None and reason in journal.LOST:
-                now = journal.find(self.root_fd, line.dev, line.ino)
             mode = line.mode if reason == "folder_mode_differs" else None
             self.report.keep(path, reason, now, mode=mode)
 

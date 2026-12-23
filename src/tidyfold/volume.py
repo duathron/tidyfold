@@ -35,8 +35,9 @@ class _AttrList(ctypes.Structure):
     ]
 
 
-def _from_attributes(data: bytes) -> str | None:
-    """The answer of `fgetattrlist`: length, 16 bytes UUID, then (offset, length) of the name."""
+def _kind(data: bytes) -> bytes | None:
+    """The file system name in the answer of `fgetattrlist`: length, 16 bytes UUID, then
+    (offset, length) of the name."""
     at = 20  # the reference to the name; its offset counts from here
     if len(data) < at + 8:
         return None
@@ -46,8 +47,11 @@ def _from_attributes(data: bytes) -> str | None:
     start = at + offset
     if offset < 8 or start + length > min(total, len(data)):
         return None
-    kind = data[start : start + length].rstrip(b"\0")
-    uuid = data[4:at]
+    return data[start : start + length].rstrip(b"\0")
+
+
+def _from_attributes(data: bytes) -> str | None:
+    kind, uuid = _kind(data), data[4:20]
     if kind not in _MAC_KEPT or not any(uuid):
         return None
     return f"mac:{uuid.hex()}"
@@ -59,7 +63,7 @@ def _from_statfs(f_type: int, fsid: int) -> str | None:
     return f"ext:{fsid:x}"
 
 
-def _mac(libc: ctypes.CDLL, fd: int) -> str | None:
+def _attributes(libc: ctypes.CDLL, fd: int) -> bytes | None:
     volattr = _ATTR_VOL_INFO | _ATTR_VOL_UUID | _ATTR_VOL_FSTYPENAME
     wanted = _AttrList(_ATTR_BIT_MAP_COUNT, 0, 0, volattr, 0, 0, 0)
     libc.fgetattrlist.argtypes = [
@@ -72,7 +76,12 @@ def _mac(libc: ctypes.CDLL, fd: int) -> str | None:
     buf = ctypes.create_string_buffer(256)
     if libc.fgetattrlist(fd, ctypes.byref(wanted), buf, len(buf), 0) != 0:
         return None
-    return _from_attributes(buf.raw)
+    return buf.raw
+
+
+def _mac(libc: ctypes.CDLL, fd: int) -> str | None:
+    data = _attributes(libc, fd)
+    return None if data is None else _from_attributes(data)
 
 
 def _linux(libc: ctypes.CDLL, fd: int) -> str | None:
@@ -86,6 +95,14 @@ def _linux(libc: ctypes.CDLL, fd: int) -> str | None:
     except OSError:
         return None
     return _from_statfs(f_type, fsid)
+
+
+def file_system(fd: int) -> bytes | None:
+    """macOS only: `b"apfs"`, `b"hfs"`, ... of the volume that holds `fd`; else None."""
+    if sys.platform != "darwin":
+        return None
+    data = _attributes(ctypes.CDLL(None), fd)
+    return None if data is None else _kind(data)
 
 
 def identity(fd: int) -> str | None:

@@ -20,9 +20,9 @@ A stop around a move leaves one of these, and `settle` answers each:
   was replaced by an atomic save): stays open and is reported; once it is back, a later call
   settles.
 
-The `done` line of a move made while the command runs also holds `ctime_ns`, read right after the
-rename: with it `plan.young_seconds_for` tells our rename from a later change. A line without it
-(written by `settle`, or for an entry someone else moved back) claims nothing.
+The `done` line of a move made while the command runs also holds `ctime_ns`, as the rename itself
+read it: with it `plan.young_seconds_for` tells our rename from a later change. A line without it
+(a rename that could not be synced, `settle`, an entry someone else moved back) claims nothing.
 
 `effects` is what is still in force: moves, made folders and removed folders that no `undo_*`
 line has taken back.
@@ -42,7 +42,7 @@ import unicodedata
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 
-from tidyfold import folders, fsguard, ledger, plan, view
+from tidyfold import folders, fsguard, ledger, plan, view, volume
 from tidyfold import run as runs
 
 DS_STORE = ".DS_Store"
@@ -55,7 +55,6 @@ _KEYS = frozenset(
 )
 _TWO_PATHS = ("move", "undo_move")
 _DST_ONLY = ("mkdir", "undo_mkdir")
-LOST = ("stranded", "swapped", "unsettled")  # reasons for which the entry is searched for
 _FULL = (errno.ENOSPC, errno.EDQUOT)
 _PC_CASE_SENSITIVE = 11  # macOS <unistd.h>; `os.pathconf_names` does not list it
 
@@ -334,23 +333,6 @@ def seen_at(root_fd: int, fd: int, name: str, dev: int, ino: int) -> str | None:
     return path.removeprefix(root + os.sep)
 
 
-def find(root_fd: int, dev: int, ino: int) -> str | None:
-    """Search the target for the object; its path, or None. Only for an entry that is lost."""
-    for base, dirs, files, fd in os.fwalk(".", dir_fd=root_fd):
-        below = []
-        for name in [*dirs, *files]:
-            try:
-                st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            except OSError:
-                continue
-            if _same_object(st, dev, ino):
-                return os.path.normpath(os.path.join(base, name))
-            if name in dirs and st.st_dev == dev:
-                below.append(name)
-        dirs[:] = below
-    return None
-
-
 def why_open(root_fd: int, entry: Mapping) -> str:
     """The reason reported for an intent that `settle` leaves open."""
     if entry["op"] in _TWO_PATHS:
@@ -389,8 +371,20 @@ def folding(root_fd: int) -> Callable[[str], str]:
 
     macOS volumes ignore the Unicode form of a name and, by default, its case. Elsewhere names
     are bytes unless the volume ignores case.
+
+    Known limit on HFS+, which compares with a case table of its own: lower case of each letter
+    stands in for it. It still treats as one some names that HFS+ keeps apart (letters newer
+    than that table, a few signs that HFS+ does not decompose) and keeps apart names that differ
+    only in characters HFS+ ignores, so a dry run can then differ from the real one.
     """
     if _ignores_case(root_fd):
+        if volume.file_system(root_fd) == b"hfs":
+
+            def lower(name: str) -> str:
+                each = (c.lower() for c in unicodedata.normalize("NFD", name))
+                return unicodedata.normalize("NFD", "".join(each))
+
+            return lower
 
         def fold(name: str) -> str:
             folded = unicodedata.normalize("NFD", name).casefold()

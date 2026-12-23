@@ -5,6 +5,7 @@ import errno
 import json
 import os
 import re
+import resource
 import signal
 import stat
 import subprocess
@@ -581,19 +582,48 @@ def test_undo_with_the_source_folder_taken_away_takes_the_entry_back_into_it(wor
     assert (world.target / "Inbox" / "d.txt").exists() and not journal.pending(world.journal())
 
 
-def test_undo_searches_the_target_for_an_entry_that_was_swapped_away(world):
+@pytest.mark.parametrize("deep", [False, True])
+def test_one_lost_entry_does_not_keep_undo_from_the_rest(world, deep):
     moved_world(world)
-    end = world.target / "Inbox" / "d.txt"
+    outside = world.tmp / "outside"
+    outside.mkdir()
+    (outside / "mine.txt").write_text("x")
+    os.symlink(outside, world.target / "shortcut")
+    if deep:  # deeper than the descriptors a walk could hold
+        os.makedirs(world.target / "/".join(["n"] * 150))
 
-    def around(do):
-        got = do()
-        os.rename(end, world.target / "kept.txt")
-        end.write_text("other")
-        return got
+    def stops(*args):
+        raise KeyboardInterrupt
 
-    hook_rename(world, around, "d.txt")
-    got = world.undo()
-    assert {"name": "Inbox/d.txt", "reason": "swapped", "now": "kept.txt"} in got["left"], got
+    real = fsguard.move_noreplace
+    world.monkeypatch.setattr(fsguard, "move_noreplace", stops)
+    world.undo(rc=130)  # an intent stays open
+    world.monkeypatch.setattr(fsguard, "move_noreplace", real)
+    (line,) = journal.pending(world.journal())
+    os.rename(world.target / line["dst"], world.tmp / "gone")  # and its entry is lost
+
+    opened_folders = []
+    real_open = os.open
+
+    def watched(path, flags, *args, **kwargs):
+        fd = real_open(path, flags, *args, **kwargs)
+        opened_folders.append(os.fstat(fd).st_ino)
+        return fd
+
+    world.monkeypatch.setattr(os, "open", watched)
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    used = os.open(os.devnull, os.O_RDONLY)
+    os.close(used)
+    resource.setrlimit(resource.RLIMIT_NOFILE, (used + 40, hard))
+    try:
+        got = world.undo()
+    finally:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+    assert got["moved_back"] == 3, got
+    lost = [i for i in got["left"] if i["reason"] == "unsettled_replaced"]
+    lost += [i for i in got["left"] if i["reason"] == "unsettled"]
+    assert [i["now"] for i in lost] == [None], got
+    assert os.lstat(outside).st_ino not in opened_folders
 
 
 def test_undo_finds_the_renamed_target_after_the_volume_got_another_number(world):
