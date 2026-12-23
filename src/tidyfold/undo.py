@@ -190,7 +190,7 @@ def _undo_run(args: argparse.Namespace, run: runs.Bare, root_fd: int) -> dict:
 
 
 def _undo(args: argparse.Namespace) -> int:
-    run = runs.load_for_undo(apply.data_root(), args.run)
+    run = runs.load_for_undo(apply.data_root(), args.run, args.target)
     runs.use_view(args, run)
     # the folder may have been renamed since: it is the object that counts
     real = apply.check_target(args, run, args.lock)

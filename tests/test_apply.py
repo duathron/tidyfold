@@ -4,7 +4,9 @@ import errno
 import json
 import os
 import stat
+import subprocess
 import sys
+import time
 import unicodedata
 
 import pytest
@@ -185,6 +187,19 @@ MOVED = [
 ]
 
 
+def other_groups(*but):
+    """Groups of the user besides `but`; the test is skipped if there are none.
+
+    Asked through `id -G`: `os.getgroups` starts a thread on macOS, and the sweep in this
+    process forks.
+    """
+    listed = subprocess.run(["id", "-G"], capture_output=True, text=True, check=True).stdout
+    found = [g for g in map(int, listed.split()) if g not in (os.getegid(), *but)]
+    if not found:
+        pytest.skip("the user has only one group")
+    return found
+
+
 @pytest.fixture
 def world(tmp_path, capfd, monkeypatch):
     return World(tmp_path, capfd, monkeypatch)
@@ -341,7 +356,7 @@ def test_changed_file_after_approval_is_not_moved(world):
     world.ready()
     (world.target / "a.txt").write_text("changed after approval")
     got = world.move()
-    assert got["reasons"] == {"changed": 1} and got["moved"] == 1
+    assert got["reasons"] == {"stale": 1} and got["moved"] == 1
     assert (world.target / "a.txt").exists()
 
 
@@ -566,7 +581,7 @@ def test_no_folder_is_made_for_a_row_that_cannot_move(world):
     (world.target / "a.txt").write_text("changed")
     os.unlink(world.target / "b.jpg")
     got = world.move()
-    assert got["reasons"] == {"changed": 1, "vanished": 1} and got["folders_made"] == 0
+    assert got["reasons"] == {"stale": 1, "gone": 1} and got["folders_made"] == 0
     assert os.listdir(world.target) == ["a.txt"]
 
 
@@ -586,7 +601,7 @@ def test_protected_destination_folder_is_refused(world):
     world.ready()
     (world.target / "Dokumente" / ".git").mkdir(parents=True)
     got = world.move()
-    assert got["reasons"] == {"destination_refused": 1} and (world.target / "a.txt").exists()
+    assert got["reasons"] == {"destination_protected": 1} and (world.target / "a.txt").exists()
 
 
 def test_loose_marker_stays_and_category_folders_stay_usable(world):
@@ -763,15 +778,40 @@ def test_restore_dir_loses_setgid_and_sticky(world, tmp_path):
 def test_category_folder_the_target_and_untouched_folders_are_never_removed(world):
     world.put("Medien/x.jpg")
     world.put("Leer/.DS_Store")
+    world.put("a.txt")
     world.start()
-    world.answer("Medien", "open")
     world.answer("Leer", "open")
     world.plan()
-    world.answer("Medien/x.jpg", "to", "Dokumente")
     world.approve()
     got = world.move()
     assert (got["moved"], got["folders_removed"]) == (1, 0), got
     assert (world.target / "Medien").is_dir() and (world.target / "Leer" / ".DS_Store").exists()
+
+
+def test_opened_folder_that_became_a_category_folder_is_never_removed(world):
+    """The second lock in `prune`: the `open` answer and the emptying are still on record."""
+    world.put("Medien/Fotos/x.jpg")
+    world.start()
+    music = {
+        "name": "Musik",
+        "description": "Lieder und andere Aufnahmen zum Hören",
+        "extensions": [],
+    }
+    world.subcategories(subs=[SUBS[1], music])  # "Fotos" is not a category yet
+    world.answer("Medien/Fotos", "open")
+    world.plan()
+    world.answer("Medien/Fotos/x.jpg", "to", "Medien/Filme")
+    world.approve()
+    late = world.put("Medien/Fotos/later.txt")  # keeps the folder this time
+    got = world.move()
+    assert (got["moved"], got["folders_removed"]) == (1, 0), got
+    os.unlink(late)
+    world.put("b.txt")  # something to approve
+    world.subcategories(subs=SUBS)
+    world.plan()
+    world.approve()
+    got = world.move()
+    assert got["folders_removed"] == 0 and (world.target / "Medien" / "Fotos").is_dir(), got
 
 
 def test_replaced_opened_folder_is_not_removed(world):
@@ -815,7 +855,7 @@ def test_opened_folder_that_became_a_repository_gives_nothing_up(world):
     opened(world, "Inbox")
     (world.target / "Inbox" / ".git").mkdir()
     got = world.move()
-    assert got["reasons"] == {"folder_refused": 1} and (world.target / "Inbox" / "a.txt").exists()
+    assert got["reasons"] == {"folder_closed": 1} and (world.target / "Inbox" / "a.txt").exists()
 
 
 # the one rename: judged folders, the check after it, taking back
@@ -1001,7 +1041,7 @@ def test_folder_that_is_not_the_one_made_gets_nothing(world, swap):
 def test_vanished_entry_has_no_known_place(world):
     one_file(world)
     os.rename(world.target / "a.txt", world.tmp / "gone")
-    assert world.move()["left"] == [{"name": "a.txt", "reason": "vanished", "now": None}]
+    assert world.move()["left"] == [{"name": "a.txt", "reason": "gone", "now": None}]
 
 
 @pytest.mark.parametrize(
@@ -1125,16 +1165,13 @@ def test_link_is_moved_and_taken_back_and_never_followed(world, outside):
     assert world.tree()["ln"][3] == start["ln"][3]
 
 
-@pytest.mark.skipif(
-    len(set(os.getgroups()) - {os.getegid()}) == 0, reason="the user has only one group"
-)
 @pytest.mark.parametrize("foreign", [False, True])
 def test_folder_with_a_group_a_new_folder_would_not_get_is_kept(world, foreign):
     world.put("Inbox/a.txt")
     opened(world, "Inbox")
     if foreign:
         own = os.lstat(world.target).st_gid
-        other = next(g for g in os.getgroups() if g not in (own, os.getegid()))
+        other = other_groups(own)[0]
         os.chown(world.target / "Inbox", -1, other)
     got = world.move()
     assert got["moved"] == 1 and got["folders_removed"] == (0 if foreign else 1), got
@@ -1178,14 +1215,11 @@ def test_dry_run_prunes_nested_opened_folders_as_the_real_run(world):
     assert dry["folders_removed"] == real["folders_removed"] == 2
 
 
-@pytest.mark.skipif(
-    sys.platform != "darwin" or len(set(os.getgroups()) - {os.getegid()}) == 0,
-    reason="macOS gives a new folder its parent's group; needs a second group",
-)
+@pytest.mark.skipif(sys.platform != "darwin", reason="a new folder takes its parent's group")
 def test_folder_with_the_group_of_its_parent_is_removed(world):
     world.put("Inbox/a.txt")
     opened(world, "Inbox")
-    other = next(g for g in os.getgroups() if g != os.getegid())
+    other = other_groups()[0]
     for path in (world.target, world.target / "Inbox"):
         os.chown(path, -1, other)
     assert world.move()["folders_removed"] == 1
@@ -1207,3 +1241,85 @@ def test_destination_taken_away_while_it_is_walked(world):
     world.monkeypatch.setattr(journal.Below, "listing", listing)
     got = world.move()
     assert got["reasons"] == {"vanished": 1} and (world.target / "a.txt").exists(), got
+
+
+# the age limit: the default `young_seconds`, and files that have lain there for long
+
+
+def lying(world, *rels):
+    """Make files old: an old mtime, and a ctime that counts as long ago.
+
+    No test can set a ctime. So `protection` hears a later time for exactly these files as long as
+    their ctime is the one taken here; after a rename it is a new one and counts as it is.
+    """
+    old = time.time() - 3600
+    ctimes = {}
+    for rel in rels:
+        os.utime(world.target / rel, (old, old))
+        st = os.lstat(world.target / rel)
+        ctimes[st.st_ino] = st.st_ctime_ns
+    real = protect.protection
+
+    def protection(parent_fd, name, st, **kwargs):
+        if ctimes.get(st.st_ino) == st.st_ctime_ns:
+            kwargs["now"] += 3600
+        return real(parent_fd, name, st, **kwargs)
+
+    world.monkeypatch.setattr(protect, "protection", protection)
+
+
+def default_age(world):
+    real, key = lock.resolve(world.target)
+    world.run = run.create(world.root, real, key, overrides={}, private=False)
+    assert world.run.effective.values["young_seconds"] == 120
+
+
+def said(got):
+    return {k: v for k, v in got.items() if k not in ("dry_run", "seconds")}
+
+
+def both(command):
+    """The dry run and the confirmed run; they must say the same."""
+    dry = command(confirm=False)
+    real = command()
+    assert said(dry) == said(real), (dry, real)
+    return real
+
+
+def test_what_tidyfold_moved_itself_is_not_too_young(world):
+    world.put("a.txt")
+    world.put("x.jpg")
+    default_age(world)
+    lying(world, "a.txt", "x.jpg")
+    world.put("new.txt")  # the control: a file saved just now is too young
+    world.plan()
+    world.approve()
+    got = both(world.move)
+    assert got["moved"] == 2 and (world.target / "new.txt").exists(), got
+    world.subcategories()
+    world.plan()
+    world.approve()
+    got = both(world.move)  # one level deeper, at once
+    assert (got["moved"], got["left"]) == (1, []), got
+    assert (world.target / "Medien" / "Fotos" / "x.jpg").exists()
+    got = both(world.undo)
+    assert got["moved_back"] == 3 and got["left"] == [], got
+    world.plan()
+    world.approve()
+    got = both(world.move)  # again, at once after the undo
+    # the row of the level below is still listed, its file is back at the top: "gone", not young
+    assert (got["moved"], got["reasons"]) == (2, {"gone": 1}), got
+
+
+def test_second_name_of_a_hardlinked_file_is_not_too_young(world):
+    """The first rename sets the ctime that both names share."""
+    world.put("a.txt")
+    os.link(world.target / "a.txt", world.target / "b.txt")
+    default_age(world)
+    lying(world, "a.txt", "b.txt")
+    world.plan()
+    world.approve()
+    got = both(world.move)
+    assert (got["moved"], got["left"]) == (2, []), got
+    got = both(world.undo)
+    assert (got["moved_back"], got["left"]) == (2, []), got

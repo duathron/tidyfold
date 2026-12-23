@@ -7,7 +7,10 @@ import os
 import re
 import signal
 import stat
+import subprocess
 import sys
+import warnings
+from pathlib import Path
 
 import pytest
 from test_apply import (
@@ -806,57 +809,82 @@ def quick_and_apart():
 
 _MAPS: dict = {}
 
+# The sweep forks for every stop. A fork in a process with more than one thread can deadlock, and
+# the test process may have threads by then (other tests start them). So the forking is done in a
+# fresh interpreter, which runs one of the two jobs below and nothing else.
+
+
+def fresh(job, *args):
+    """Start `job(*args)` in a fresh interpreter; `args` go as JSON."""
+    code = "import sys, test_undo; test_undo.run_job(*sys.argv[1:])"
+    env = dict(os.environ, PYTHONPATH=os.pathsep.join(sys.path), PYTHONDONTWRITEBYTECODE="1")
+    argv = [sys.executable, "-c", code, job.__name__, json.dumps(args)]
+    return subprocess.Popen(argv, env=env)
+
+
+def run_job(name, args):
+    """In the fresh interpreter; any thread at a fork there is a failure."""
+    _limit(280)
+    quick_and_apart()
+    with warnings.catch_warnings(record=True) as warned:
+        warnings.simplefilter("always")
+        globals()[name](*json.loads(args))
+    threads = [str(w.message) for w in warned if "multi-threaded" in str(w.message)]
+    assert not threads, threads[:1]
+
+
+def done(children):
+    """Exit codes of `children`; none is left running."""
+    try:
+        return [child.wait(timeout=290) for child in children]
+    finally:
+        for child in children:
+            if child.poll() is None:
+                child.kill()
+                child.wait()
+
+
+def map_job(tmp_path, command):
+    tmp_path = Path(tmp_path)
+    capture = Capture(tmp_path)
+    calls_of(tmp_path / "map", capture, command)
+
 
 def mapped(command, tmp_path_factory):
     """The calls of `command`, taken in a child; once per process for all shards."""
     if command in _MAPS:
         return _MAPS[command]
     tmp_path = tmp_path_factory.mktemp(f"map-{command}")
-
-    def work():
-        quick_and_apart()
-        capture = Capture(tmp_path)
-        calls_of(tmp_path / "map", capture, command)
-
-    assert forked(work, 120) == 0, (tmp_path / "fd2").read_text()
+    assert done([fresh(map_job, str(tmp_path), command)]) == [0], (tmp_path / "fd2").read_text()
     _MAPS[command] = [tuple(c) for c in json.loads((tmp_path / "calls").read_text())]
     return _MAPS[command]
+
+
+def sweep_job(tmp_path, command, at_calls, mode, recovery, w):
+    """The boundaries `at_calls`, one after the other; failures are written for the parent."""
+    tmp_path = Path(tmp_path)
+    folder = tmp_path / f"w{w}"
+    folder.mkdir()
+    capture = Capture(folder)
+    seen = set()
+    for at in at_calls:
+        try:
+            scenario(folder / str(at), capture, command, at, mode, recovery, seen=seen)
+        except BaseException as e:  # noqa: BLE001 - reported by the parent
+            with open(tmp_path / "failures", "a") as f:
+                f.write(f"{command} {mode} {recovery} call {at}: {e!r}\n"[:600])
 
 
 def sweep(tmp_path, tmp_path_factory, command, mode, recovery, shard):
     """One shard of the boundaries of `command`, spread over worker processes."""
     calls = mapped(command, tmp_path_factory)
     mine = states(calls, mode)[shard::SHARDS]
-
-    def worker(w):
-        def work():
-            folder = tmp_path / f"w{w}"
-            folder.mkdir()
-            capture = Capture(folder)
-            quick_and_apart()
-            seen = set()
-            for at in mine[w::WORKERS]:
-                try:
-                    scenario(folder / str(at), capture, command, at, mode, recovery, seen=seen)
-                except BaseException as e:  # noqa: BLE001 - reported by the parent
-                    with open(tmp_path / "failures", "a") as f:
-                        f.write(f"{command} {mode} {recovery} call {at}: {e!r}\n"[:600])
-
-        return work
-
-    pids = []
-    for w in range(WORKERS):
-        pid = os.fork()
-        if pid == 0:
-            code = 70
-            try:
-                _limit(280)
-                worker(w)()
-                code = 0
-            finally:
-                os._exit(code)
-        pids.append(pid)
-    codes = [os.waitstatus_to_exitcode(os.waitpid(pid, 0)[1]) for pid in pids]
+    codes = done(
+        [
+            fresh(sweep_job, str(tmp_path), command, mine[w::WORKERS], mode, recovery, w)
+            for w in range(WORKERS)
+        ]
+    )
     failures = tmp_path / "failures"
     assert not failures.exists(), failures.read_text()[:4000]
     assert codes == [0] * WORKERS

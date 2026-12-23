@@ -351,6 +351,8 @@ class _Move:
     def __init__(self, run: runs.Run, root_fd: int, held: lock.Lock | None, log, report) -> None:
         self.run, self.root_fd, self.held, self.log, self.report = run, root_fd, held, log, report
         self.root_dev = os.fstat(root_fd).st_dev
+        # entries tidyfold moved itself are not refused as too young one level deeper
+        self.ours = plan.moved_by_us(log.entries)
         self.moved = self.made = self.removed = 0
         self.below = journal.Below(root_fd, virtual=held is None)
 
@@ -453,6 +455,8 @@ class _Move:
 
     def row(self, row: plan.Row) -> str:
         """Move one row; "" or the reason why it stays."""
+        if row.problem:
+            return row.problem
         if not review.movable(row):
             return "skipped" if row.how == "skip" else "no_destination"
         if not approve.ready(self.run, row):
@@ -462,7 +466,8 @@ class _Move:
             if not plan.same_identity(row, st):
                 return "changed"
             values = self.run.effective.values
-            verdict = self._judge(src_fd, name, st, False, values["young_seconds"])
+            young = plan.young_seconds_for(st, values["young_seconds"], self.ours)
+            verdict = self._judge(src_fd, name, st, False, young)
             if verdict.klass in (protect.Klass.NEVER, protect.Klass.SKIP):
                 return verdict.reason
             if getattr(st, "st_flags", 0) & _LOCKED_FLAGS:
@@ -509,6 +514,8 @@ class _Move:
             judges = (self._passable(row.folder), self._destination)
             source = row.src, _key(os.fstat(src_fd))
             shift(self.log, entry, self.root_fd, row, source, (target, key), judges)
+        # a second name of the same file: this rename has set its ctime too
+        self.ours |= {(row.dev, row.ino)}
         self.moved += 1
         return ""
 
