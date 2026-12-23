@@ -1095,8 +1095,10 @@ def test_a_new_folder_under_an_opened_name_is_an_entry_of_its_own(root, target, 
     open_folder(capfd, run, "zqzu")
     call(capfd, "plan", run.id)
     approved(capfd, run)
+    # made before the old one is removed: a folder made later can get the inode of the old one
+    (target.parent / "new").mkdir()
     call(capfd, "move", str(target), "--run", run.id, "--confirm")
-    (target / "zqzu").mkdir()
+    (target.parent / "new").rename(target / "zqzu")
     call(capfd, "plan", run.id)
     n = max(r.n for r in plan.rows(run) if r.src == "zqzu")
     call(capfd, "answer", run.id, "--row", str(n), "--skip")
