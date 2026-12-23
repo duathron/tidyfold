@@ -204,6 +204,15 @@ def test_t8_collect_step_runs_first_and_feeds_the_count(tmp_path):
 MACOS = sys.platform == "darwin"
 
 
+# the push hook starts the tests with SIGTERM blocked, and children inherit that
+CLEAN_SIGNALS = """
+import os, signal, sys
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
+signal.pthread_sigmask(signal.SIG_SETMASK, [])
+os.execvp(sys.argv[1], sys.argv[1:])
+"""
+
+
 def run_check(tmp_path, stub: str, **env):
     """check.sh with `stub` in place of ci-local.sh: (exit code, stdout lines, stderr, repo)."""
     work = copy_scripts(tmp_path)
@@ -211,7 +220,8 @@ def run_check(tmp_path, stub: str, **env):
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     env = {**child_env(), **env}
-    command = ["sh", str(work / "scripts" / "check.sh")]
+    script = str(work / "scripts" / "check.sh")
+    command = [sys.executable, "-c", CLEAN_SIGNALS, "sh", script]
     rc, out, err = run_group(command, env=env, cwd=elsewhere, timeout=60)
     return rc, out.splitlines(), err, work
 
