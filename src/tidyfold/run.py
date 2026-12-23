@@ -5,6 +5,12 @@ Everything that names something lives in `private/`. `load` checks the settings 
 folder again; `load_for_undo` reads only `run.json` and `private/target.json`, so no setting, list
 or protection rule can stop an undo.
 
+A device number is not stable: a volume gets another one when it is attached again. The folder of a
+run is then still the same one if it has the same inode and the volume is recognised
+(`volume.identity`). Every number the run has seen is kept in `target.json`, written before any
+record can carry it, and every read of a record turns these numbers, and no other, into the
+current one (`_current`). A run that knows its volume takes no folder whose volume shows none.
+
 The answers and the journal are never set aside: a foreign header or a damaged line stops the
 command. The rows are planned data: `open_rows` sets rows of another version or other settings
 aside (`Ledger.quarantined`), `read_rows` refuses them.
@@ -19,11 +25,23 @@ import re
 import secrets
 import time
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path, PurePosixPath
 from typing import ClassVar
 
-from tidyfold import cli, config, datafs, ledger, names, paths, protect, strictjson, taxonomy, view
+from tidyfold import (
+    cli,
+    config,
+    datafs,
+    ledger,
+    names,
+    paths,
+    protect,
+    strictjson,
+    taxonomy,
+    view,
+    volume,
+)
 
 _ID = re.compile(r"[0-9]{8}-[0-9]{6}-[0-9a-f]{4}")
 _FORMAT = 1
@@ -35,6 +53,8 @@ _DAMAGED = "a state file of the run is damaged or from another version"
 _STALE_ROWS = "the plan was made with another version or other settings; run plan again"
 _NOT_SAVED = "cannot write the state of the run"
 _BAD_ANSWER = "the answer is not valid"
+_REPLACED = "the target folder of the run was replaced by another one"
+_UNKNOWN_VOLUME = "the volume of the target folder could not be recognised as that of the run"
 
 
 class RunError(view.UserError):
@@ -47,26 +67,140 @@ class EntryAnswer:
     dst: str | None
 
 
-def _open_kept(root: Path, rel: PurePosixPath, binding: str) -> ledger.Ledger:
-    """Open a ledger that must never be set aside."""
-    _read_ledger(root, rel, binding, _DAMAGED)
+@dataclass(frozen=True)
+class _Target:
+    """`private/target.json`: `dev` is the number at `start`, `devs` the later ones."""
+
+    path: str
+    dev: int
+    ino: int
+    volume: str | None
+    devs: tuple[int, ...]
+
+
+def _target_file(rel: PurePosixPath) -> PurePosixPath:
+    return rel / "private" / "target.json"
+
+
+def _read_target(root: Path, rel: PurePosixPath) -> _Target:
+    record = _read_object(root, _target_file(rel))
+    keys = set(record)
+    if keys == {"path", "dev", "ino"}:  # a run of before volumes were recognised
+        record |= {"volume": None, "devs": []}
+    elif keys != {"path", "dev", "ino", "volume", "devs"}:
+        raise RunError(_DAMAGED)
+    path, known, devs = record["path"], record["volume"], record["devs"]
+    if type(path) is not str or not os.path.isabs(path):
+        raise RunError(_DAMAGED)
+    if known is not None and type(known) is not str:
+        raise RunError(_DAMAGED)
+    numbers = [record["dev"], record["ino"], *(devs if type(devs) is list else [None])]
+    if any(type(n) is not int for n in numbers):
+        raise RunError(_DAMAGED)
+    return _Target(path, record["dev"], record["ino"], known, tuple(devs))
+
+
+def _write_target(root: Path, rel: PurePosixPath, target: _Target) -> None:
+    _write_json(root, _target_file(rel), asdict(target))
+
+
+def _look(path: str) -> tuple[tuple[int, int], str | None] | None:
+    """(dev, ino) and volume identity of the folder at `path`, both of the same open object."""
     try:
-        return ledger.open(root, rel, binding)
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    except (OSError, ValueError):
+        return None
+    try:
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino), volume.identity(fd)
+    finally:
+        os.close(fd)
+
+
+def _real(path: str) -> str | None:
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
+
+
+def _find(
+    root: Path, rel: PurePosixPath, target: _Target, at: str | None
+) -> tuple[str, tuple[int, int]]:
+    """Where the folder of the run is and its (dev, ino) now, as `at` or its stored path shows it.
+
+    The stored path and the number of `start` if neither shows it: the caller's identity check then
+    refuses. A new number is stored before it is returned.
+    """
+    foreign = False
+    named = None if at is None else _real(at)
+    for path in (named, target.path):
+        seen = None if path is None else _look(path)
+        if seen is None or seen[0][1] != target.ino:
+            continue
+        key, found = seen
+        same = target.volume is not None and found == target.volume
+        if key[0] == target.dev:
+            # another volume can get the number; only two known identities can tell
+            if same or target.volume is None:
+                return path, key
+            foreign = True
+        elif same:
+            if key[0] not in target.devs:
+                try:
+                    _write_target(root, rel, replace(target, devs=(*target.devs, key[0])))
+                except (OSError, ValueError) as e:
+                    raise RunError(_NOT_SAVED) from e
+            return path, key
+        elif path == named:  # the folder the user named
+            raise RunError(_UNKNOWN_VOLUME)
+    if foreign:
+        raise RunError(_UNKNOWN_VOLUME)
+    return target.path, (target.dev, target.ino)
+
+
+def _current(run: "Bare", records: list[dict]) -> list[dict]:
+    """The records with every device number this run has had turned into the current one.
+
+    Every record is about an entry on the device of the target (other devices are never entries),
+    so its number is one the run has had. Any other number stays as it is and matches nothing.
+    """
+    target = _read_target(run.root, run.rel)
+    old = {target.dev, *target.devs} - {run.key[0]}
+    if not old:
+        return records
+    now = run.key[0]
+    return [
+        {**r, "dev": now} if type(r.get("dev")) is int and r["dev"] in old else r for r in records
+    ]
+
+
+def _open_kept(run: "Bare", name: str, binding: str) -> ledger.Ledger:
+    """Open a ledger that must never be set aside."""
+    _read_ledger(run, name, binding, _DAMAGED)
+    return _open(run, name, binding)
+
+
+def _open(run: "Bare", name: str, binding: str) -> ledger.Ledger:
+    try:
+        book = ledger.open(run.root, run.rel / "private" / name, binding)
     except (ledger.LedgerError, ValueError, OSError) as e:
         raise RunError(_DAMAGED) from e
+    book.entries = _current(run, book.entries)  # the file is only ever appended to
+    return book
 
 
-def _read_ledger(root: Path, rel: PurePosixPath, binding: str, foreign: str) -> list[dict]:
+def _read_ledger(run: "Bare", name: str, binding: str, foreign: str) -> list[dict]:
     """The entries, without any write; a missing file is empty."""
     try:
-        seen = ledger.read(root, rel)
+        seen = ledger.read(run.root, run.rel / "private" / name)
     except (ledger.LedgerError, ValueError, OSError) as e:
         raise RunError(_DAMAGED) from e
     if seen is None:
         return []
     if seen.binding != binding:
         raise RunError(foreign)
-    return seen.entries
+    return _current(run, seen.entries)
 
 
 @dataclass(frozen=True)
@@ -80,15 +214,11 @@ class Bare:
     key: tuple[int, int]
     private: bool
 
-    def _file(self, name: str) -> PurePosixPath:
-        return self.rel / "private" / name
-
     def open_journal(self) -> ledger.Ledger:
-        return _open_kept(self.root, self._file("journal.jsonl"), f"journal:{self.id}")
+        return _open_kept(self, "journal.jsonl", f"journal:{self.id}")
 
     def read_journal(self) -> list[dict]:
-        rel = self._file("journal.jsonl")
-        return _read_ledger(self.root, rel, f"journal:{self.id}", _DAMAGED)
+        return _read_ledger(self, "journal.jsonl", f"journal:{self.id}", _DAMAGED)
 
 
 @dataclass(frozen=True)
@@ -96,24 +226,19 @@ class Run(Bare):
     effective: config.Effective
 
     def open_answers(self) -> ledger.Ledger:
-        return _open_kept(self.root, self._file("answers.jsonl"), f"answers:{self.id}")
+        return _open_kept(self, "answers.jsonl", f"answers:{self.id}")
 
     def read_answers(self) -> list[dict]:
-        rel = self._file("answers.jsonl")
-        return _read_ledger(self.root, rel, f"answers:{self.id}", _DAMAGED)
+        return _read_ledger(self, "answers.jsonl", f"answers:{self.id}", _DAMAGED)
 
     def _rows_binding(self) -> str:
         return ledger.binding(self.effective, f"rows:{self.id}")
 
     def open_rows(self) -> ledger.Ledger:
-        try:
-            return ledger.open(self.root, self._file("rows.jsonl"), self._rows_binding())
-        except (ledger.LedgerError, ValueError, OSError) as e:
-            raise RunError(_DAMAGED) from e
+        return _open(self, "rows.jsonl", self._rows_binding())
 
     def read_rows(self) -> list[dict]:
-        rel = self._file("rows.jsonl")
-        return _read_ledger(self.root, rel, self._rows_binding(), _STALE_ROWS)
+        return _read_ledger(self, "rows.jsonl", self._rows_binding(), _STALE_ROWS)
 
 
 def _write_json(root: Path, rel: PurePosixPath, obj: dict) -> None:
@@ -147,8 +272,9 @@ def create(
     try:
         run_id = _make_folder(root)
         rel = PurePosixPath("runs") / run_id
-        record = {"path": target, "dev": key[0], "ino": key[1]}
-        _write_json(root, rel / "private" / "target.json", record)
+        seen = _look(target)
+        found = seen[1] if seen is not None and seen[0] == key else None
+        _write_target(root, rel, _Target(target, key[0], key[1], found, ()))
         _write_json(root, rel / "private" / "overrides.json", dict(effective.overrides))
         view.init_store(root, rel)
         head = {
@@ -179,8 +305,16 @@ def _read_object(root: Path, rel: PurePosixPath, keys: set[str] | None = None) -
     return obj
 
 
-def load_for_undo(root: Path, run_id: str) -> Bare:
-    """The run as `run.json` and `private/target.json` say; nothing else is read or judged."""
+def load_for_undo(root: Path, run_id: str, at: str | os.PathLike | None = None) -> Bare:
+    """The run as `run.json` and `private/target.json` say; nothing else is read or judged.
+
+    `at`: the folder the command names. It finds the target after a replug also when it was
+    renamed or its volume is mounted elsewhere.
+
+    `target` of the result is the real path where the folder was found, else the stored path, at
+    which the folder is then not (`key` is the number of `start`). It is a path, not a proof:
+    open it and compare with `key` before any use.
+    """
     if not _ID.fullmatch(run_id):
         raise RunError(_NO_RUN)
     rel = PurePosixPath("runs") / run_id
@@ -193,13 +327,9 @@ def load_for_undo(root: Path, run_id: str) -> Bare:
         or type(head["private_names"]) is not bool
     ):
         raise RunError(_DAMAGED)
-    record = _read_object(root, rel / "private" / "target.json", {"path", "dev", "ino"})
-    path, dev, ino = record["path"], record["dev"], record["ino"]
-    if type(path) is not str or not os.path.isabs(path) or type(dev) is not int:
-        raise RunError(_DAMAGED)
-    if type(ino) is not int:
-        raise RunError(_DAMAGED)
-    return Bare(root, run_id, rel, path, (dev, ino), head["private_names"])
+    target = _read_target(root, rel)
+    path, key = _find(root, rel, target, None if at is None else os.fspath(at))
+    return Bare(root, run_id, rel, path, key, head["private_names"])
 
 
 def load(root: Path, run_id: str) -> Run:
@@ -215,8 +345,8 @@ def load(root: Path, run_id: str) -> Run:
         env=os.environ,
         extra=effective.values["protect_extra"],
     )
-    if key != bare.key:
-        raise RunError("the target folder of the run was replaced by another one")
+    if key != bare.key:  # the same inode on another device: a volume that is not recognised
+        raise RunError(_UNKNOWN_VOLUME if key[1] == bare.key[1] else _REPLACED)
     return Run(root, run_id, bare.rel, real, key, bare.private, effective)
 
 

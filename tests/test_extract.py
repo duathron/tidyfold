@@ -889,19 +889,22 @@ class _Child:
 
 
 @pytest.mark.parametrize(
-    "child,group,want",
+    "child,group,groups,pids",
     [
-        (_Child(4242), 4242, [4242]),
-        (_Child(4242), ProcessLookupError, [4242]),  # dead and not yet reaped
-        (_Child(4242), 17, []),  # not a group leader
-        (_Child(4242, 0), 4242, []),  # reaped: the number may belong to someone else
-        (_Child(1), 1, []),
-        (_Child(0), 0, []),
-        (_Child(os.getpgrp()), os.getpgrp(), []),
+        (_Child(4242), 4242, [4242], [4242]),
+        (_Child(4242), ProcessLookupError, [4242], [4242]),  # dead and not yet reaped
+        (_Child(4242), 17, [], [4242]),  # left its group
+        (_Child(4242), os.getpgrp(), [], [4242]),  # joined ours
+        (_Child(4242, 0), 4242, [], []),  # reaped: the number may belong to someone else
+        (_Child(4242, -9), 4242, [], []),
+        (_Child(1), 1, [], []),
+        (_Child(0), 0, [], []),
+        (_Child(os.getpgrp()), os.getpgrp(), [], [os.getpgrp()]),  # never our own group
     ],
 )
-def test_only_the_own_group_is_killed(monkeypatch, child, group, want):
-    killed = []
+def test_who_is_signalled(monkeypatch, child, group, groups, pids):
+    """Recorders only: no signal is sent."""
+    killed_groups, killed_pids = [], []
 
     def getpgid(pid):
         if group is ProcessLookupError:
@@ -909,9 +912,23 @@ def test_only_the_own_group_is_killed(monkeypatch, child, group, want):
         return group
 
     monkeypatch.setattr(os, "getpgid", getpgid)
-    monkeypatch.setattr(os, "killpg", lambda pgid, sig: killed.append(pgid))
+    monkeypatch.setattr(os, "killpg", lambda pgid, sig: killed_groups.append(pgid))
+    monkeypatch.setattr(os, "kill", lambda pid, sig: killed_pids.append(pid))
     extract._kill_group(child)
-    assert killed == want
+    assert (killed_groups, killed_pids) == (groups, pids)
+
+
+def test_a_tool_that_changes_its_group_is_killed(take, tool, tmp_path):
+    pidfile = tmp_path / "pid"
+    code = (
+        "import os, time; os.setpgid(0, os.getpgid(os.getppid())); "
+        f'open("{pidfile}", "w").write(f"{{os.getpid()}} {{os.getpgrp()}}"); time.sleep(20)'
+    )
+    tool(f"exec '{sys.executable}' -I -c '{code}'")
+    assert take("a.pdf", "x", timeout=3.0) is None
+    pid, group = map(int, pidfile.read_text().split())
+    assert group == os.getpgrp()  # it did leave its own group for ours
+    assert _gone(pid)  # it ends by itself only after 20 s
 
 
 def test_pdftotext_missing(take, monkeypatch):

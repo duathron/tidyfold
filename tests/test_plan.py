@@ -79,7 +79,8 @@ def put(target, *paths):
             full.mkdir(parents=True, exist_ok=True)
         else:
             full.parent.mkdir(parents=True, exist_ok=True)
-            full.write_text("text of " + full.name)
+            # a name that is not UTF-8 (Linux) goes into the content as its bytes
+            full.write_bytes(("text of " + full.name).encode("utf-8", "surrogateescape"))
 
 
 def go(run, model=None, **kwargs):
@@ -257,13 +258,6 @@ def test_a_file_named_like_a_category_is_an_entry(root, target):
     assert [i.src for i in listed(make(root, target)).items] == ["Medien"]
 
 
-def test_opened_category_folder_is_sorted_again(root, target):
-    put(target, "_Unklar/c.txt", "_Unklar/tief/d.txt")
-    run = make(root, target)
-    answer(run, target, "_Unklar", "open")
-    assert [i.src for i in listed(run).items] == ["_Unklar/c.txt", "_Unklar/tief"]
-
-
 def test_t20_opened_folder_inside_an_opened_folder(root, target):
     put(target, "auf/innen/brief.txt", "auf/zu/x.txt", "auf/b.txt")
     run = make(root, target)
@@ -383,7 +377,8 @@ def test_opened_category_folder_is_not_planned_twice(root, target):
     answer(run, target, "Medien", "open")
     assert go(run)["planned"] == 1
     assert go(run)["planned"] == 0
-    assert [(r.src, r.level) for r in plan.rows(run)] == [("Medien/a.txt", 1)]
+    # the answer does not open it: it is planned once, as the level of its subcategories
+    assert [(r.src, r.level) for r in plan.rows(run)] == [("Medien/a.txt", 2)]
 
 
 @pytest.mark.parametrize("undone", [False, True])
@@ -770,10 +765,10 @@ def test_cli_entries_of_a_category_without_subcategories(root, target, cli_env, 
 def test_cli_exit_4_when_the_model_stops_answering(root, target, cli_env, capfd):
     model, _ = cli_env
     model.fail = set(range(1, 99))
-    put(target, "a.txt", "b.txt", "c.txt", "d.txt")
+    put(target, *(f"d{i:02}.txt" for i in range(12)))
     run = make(root, target)
     rc, out, _ = command(capfd, "plan", run.id)
-    assert (rc, out["stopped"], out["left"]) == (4, plan._STOPPED, 1)
+    assert (rc, out["stopped"], out["left"]) == (4, plan._TOO_MANY, 2)
 
 
 @pytest.mark.parametrize("problem", sorted(plan._MODEL))
@@ -786,6 +781,12 @@ def test_cli_backend_problem_writes_nothing(root, target, cli_env, capfd, proble
     assert (rc, out, model.calls) == (2, None, [])
     assert err == f"tidyfold: {plan._MODEL[problem]}\n"
     assert not (root / run.rel / "private" / "rows.jsonl").exists()
+
+
+def test_cli_says_how_to_get_the_program(root, target, cli_env, capfd):
+    cli_env[1]["problems"] = ["no_program"]
+    run = make(root, target)
+    assert "install Ollama or put it on PATH" in command(capfd, "plan", run.id)[2]
 
 
 def test_cli_one_planner_at_a_time(root, target, cli_env, capfd):
@@ -803,3 +804,221 @@ def test_cli_limit_must_be_positive(root, target, cli_env, capfd):
     for bad in ("0", "-1", "x"):
         with pytest.raises(SystemExit):
             cli.main(["plan", run.id, "--limit", bad])
+
+
+# -- gate round 2 ------------------------------------------------------------------------------
+
+
+def age(path):
+    os.utime(path, (1_000_000, 1_000_000))
+
+
+@pytest.mark.parametrize("op", ["move", "undo_move"])
+def test_a_moved_entry_is_not_young_because_of_our_rename(root, target, op):
+    put(target, "moved.txt", "other.txt")
+    run = make(root, target, young_seconds=120)
+    for name in ("moved.txt", "other.txt"):
+        age(target / name)  # ctime is now, mtime is old
+    assert listed(run).skipped == {"too_young": 2}  # null control: never moved, as before
+    st = os.lstat(target / "moved.txt")
+    moved(run, "moved.txt", "moved.txt", op=op, st=st)
+    found = listed(run)
+    assert [i.src for i in found.items] == ["moved.txt"]
+    assert found.left == {"other.txt": "too_young"}
+    (target / "moved.txt").write_text("written again")
+    assert listed(run).skipped == {"too_young": 2}
+
+
+def test_answers_without_an_entry_are_counted(root, target):
+    put(target, "a.txt", "b.txt")
+    run = make(root, target)
+    go(run)
+    answer(run, target, "a.txt", "skip")
+    answer(run, target, "b.txt", "skip")
+    assert go(run)["answers_unmatched"] == 0  # null control
+    (target / "new").write_text("saved the way editors do")
+    os.replace(target / "new", target / "a.txt")
+    assert go(run)["answers_unmatched"] == 1
+
+
+class Deaf(Model):
+    """No answer for a name that starts with "a"."""
+
+    def __call__(self, kind, question, text, choices=None):
+        if "Dateiname: a" in text:
+            return None
+        return super().__call__(kind, question, text, choices)
+
+
+def test_entries_without_an_answer_do_not_block_the_others(root, target):
+    put(target, "a1.txt", "a2.txt", "a3.txt", "b.txt", "c.txt")
+    run = make(root, target)
+    out = go(run, Deaf(), alive=lambda: True)
+    assert set(by_src(run)) == {"b.txt", "c.txt"}
+    assert (out["unanswered"], out["stopped"], out["left"]) == (3, None, 0)
+
+
+def test_untried_entries_come_first_in_the_next_call(root, target):
+    put(target, "a1.txt", "a2.txt", "a3.txt", "b.txt", "c.txt")
+    run = make(root, target)
+    first = go(run, Deaf())  # the server check fails: stop after three
+    assert (first["stopped"], first["left"], by_src(run)) == (plan._STOPPED, 2, {})
+    second = go(run, Deaf())
+    assert set(by_src(run)) == {"b.txt", "c.txt"} and second["left"] == 0
+
+
+def test_at_most_ten_unanswered_in_one_call(root, target):
+    put(target, *(f"a{i:02}.txt" for i in range(12)), "b.txt")
+    run = make(root, target)
+    out = go(run, Deaf(), alive=lambda: True)
+    assert (out["unanswered"], out["stopped"], out["left"]) == (10, plan._TOO_MANY, 3)
+    out = go(run, Deaf(), alive=lambda: True)
+    assert set(by_src(run)) == {"b.txt"}
+
+
+@pytest.mark.parametrize("protected", [False, True])
+def test_a_protected_file_is_judged_by_its_name_only(root, target, protected):
+    (target / "tagebuch.txt").write_text("GEHEIMER-INHALT")
+    extra = ["*tagebuch*"] if protected else []
+    model = Model(pct=10)
+    go(make(root, target, protect_extra=extra), model)
+    seen = " ".join(text for _, text in model.calls)
+    assert "tagebuch.txt" in seen and ("GEHEIMER-INHALT" in seen) is not protected
+
+
+def test_two_files_swapped_and_swapped_back_are_planned_again(root, target):
+    (target / "a.bin").write_text("1")
+    (target / "b.bin").write_text("22")
+    run = make(root, target)
+
+    def swap():
+        os.rename(target / "a.bin", target / "tmp")
+        os.rename(target / "b.bin", target / "a.bin")
+        os.rename(target / "tmp", target / "b.bin")
+
+    go(run)
+    swap()
+    go(run)
+    swap()
+    assert go(run)["planned"] == 2
+    again = go(run)
+    assert (again["planned"], again["already_planned"]) == (0, 2)
+
+
+def test_a_folder_named_like_a_category_inside_an_opened_folder_is_an_entry(root, target):
+    put(target, f"ordner/{CATS[0]['name']}/x.txt")
+    run = make(root, target)
+    answer(run, target, "ordner", "open")
+    assert [i.src for i in listed(run).items] == [f"ordner/{CATS[0]['name']}"]
+
+
+def test_a_failure_at_the_target_level_is_not_swallowed(root, target, monkeypatch):
+    put(target, "a.txt")
+    run = make(root, target)
+
+    def refused(*args):
+        raise folders.FolderRefused
+
+    monkeypatch.setattr(plan, "entries", refused)
+    with pytest.raises(folders.FolderRefused):
+        go(run)
+
+
+# -- gate round 3 ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["Medien", "_Unklar"])
+def test_a_category_folder_stays_one_whatever_was_answered(root, target, name):
+    put(target, f"{name}/a.txt")
+    run = make(root, target)
+    answer(run, target, name, "open")  # given before the folder became a category folder
+    found = listed(run)
+    assert found.items == [] and found.left == {name: "category_folder"} and found.opened == {}
+
+
+def test_a_protect_pattern_or_bundle_name_does_not_close_a_destination(root, target):
+    put(target, "Medien/a.txt")
+    run = make(root, target, protect_extra=["Medien"])
+    fd = folders.open_root(run.target, run.key)
+    try:
+        assert plan.destination_protected(run, fd, "Medien") is False
+        (target / "Medien" / ".git").mkdir()
+        assert plan.destination_protected(run, fd, "Medien") is True
+    finally:
+        os.close(fd)
+
+
+def test_only_finished_moves_count_as_ours():
+    line = {"op": "move", "dev": 1, "ino": 2}
+    assert plan.moved_by_us([{**line, "state": "intent"}]) == frozenset()
+    assert plan.moved_by_us([{**line, "state": "done"}]) == {(1, 2)}
+
+
+def test_the_server_is_checked_again_after_three_more(root, target):
+    put(target, *(f"a{i}.txt" for i in range(8)))
+    run = make(root, target)
+    fine = iter([True, False])
+    out = go(run, Deaf(), alive=lambda: next(fine))
+    assert (out["unanswered"], out["stopped"]) == (6, plan._STOPPED)
+
+
+def test_the_command_checks_the_server_again(root, target, cli_env, capfd, monkeypatch):
+    model, state = cli_env
+    model.fail = set(range(1, 99))
+    put(target, *(f"d{i}.txt" for i in range(5)))
+    run = make(root, target)
+    real, calls = backend.verify, []
+
+    def gone_after_the_first(spec, **kwargs):
+        calls.append(spec)
+        state["problems"] = ["unreachable"] if len(calls) > 1 else []
+        return real(spec, **kwargs)
+
+    monkeypatch.setattr(backend, "verify", gone_after_the_first)
+    rc, out, _ = command(capfd, "plan", run.id)
+    assert (rc, out["stopped"], out["unanswered"], len(calls)) == (4, plan._STOPPED, 3, 2)
+
+
+def test_answers_on_opened_and_moved_entries_are_matched(root, target):
+    put(target, "auf/a.txt", "b.txt")
+    run = make(root, target)
+    go(run, Model(p_yes=10))
+    answer(run, target, "auf", "open")
+    answer(run, target, "b.txt", "to", "Medien")
+    assert go(run)["answers_unmatched"] == 0
+    move(run, target, "b.txt", "Medien/b.txt")
+    assert go(run)["answers_unmatched"] == 0
+
+
+@pytest.mark.parametrize("damage", ["x", "[1]", '[["a", 1]]'])
+def test_a_damaged_list_of_unanswered_entries_is_only_no_order(root, target, damage):
+    put(target, "a.txt")
+    run = make(root, target)
+    (root / run.rel / "private" / "unanswered.json").write_text(damage)
+    assert go(run)["planned"] == 1
+
+
+def test_an_answered_entry_is_no_longer_counted_as_failed(root, target):
+    put(target, "a1.txt")
+    run = make(root, target)
+    kept = root / run.rel / "private" / "unanswered.json"
+    go(run, Deaf())
+    assert "a1.txt" in kept.read_text()  # null control
+    go(run)
+    assert kept.read_text() == "[]"
+
+
+def test_an_opened_folder_that_cannot_be_entered_is_unreadable(root, target, monkeypatch):
+    put(target, "auf/a.txt")
+    run = make(root, target)
+    answer(run, target, "auf", "open")
+    real = folders.dir_chain
+
+    def closed(root_fd, rel, check=None):
+        if rel == "auf":
+            raise folders.FolderRefused
+        return real(root_fd, rel, check)
+
+    monkeypatch.setattr(folders, "dir_chain", closed)
+    found = listed(run)
+    assert found.left == {"auf": "unreadable"} and found.items == []

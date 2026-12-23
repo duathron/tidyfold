@@ -1918,7 +1918,33 @@ def steps(sample: str, wanted: str = "first") -> str:
     return STEPS + f"\nSAMPLE = {sample}\nWANTED = {wanted!r}\n"
 
 
+HASH_STEPS = """import tidyfold.cli as cli
+
+def register(sub):
+    p = sub.add("list", mutating=False, help="x", sample=lambda d: [["list"]], shows_names=False)
+    p.set_defaults(func=lambda args: cli.emit({"hash": "abc"}) or 0)
+    q = sub.add("plain", mutating=False, help="x", sample=lambda d: [["plain"]], shows_names=False)
+    q.set_defaults(func=lambda args: cli.emit({"other": 1}) or 0)
+    a = sub.add("alpha", mutating=False, help="x", sample=lambda d: SAMPLE, shows_names=False)
+    a.add_argument("value")
+    a.set_defaults(func=lambda args: 0 if args.value == WANTED else 7)
+"""
+
+
+def hash_steps(sample: str, wanted: str = "abc") -> str:
+    return HASH_STEPS + f"\nSAMPLE = {sample}\nWANTED = {wanted!r}\n"
+
+
 STEP_CASES = {
+    "hash-replaced": (hash_steps('[["list"], ["plain"], ["alpha", "{hash}"]]'), []),
+    "hash-other-value": (
+        hash_steps('[["list"], ["alpha", "{hash}"]]', "abd"),
+        ["sample-failed: alpha (plain) rc=7"],
+    ),
+    "no-hash-step": (
+        hash_steps('[["plain"], ["alpha", "{hash}"]]'),
+        ["sample-failed: alpha (plain) no hash"],
+    ),
     "token-replaced": (steps('[["start"], ["alpha", "{run}"]]'), []),
     "token-inside-an-argument": (steps('[["start"], ["alpha", "x-{run}"]]', "x-first"), []),
     "other-value": (

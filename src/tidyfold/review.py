@@ -2,19 +2,24 @@
 
 `effective_rows` is the only reader of rows for everyone after `plan`. Every destination, planned
 or answered, passes `destination` again, so a list that changed cannot leave a stale folder in a
-row. `check` adds what the folder says now: a vanished or changed entry is "stale", a name
-already taken is a collision. Neither is ever movable.
+row, and every row is joined with `plan.entries` of its level by exact name and identity. What
+is wrong is written into the row (`problem`), and `movable` is false for it, so no caller can
+overlook it. `check` adds the collisions.
 
-`review` writes `private/review.json` for the user to edit (only `to`) and keeps a copy of what
-it wrote, so `answer --from-file` stores exactly the fields the user changed.
+`review` writes `private/review.json` for the user to edit (only `to`) and a copy, both with one
+token. `answer --from-file` stores exactly the fields that differ from the copy and writes both
+again. A file that is not, value for value, what was written last is unread: nothing answers,
+approves or writes over it. `--from-file` takes it if the token fits, `--discard-edits` sets it
+aside.
 """
 
 import argparse
 import hashlib
 import json
 import os
+import secrets
 import stat
-import time
+from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path, PurePosixPath
@@ -29,7 +34,6 @@ from tidyfold import (
     names,
     paths,
     plan,
-    protect,
     strictjson,
     taxonomy,
     view,
@@ -41,6 +45,24 @@ _EXAMPLES = 5
 _FILE_LIMIT = 1 << 20
 _FILE = "review.json"
 _SENT = "review.sent.json"
+_BOM = b"\xef\xbb\xbf"
+_DST_PROTECTED = "destination_protected"
+_COLLISIONS = ("blocked", "exists", "same_target", "into_itself", "already_there", _DST_PROTECTED)
+_WAYS = "correct the file and run `answer RUN --from-file` again, or `review RUN --discard-edits`"
+_EDITED = (
+    "private/review.json has edits that were not read; run `answer RUN --from-file` to store "
+    "them, or `review RUN --discard-edits` to set the file aside"
+)
+_UNREADABLE = "private/review.json cannot be read; " + _WAYS
+_UNDO_ROW = (
+    "put back its `to` and run `answer RUN --from-file` again, or run "
+    "`review RUN --discard-edits` and then `plan RUN`"
+)
+_FOREIGN = (
+    "private/review.json is not the file written last (an older copy, or its counterpart is "
+    "missing or damaged); run `review RUN --discard-edits` to set it aside, then edit the new one"
+)
+_NO_FILE = "there is no review file; run `review RUN`"
 
 
 class ReviewError(view.UserError):
@@ -49,6 +71,45 @@ class ReviewError(view.UserError):
 
 class TooDeep(ReviewError):
     private_text: ClassVar[str] = "folders below max_depth are not sorted; this comes in Release 2"
+
+
+class UnreadEdits(ReviewError):
+    """The file of the user would be lost or passed over; each kind says what to do."""
+
+    def __init__(self) -> None:
+        super().__init__(type(self).private_text)
+
+
+class EditedFile(UnreadEdits):
+    private_text: ClassVar[str] = _EDITED
+
+
+class UnreadableFile(UnreadEdits):
+    private_text: ClassVar[str] = _UNREADABLE
+
+
+class ForeignFile(UnreadEdits):
+    private_text: ClassVar[str] = _FOREIGN
+
+
+class FileRefused(ReviewError):
+    """Something in the edited file cannot be taken."""
+
+    private_text: ClassVar[str] = "the edited review file is not valid; " + _WAYS
+
+    def __init__(self, what: str) -> None:
+        super().__init__(f"{what}; {_WAYS}")
+
+
+class RowOutdated(ReviewError):
+    """A changed row of the file is not current."""
+
+    private_text: ClassVar[str] = "a changed row of the edited review file is not current; " + (
+        _UNDO_ROW
+    )
+
+    def __init__(self, n: int, problem: str) -> None:
+        super().__init__(f"row {n} is not current ({problem}); {_UNDO_ROW}")
 
 
 Lists = tuple[Sequence[taxonomy.Category], Mapping[str, Sequence[taxonomy.Category]]]
@@ -104,92 +165,125 @@ def _merged(row: plan.Row, answer: runs.EntryAnswer | None, lists: Lists) -> pla
     return _asked(row, "invalid_destination")
 
 
-def _openable(run: runs.Run, root_fd: int, row: plan.Row) -> bool:
-    """The entry is a folder `plan` may look into, as it is now. Its age does not count."""
-    parent, _, name = row.src.rpartition("/")
+def folder_there(run: runs.Run) -> bool:
+    """The target folder of the run is there and is still the same object."""
+    try:
+        os.close(folders.open_root(run.target, run.key))
+    except (OSError, folders.FolderRefused):
+        return False
+    return True
+
+
+def _exists(root_fd: int, src: str) -> bool:
+    parent, _, name = src.rpartition("/")
     try:
         fd = folders.dir_chain(root_fd, parent)
         try:
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            verdict = protect.protection(
-                fd,
-                name,
-                st,
-                root_dev=os.fstat(root_fd).st_dev,
-                extra=run.effective.values["protect_extra"],
-                young_seconds=0,
-                now=time.time(),
-            )
+            os.stat(name, dir_fd=fd, follow_symlinks=False)
         finally:
             os.close(fd)
-    except (OSError, folders.FolderRefused):
+    except (FileNotFoundError, NotADirectoryError):
         return False
-    return stat.S_ISDIR(st.st_mode) and verdict.klass == protect.Klass.FREE
+    except (OSError, folders.FolderRefused):
+        return True
+    return True
 
 
-def _opened(run: runs.Run, rows: Sequence[plan.Row], answers: Mapping) -> set[int]:
-    """The numbers of the rows whose `open` answer holds, so that the row drops out.
+def _level(run: runs.Run, root_fd: int, folder: str) -> tuple[plan.Entries, dict[str, plan.Item]]:
+    """The population of one level; a level folder that may not be entered has none."""
+    try:
+        found = plan.entries(run, root_fd, folder)
+    except (OSError, folders.FolderRefused):
+        found = plan.Entries()
+    return found, {item.src: item for item in found.items}
 
-    A folder that is protected, a link or moved as a whole, also one that became so after the
-    answer, stays an entry and keeps its row.
-    """
+
+def _place(row: plan.Row, found: plan.Entries, item: plan.Item | None, root_fd: int) -> str | None:
+    """What the population says about the row: "", a problem, or None: the folder was entered,
+    so its row drops out. `item` is the entry listed under exactly the name of the row."""
+    if item is not None:
+        return "" if plan.same_identity(row, item.st) else "stale"
+    if row.src in found.opened:
+        return None if found.opened[row.src] == (row.dev, row.ino) else "stale"
+    if row.src in found.left:
+        return found.left[row.src]
+    if row.src.rpartition("/")[0] in found.walked or not _exists(root_fd, row.src):
+        return "gone"
+    return "folder_closed"
+
+
+def _judged(run: runs.Run, pairs: Sequence[tuple[plan.Row, plan.Row]]) -> list[plan.Row]:
+    """`pairs` of (planned, merged) rows, each joined with the population of its level."""
+    levels: dict[str, tuple[plan.Entries, dict[str, plan.Item]]] = {}
+    closed: dict[str, bool] = {}  # destination -> protected now
+    out = []
     root_fd = folders.open_root(run.target, run.key)
     try:
-        return {
-            row.n
-            for row in rows
-            if (found := answers.get((row.src, row.dev, row.ino))) is not None
-            and found.action == "open"
-            and not row.whole
-            and _openable(run, root_fd, row)
-        }
+        for row, merged in pairs:
+            if row.folder not in levels:
+                levels[row.folder] = _level(run, root_fd, row.folder)
+            found, items = levels[row.folder]
+            item = items.get(row.src)
+            problem = _place(row, found, item, root_fd)
+            if problem is None:
+                continue
+            if item is not None:  # whether it moves as one piece is said by the entry
+                whole = item.whole or (row.kind == "dir" and merged.dst is not None)
+                merged = replace(merged, whole=whole)
+            if not problem and movable(merged):
+                if merged.dst not in closed:
+                    closed[merged.dst] = plan.destination_protected(run, root_fd, merged.dst)
+                problem = _DST_PROTECTED if closed[merged.dst] else ""
+            out.append(replace(merged, problem=problem))
     finally:
         os.close(root_fd)
+    return out
 
 
 def effective_rows(run: runs.Run, include_done: bool = False) -> list[plan.Row]:
-    """Planned rows with the last answer of each entry applied; opened folders drop out.
+    """Planned rows with the last answer of each entry applied, judged by `plan.entries`.
 
-    Without `include_done` no moved rows (an undone one is offered again), and of two rows for
-    one path only the newer one: the other entry is not there any more.
+    A row that is not an entry of its level as it was planned carries a `problem` and is not
+    movable: "gone" (no such name), "stale" (another or a changed object), "folder_closed" (its
+    folder is not entered any more), "destination_protected" (a folder on the way to `dst` is
+    protected now) or the reason `plan` leaves the entry out. A folder that is
+    entered drops out. Without `include_done` moved rows are left out, and of two rows for one
+    path only the newer one counts.
+
+    With `include_done` (for reports only) moved rows are returned unjudged, and if the target
+    folder is gone or replaced all rows are, without a problem; `folder_there` says so.
     """
     answers = runs.entry_answers(run)
     lists = _lists(run)
+    journal = run.read_journal()
     rows = plan.rows(run)
+    moved = {row.n for row in rows if plan.state(row, journal) == "moved"}
     if not include_done:
-        journal = run.read_journal()
         newest = {row.src: row.n for row in rows}  # `plan.rows` is ordered by n
-        rows = [r for r in rows if r.n == newest[r.src] and plan.state(r, journal) != "moved"]
-    opened = _opened(run, rows, answers)
-    return [
-        _merged(row, answers.get((row.src, row.dev, row.ino)), lists)
-        for row in rows
-        if row.n not in opened
-    ]
+        rows = [r for r in rows if r.n == newest[r.src] and r.n not in moved]
+    merged = [_merged(row, answers.get((row.src, row.dev, row.ino)), lists) for row in rows]
+    pairs = [(row, new) for row, new in zip(rows, merged, strict=True) if row.n not in moved]
+    if not pairs or (include_done and not folder_there(run)):
+        return merged
+    judged = _judged(run, pairs)
+    done = [new for new in merged if new.n in moved]
+    return sorted([*judged, *done], key=lambda row: row.n)
+
+
+def _outdated(row: plan.Row) -> bool:
+    """The row does not stand for its entry, so no answer can be taken for it. A protected
+    destination is not that: another answer is the way out."""
+    return row.problem not in ("", _DST_PROTECTED)
 
 
 def movable(row: plan.Row) -> bool:
-    return row.dst is not None and row.how not in ("ask", _SKIP)
+    return row.dst is not None and row.how not in ("ask", _SKIP) and not row.problem
 
 
 def list_hash(run: runs.Run, rows: Sequence[plan.Row]) -> str:
     """One hash over the digests of `rows`, whatever their order."""
     text = "\n".join(sorted(approve.digest(run, row) for row in rows))
     return hashlib.sha256(text.encode("ascii")).hexdigest()
-
-
-def _current(root_fd: int, row: plan.Row) -> bool:
-    """The entry is still the one the row was planned for."""
-    parent, _, name = row.src.rpartition("/")
-    try:
-        fd = folders.dir_chain(root_fd, parent)
-        try:
-            st = os.stat(name, dir_fd=fd, follow_symlinks=False)
-        finally:
-            os.close(fd)
-    except (OSError, folders.FolderRefused):
-        return False
-    return plan.same_identity(row, st)
 
 
 def _listing(root_fd: int, rel: str) -> list[str] | None:
@@ -206,33 +300,35 @@ def _listing(root_fd: int, rel: str) -> list[str] | None:
         return None
 
 
-def check(run: runs.Run) -> list[tuple[plan.Row, str]]:
-    """Each effective row with its problem: "", "stale", "blocked" or a collision."""
+def check(run: runs.Run) -> list[plan.Row]:
+    """The effective rows; a movable one whose name is taken gets that as its problem."""
     rows = effective_rows(run)
+    going: dict[str, list[int]] = {}
+    for i, row in enumerate(rows):
+        if movable(row):
+            going.setdefault(names.key(row.dst), []).append(i)
+    if not going:
+        return rows
     root_fd = folders.open_root(run.target, run.key)
     try:
-        problems = ["" if _current(root_fd, row) else "stale" for row in rows]
-        going: dict[str, list[int]] = {}
-        for i, row in enumerate(rows):
-            if movable(row) and not problems[i]:
-                going.setdefault(names.key(row.dst), []).append(i)
         for group in going.values():
             listed = _listing(root_fd, rows[group[0]].dst)
             keys = [names.key(rows[i].src.rpartition("/")[2]) for i in group]
             for at, i in enumerate(group):
                 if listed is None:
-                    problems[i] = "blocked"
+                    rows[i] = replace(rows[i], problem="blocked")
                     continue
                 found = collision.resolve(rows[i], listed, set(keys[:at] + keys[at + 1 :]))
-                problems[i] = "" if found == "ok" else found
+                if found != "ok":
+                    rows[i] = replace(rows[i], problem=found)
     finally:
         os.close(root_fd)
-    return list(zip(rows, problems, strict=True))
+    return rows
 
 
-def ready_rows(checked: Sequence[tuple[plan.Row, str]]) -> list[plan.Row]:
-    """What may be approved: movable and without a problem."""
-    return [row for row, problem in checked if movable(row) and not problem]
+def ready_rows(checked: Sequence[plan.Row]) -> list[plan.Row]:
+    """What may be approved."""
+    return [row for row in checked if movable(row)]
 
 
 # -- the review file -------------------------------------------------------------------------
@@ -246,7 +342,7 @@ def _to(row: plan.Row) -> str | None:
     return _SKIP if row.how == _SKIP else row.dst
 
 
-def _file_row(row: plan.Row, problem: str) -> dict:
+def _file_row(row: plan.Row) -> dict:
     return {
         "n": row.n,
         "src": row.src,
@@ -259,7 +355,7 @@ def _file_row(row: plan.Row, problem: str) -> dict:
         "sure": row.sure,
         "whole": row.whole,
         "reason": row.reason,
-        "problem": problem,
+        "problem": row.problem,
     }
 
 
@@ -271,25 +367,84 @@ def _json_bytes(obj: object) -> bytes:
     ).encode("utf-8")
 
 
-def _write_files(run: runs.Run, checked: Sequence[tuple[plan.Row, str]]) -> None:
-    rows = [_file_row(row, problem) for row, problem in checked]
+def _write_files(run: runs.Run, checked: Sequence[plan.Row]) -> None:
+    content = {"token": secrets.token_hex(16), "rows": [_file_row(row) for row in checked]}
+    data = _json_bytes(content)
     try:
-        datafs.atomic_write(run.root, _private(run, _SENT), _json_bytes(rows))
-        datafs.atomic_write(run.root, _private(run, _FILE), _json_bytes(rows))
+        datafs.atomic_write(run.root, _private(run, _SENT), data)
+        datafs.atomic_write(run.root, _private(run, _FILE), data)
     except (OSError, ValueError) as e:
         raise ReviewError("cannot write the review file") from e
 
 
-def _summary(run: runs.Run, checked: Sequence[tuple[plan.Row, str]], shown: view.View) -> dict:
+def _read_review(run: runs.Run, name: str) -> dict | None:
+    """One of the two files; None if it is missing, ValueError if it is not of the shape."""
+    got = datafs.read(run.root, _private(run, name))
+    if got is None:
+        return None
+    obj = strictjson.loads(got[0].removeprefix(_BOM))  # editors add it; CRLF is JSON blank space
+    if (
+        not isinstance(obj, dict)
+        or obj.keys() != {"token", "rows"}
+        or type(obj["token"]) is not str
+        or not isinstance(obj["rows"], list)
+    ):
+        raise ValueError("not a review file")
+    return obj
+
+
+def _same(a: object, b: object) -> bool:
+    """Equal as JSON: `1`, `1.0` and `true` are three different values."""
+    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
+
+
+def _unread(run: runs.Run) -> type[UnreadEdits] | None:
+    """Why `review.json` must not be passed over, or None. Only a missing file is no edit."""
+    broken = False
+    try:
+        edited = _read_review(run, _FILE)
+    except (OSError, ValueError):
+        edited, broken = None, True
+    if edited is None and not broken:
+        return None
+    try:
+        sent = _read_review(run, _SENT)
+    except (OSError, ValueError):
+        sent = None
+    if sent is None:
+        return ForeignFile
+    if broken:
+        return UnreadableFile
+    if edited["token"] != sent["token"]:
+        return ForeignFile
+    return None if _same(edited, sent) else EditedFile
+
+
+def refuse_unread_edits(run: runs.Run) -> None:
+    found = _unread(run)
+    if found is not None:
+        raise found
+
+
+def _summary(run: runs.Run, checked: Sequence[plan.Row], shown: view.View) -> dict:
     destinations: dict[str, dict] = {}
     attention = []
-    totals = dict.fromkeys(("rows", "unsure", "asking", "suspicious", "colliding", "stale"), 0)
+    closed: Counter = Counter()
+    kinds = ("rows", "unsure", "asking", "suspicious", "colliding", "stale", "gone")
+    totals = dict.fromkeys((*kinds, "folder_closed", "left_out", "skipped"), 0)
     totals["rows"] = len(checked)
-    totals["skipped"] = sum(row.how == _SKIP for row, _ in checked)
-    for row, problem in sorted(checked, key=lambda c: c[0].n):
+    for row in sorted(checked, key=lambda r: r.n):
+        if row.problem == "gone":  # nothing to decide any more, only counted
+            totals["gone"] += 1
+            continue
+        if row.problem == "folder_closed":  # one line for the folder, not one for each entry
+            totals["folder_closed"] += 1
+            closed[row.src.rpartition("/")[0]] += 1
+            continue
         name = shown.for_claude(row.src)
         skipped = row.how == _SKIP
-        if row.dst is not None and not skipped:
+        colliding = row.problem in _COLLISIONS
+        if row.dst is not None and not skipped and (colliding or not row.problem):
             box = destinations.setdefault(
                 row.dst, {"to": row.dst, "count": 0, "sure": 0, "examples": []}
             )
@@ -301,16 +456,18 @@ def _summary(run: runs.Run, checked: Sequence[tuple[plan.Row, str]], shown: view
             "asking": not skipped and (row.how == "ask" or row.dst is None),
             "unsure": not skipped and not row.sure,
             "suspicious": not skipped and row.reason == "suspicious",
-            "stale": problem == "stale",
-            "colliding": problem not in ("", "stale"),
+            "stale": row.problem == "stale",
+            "colliding": colliding,
+            "left_out": bool(row.problem) and not colliding and row.problem != "stale",
         }
+        totals["skipped"] += skipped
         for key, hit in flags.items():
             totals[key] += hit
         if any(flags.values()):
             item = {"n": row.n, "name": name, "to": row.dst, "pct": row.pct, "reason": row.reason}
-            if problem:
-                item["problem"] = problem
-            if problem == "stale":
+            if row.problem:
+                item["problem"] = row.problem
+            if row.problem == "stale":
                 item["hint"] = "run plan again"
             attention.append(item)
     ready = ready_rows(checked)
@@ -319,6 +476,7 @@ def _summary(run: runs.Run, checked: Sequence[tuple[plan.Row, str]], shown: view
         "totals": totals,
         "destinations": [destinations[d] for d in sorted(destinations)],
         "attention": attention,
+        "closed": [{"folder": shown.for_claude(f), "rows": n} for f, n in sorted(closed.items())],
         "ready": len(ready),
         "hash": list_hash(run, ready),
         "file": str(run.root / _private(run, _FILE)),  # to open and edit
@@ -338,9 +496,22 @@ def _load(args: argparse.Namespace) -> runs.Run:
 def _review(args: argparse.Namespace) -> int:
     run = _load(args)
     with plan.hold(run):
+        aside = None
+        if args.discard_edits and _unread(run) is not None:
+            try:
+                aside = datafs.move_aside(run.root, _private(run, _FILE), "discarded")
+            except (OSError, ValueError) as e:
+                raise ReviewError(
+                    "cannot move private/review.json aside; rename it yourself"
+                ) from e
+        refuse_unread_edits(run)
         checked = check(run)
+        refuse_unread_edits(run)  # saved while the folder was looked at
         _write_files(run, checked)
-        cli.emit(_summary(run, checked, args.view))
+        done = _summary(run, checked, args.view)
+        if aside is not None:
+            done["set_aside"] = str(aside)
+        cli.emit(done)
     return 0
 
 
@@ -351,6 +522,11 @@ def _row(run: runs.Run, n: int) -> plan.Row:
     found = next((r for r in effective_rows(run) if r.n == n), None)
     if found is None:
         raise ReviewError("there is no open row with this number")
+    if _outdated(found):
+        raise ReviewError(
+            f"row {n} is not current ({found.problem}); run `plan RUN`, then `review RUN`; a row "
+            "that stays like this cannot be answered and is not moved"
+        )
     return found
 
 
@@ -362,12 +538,7 @@ def _may_open(run: runs.Run, row: plan.Row) -> None:
     finally:
         os.close(root_fd)
     item = next((i for i in items if i.src == row.src), None)
-    if (
-        item is None
-        or item.kind != "dir"
-        or not plan.same_identity(row, item.st)
-        or item.whole  # protected units and links too
-    ):
+    if item is None or item.whole:  # protected units, links and folders moved as one piece
         raise ReviewError(
             "this folder cannot be opened: it is protected, a link, in the cloud, "
             "moved as a whole or changed since planning"
@@ -427,52 +598,64 @@ def _answer_folder(run: runs.Run, args: argparse.Namespace) -> dict:
     return {"folder": folder, "subcategories": [c.name for c in cats]}
 
 
-def _same(a: object, b: object) -> bool:
-    """Equal as JSON: `1`, `1.0` and `true` are three different values."""
-    return json.dumps(a, sort_keys=True) == json.dumps(b, sort_keys=True)
-
-
 def _from_file(run: runs.Run) -> dict:
-    """Every changed `to` of `private/review.json`; all are checked before the first is stored."""
+    """Every `to` of `review.json` that differs from the copy; all are checked, then stored."""
     try:
-        edited_data = datafs.read(run.root, _private(run, _FILE))
-        sent_data = datafs.read(run.root, _private(run, _SENT))
-        if edited_data is None or sent_data is None:
-            raise ReviewError("there is no review file; run review first")
-        edited = strictjson.loads(edited_data[0])
-        written = strictjson.loads(sent_data[0])
-    except ReviewError:
-        raise
+        edited = _read_review(run, _FILE)
     except (OSError, ValueError) as e:
-        raise ReviewError("cannot read the review file") from e
-    if not isinstance(edited, list) or len(edited) != len(written):
-        raise ReviewError("rows were added or removed; only the field `to` may be changed")
+        raise (_unread(run) or UnreadableFile) from e
+    if edited is None:
+        raise ReviewError(_NO_FILE)
+    try:
+        sent = _read_review(run, _SENT)
+    except (OSError, ValueError) as e:
+        raise ForeignFile from e
+    if sent is None or edited["token"] != sent["token"]:
+        raise ForeignFile
+    if len(edited["rows"]) != len(sent["rows"]):
+        raise FileRefused("rows were added or removed; only the field `to` may be changed")
     rows = {row.n: row for row in effective_rows(run)}
     lists = _lists(run)
     answers = []
-    for new, old in zip(edited, written, strict=True):
-        where = f"row {old['n']}: "
-        if (
-            not isinstance(new, dict)
-            or new.keys() != old.keys()
-            or not _same({**new, "to": None}, {**old, "to": None})
-        ):
-            raise ReviewError(f"{where}only the field `to` may be changed")
-        to = new["to"]
-        if _same(to, old["to"]):
-            continue
-        row = rows.get(old["n"])
-        if row is None:  # a number is never used twice, so the row of `n` is the one reviewed
-            raise ReviewError(f"{where}the plan changed; run review again")
-        if to == _SKIP:
-            answers.append((row, _SKIP, None))
-            continue
-        dst = destination(row.folder, to, lists) if isinstance(to, str) else None
-        if dst is None:
-            raise _invalid(row.folder, lists, where)
-        answers.append((row, "to", dst))
+    try:
+        for new, old in zip(edited["rows"], sent["rows"], strict=True):
+            n = old["n"]
+            if (
+                not isinstance(new, dict)
+                or new.keys() != old.keys()
+                or not _same({**new, "to": None}, {**old, "to": None})
+            ):
+                raise FileRefused(f"row {n}: only the field `to` may be changed")
+            to = new["to"]
+            if _same(to, old["to"]):
+                continue
+            row = rows.get(n)
+            if row is None:  # a number is never used twice, so the row of `n` is the one reviewed
+                raise RowOutdated(int(n), "the plan changed")
+            if _same(to, _to(row)):
+                continue
+            if _outdated(row):
+                raise RowOutdated(row.n, row.problem)
+            if to == _SKIP:
+                answers.append((row, _SKIP, None))
+                continue
+            dst = destination(row.folder, to, lists) if isinstance(to, str) else None
+            if dst is None:
+                raise FileRefused(str(_invalid(row.folder, lists, f"row {row.n}: ")))
+            answers.append((row, "to", dst))
+    except ReviewError:
+        raise
+    except (KeyError, TypeError, ValueError) as e:  # the copy is not what `review` wrote
+        raise ForeignFile from e
     for row, action, dst in answers:
         runs.record_entry(run, row.src, row.dev, row.ino, action, dst)
+    checked = check(run)
+    try:
+        unchanged = _same(_read_review(run, _FILE), edited)
+    except (OSError, ValueError):
+        unchanged = False
+    if unchanged:  # else it was saved again meanwhile and stays unread
+        _write_files(run, checked)
     return {"answered": len(answers)}
 
 
@@ -499,6 +682,8 @@ def _answer(args: argparse.Namespace) -> int:
     _shape(args)
     run = _load(args)
     with plan.hold(run):
+        if not args.from_file:
+            refuse_unread_edits(run)
         if args.row is not None:
             done = _answer_row(run, args)
         elif args.folder is not None:
@@ -527,6 +712,7 @@ def register(reg) -> None:
         shows_names=True,
     )
     p.add_argument("run")
+    p.add_argument("--discard-edits", action="store_true", help="move an edited review file aside")
     p.set_defaults(func=_review)
 
     p = reg.add(

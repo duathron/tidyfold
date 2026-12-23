@@ -33,7 +33,13 @@ DIGEST_FIELDS = ("src", "kind", "dev", "ino", "size", "mtime_ns", "dst", "how", 
 
 _OSASCRIPT = "/usr/bin/osascript"
 _GIVE_UP = 300
-_LINES = 15
+_LINES = 15  # destinations one per line; more of them share lines
+_WIDTH = 40  # characters of one line of the dialog, taken low
+_MAX_ROWS = 30  # lines the dialog may need, so that its buttons stay on a laptop screen
+_TOO_LONG = (
+    "too many folders to show in one dialog; approve in smaller parts by skipping rows "
+    "(answer RUN --row N --skip) and approving again"
+)
 _SCRIPT = f"""on run argv
 set reply to display dialog (item 1 of argv) with title "tidyfold" buttons {{"Cancel", "Approve"}} default button "Cancel" cancel button "Cancel" with icon caution giving up after {_GIVE_UP}
 if gave up of reply then return "timeout"
@@ -122,20 +128,37 @@ def _shown(name: str) -> str:
     return "".join(c if names.safe_text(c) else "?" for c in name)
 
 
+def _destinations(going: Sequence[tuple[str, int]]) -> list[str]:
+    """Every destination with its count; none is left out."""
+    if len(going) <= _LINES:
+        return [f"{count}  to  {_shown(dst)}" for dst, count in going]
+    lines = [""]
+    for dst, count in going:
+        part = f"{_shown(dst)} ({count})"
+        if lines[-1] and len(lines[-1]) + len(part) + 2 > _WIDTH:
+            lines.append(part)
+        else:
+            lines[-1] = f"{lines[-1]}, {part}" if lines[-1] else part
+    return lines
+
+
 def message(run: runs.Bare, rows: Sequence[plan.Row], listed: str) -> str:
-    """What the dialog shows: numbers, category folders and hash prefixes."""
+    """What the dialog shows: numbers, category folders and hash prefixes.
+
+    Raises `ApproveError` if it would be too long for a screen; nothing is ever shortened.
+    """
     folders = sum(row.kind == "dir" for row in rows)
     going = sorted(Counter(row.dst for row in rows).items())
     lines = [f"Move {len(rows) - folders} files and {folders} folders?", ""]
-    lines += [f"{count}  to  {_shown(dst)}" for dst, count in going[:_LINES]]
-    if len(going) > _LINES:
-        lines.append(f"and {len(going) - _LINES} more")
+    lines += _destinations(going)
     target = hashlib.sha256(f"{run.key[0]}:{run.key[1]}".encode("ascii")).hexdigest()
     lines += [
         "",
         f"Unsure entries: {sum(not row.sure for row in rows)}",
         f"List {listed[:12]}, folder {target[:12]}",
     ]
+    if sum(1 + max(len(line) - 1, 0) // _WIDTH for line in lines) > _MAX_ROWS:
+        raise ApproveError(_TOO_LONG)
     return "\n".join(lines)
 
 
@@ -150,6 +173,8 @@ def _refuse(reason: str) -> int:
 
 
 def _approve_held(run: runs.Run, given: str | None) -> int:
+    clear(run.root, run)  # whatever happens now, an earlier yes does not hold any more
+    review.refuse_unread_edits(run)
     mac = sys.platform == "darwin"
     if mac and given is not None:
         raise ApproveError("--hash is not accepted on macOS; approve in the dialog")
@@ -159,6 +184,7 @@ def _approve_held(run: runs.Run, given: str | None) -> int:
     if mac:
         if dialog(message(run, rows, listed)) is not True:
             return _refuse("not confirmed in the dialog")
+        review.refuse_unread_edits(run)  # saved while the dialog was open
         rows, now = _current(run)
         if now != listed:
             return _refuse("the list changed while the dialog was open; run review again")
@@ -182,15 +208,14 @@ def _approve(args: argparse.Namespace) -> int:
 
 
 def _sample(folder: Path) -> list[list[str]]:
-    if sys.platform != "darwin":
-        # the hash is only known from the output of `review`, which a sample cannot pass on
-        return [["approve", "--help"]]
-    return [
+    steps = [
         ["categories", "--init", "de"],
         ["start", str(folder), "--set", "young_seconds=0"],
         ["plan", "{run}"],
-        ["approve", "{run}"],
     ]
+    if sys.platform == "darwin":
+        return [*steps, ["approve", "{run}"]]
+    return [*steps, ["review", "{run}"], ["approve", "{run}", "--hash", "{hash}"]]
 
 
 def register(reg) -> None:
