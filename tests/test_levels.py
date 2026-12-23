@@ -84,7 +84,8 @@ def test_entries_that_tidyfold_just_moved_count(root, target, capfd):
     for path in sorted((target / "Medien").iterdir()):
         st = os.lstat(path)
         line = {"op": "move", "state": "done", "src": path.name, "dst": f"Medien/{path.name}"}
-        book.append(line | {"dev": st.st_dev, "ino": st.st_ino, "whole": False})
+        ids = {"dev": st.st_dev, "ino": st.st_ino, "ctime_ns": st.st_ctime_ns}
+        book.append(line | ids | {"whole": False})
     assert full(levels(capfd, run)) == {"Medien": 3}
 
 

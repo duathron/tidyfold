@@ -65,7 +65,7 @@ If `partly_undone` stays after another `undo`, the `reasons` of its output say w
 (see [reasons.md](reasons.md)) do not go away by repeating.
 
 - `target`: `ok`, or what is wrong with the folder of the run. `settings` `unusable`: the
-  settings file is broken; `tidyfold doctor` says more.
+  settings file or the category list is broken or missing; `tidyfold doctor` says more.
 - `still_there`, `open` (planned, not moved), `moved` (each entry once, however deep it went), `moved_missing`,
   `moved_back`, `unfinished`, `unsure`, `asking`, `skipped_by_user`, `suspicious`, `collisions`
   (destination taken, blocked or protected), `stale` (changed), `gone`, `folder_closed`,

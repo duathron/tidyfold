@@ -49,6 +49,7 @@ from tidyfold import (
     review,
     scan,
     strictjson,
+    taxonomy,
     view,
 )
 from tidyfold import run as runs
@@ -112,6 +113,15 @@ def _load(root, run_id: str) -> tuple[runs.Bare, runs.Run | None, str]:
     if run is not None and target == "ok":
         target = "refused"  # the settings are sound, so it was the folder
     return bare, run, target
+
+
+def _list_loads(run: runs.Run) -> bool:
+    """The category list is a setting too: without it the folder cannot be looked through."""
+    try:
+        taxonomy.load(run.root, run.effective)
+    except taxonomy.TaxonomyError:
+        return False
+    return True
 
 
 def _stale_or_damaged(run: runs.Run) -> str:
@@ -340,7 +350,8 @@ def _collect(bare: runs.Bare, run: runs.Run | None, target: str) -> tuple[dict, 
     sources = {r.src for r in rows}
     answers = runs.entry_answers(run) if rows else {}
     folder, problems, waiting = None, None, None
-    if target == "ok" and run is not None:
+    usable = run is not None and _list_loads(run)
+    if target == "ok" and usable:
         try:
             folder = _on_disk(run, chains, back)
         except (view.UserError, OSError):
@@ -409,7 +420,7 @@ def _collect(bare: runs.Bare, run: runs.Run | None, target: str) -> tuple[dict, 
         "state": _state(_planned(bare), unfinished, done, standing),
         "waiting": waiting,
         "target": target,
-        "settings": "ok" if run is not None else "unusable",
+        "settings": "ok" if usable else "unusable",
         "plan": {
             "status": status,
             "earlier_set_aside": any((bare.root / bare.rel / "private").glob("rows.jsonl.stale.*")),
@@ -485,7 +496,8 @@ def _one_of_the_list(root, run_id: str, shown: view.View) -> dict:
 
 def _list(root, args: argparse.Namespace) -> int:
     # an id begins with its time: newest first
-    found = sorted((p.parent.name for p in (root / "runs").glob("*/run.json")), reverse=True)
+    names_found = (p.parent.name for p in (root / "runs").glob("*/run.json"))
+    found = sorted(filter(runs.is_id, names_found), reverse=True)
     wanted = found if args.all else found[:_RUNS]
     listed = [_one_of_the_list(root, i, args.view) for i in wanted]
     cli.emit({"runs": listed, "total": len(found), "not_shown": len(found) - len(wanted)})

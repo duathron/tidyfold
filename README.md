@@ -136,6 +136,7 @@ category list names.
 ```
 
 `report RUN` says what was done; `still_there` says what is left to sort, taken from the folder.
+Entries tidyfold leaves alone, for example very new files, are not in it but in `skipped`.
 Nothing is left only if its count is 0 and the state is neither `interrupted` nor `partly_undone`.
 `./bin/tidyfold report` without `RUN` lists the newest 50 runs, to find an earlier one; with
 `--all` it lists every run.

@@ -9,6 +9,9 @@ In `left`, `now` is where the entry is; `null` means not known, so look at the o
 destination. With `outside_target` true, `now` is a place outside the sorted folder. `mode` (with
 `folder_mode_differs`) is the permission the folder must get, for example `0700`.
 
+Where a cell below says to change something by hand (permissions, a folder's `mode`, unlock, rename,
+move, remove), the user does it. Claude explains the step and does not run `chmod`, `mv` or `rm`.
+
 ## Not moved or not moved back
 
 | Code | What happened | What the user can do |

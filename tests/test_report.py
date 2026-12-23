@@ -877,10 +877,11 @@ def test_another_object_at_the_old_place_is_not_the_entry_taken_back():
 
 def test_an_id_that_is_none_is_listed_as_unreadable(root, target, capfd):
     make(root, target)
-    (root / "runs" / "handmade").mkdir()
-    (root / "runs" / "handmade" / "run.json").write_text("{}")
+    broken = "20200101-000000-0000"  # an id of the right form
+    (root / "runs" / broken).mkdir()
+    (root / "runs" / broken / "run.json").write_text("{}")
     states = {r["run"]: r["state"] for r in call(capfd, "report")["runs"]}
-    assert states.pop("handmade") == "unreadable" and list(states.values()) == ["new"]
+    assert states.pop(broken) == "unreadable" and list(states.values()) == ["new"]
 
 
 def test_the_folder_of_a_listed_run_is_escaped(root, tmp_path, capfd):
@@ -971,7 +972,43 @@ def test_a_broken_settings_file_is_not_a_refused_folder(root, target, capfd):
     assert report(capfd, run)["target"] == "gone"
 
 
+@pytest.mark.parametrize("planned", [False, True])
+def test_a_broken_category_list_is_unusable_settings(root, target, capfd, planned):
+    run = make(root, target)
+    if planned:
+        call(capfd, "plan", run.id)
+    (root / "data" / "categories.json").write_text("[")
+    out = report(capfd, run)
+    assert (out["target"], out["settings"], out["still_there"]) == ("ok", "unusable", None)
+    target.rename(Path(f"{target}-away"))
+    out = report(capfd, run)
+    assert (out["target"], out["settings"]) == ("gone", "unusable")
+
+
+def test_a_folder_that_cannot_be_walked(root, target, capfd, monkeypatch):
+    run = make(root, target)
+
+    def fail(*args):
+        raise OSError("walk")
+
+    monkeypatch.setattr(plan, "entries", fail)
+    out = report(capfd, run)
+    assert (out["target"], out["settings"], out["still_there"]) == ("unreadable", "ok", None)
+
+
 # -- the list of runs ------------------------------------------------------------------------
+
+
+def test_a_planted_name_under_runs_is_not_listed(root, target, capfd):
+    run = make(root, target)
+    for name in ("zz\u202ezqevil", run.id + "x"):
+        (root / "runs" / name).mkdir()
+        (root / "runs" / name / "run.json").write_text("{}")
+    assert cli.main(["report"]) == 0
+    raw = capfd.readouterr().out
+    assert "zqevil" not in raw and "\u202e" not in raw
+    out = json.loads(raw)
+    assert ([r["run"] for r in out["runs"]], out["total"], out["not_shown"]) == ([run.id], 1, 0)
 
 
 def test_the_runs_are_listed_newest_first(root, target, capfd, tmp_path):
