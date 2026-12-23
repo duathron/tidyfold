@@ -1404,15 +1404,6 @@ def test_a_removed_name_of_a_hard_link_never_becomes_ready(world):
     assert world.review()["totals"]["gone"] == 0  # the object is there, under its other name
 
 
-def test_a_mark_without_review_file_is_discarded(world, monkeypatch):
-    reviewed(world)
-    file_to(world, "a.txt", "skip")
-    stopped_at_the_first_answer(world, monkeypatch)
-    world.private().rename(world.tmp / "away")
-    world.cli("review", world.run.id, "--discard-edits")
-    assert world.answer("--from-file")["answered"] == 0
-
-
 @pytest.mark.parametrize("private", [False, True], ids=["plain", "private"])
 @pytest.mark.parametrize("change", ["stale", "replanned"])
 def test_an_outdated_row_of_a_stopped_from_file_names_only_discarding(
@@ -1452,3 +1443,27 @@ def test_an_old_row_of_a_changed_entry_is_not_gone(world):
     (world.target / "b.txt").write_text("changed since", encoding="utf-8")
     got = [(r.src, r.problem) for r in review.effective_rows(world.run)]
     assert got == [("b.txt", "stale")]
+
+
+def test_discard_edits_without_a_review_file_leads_out_of_a_stopped_from_file(world, monkeypatch):
+    """The copy carries the mark and there is nothing to set aside."""
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    real = review.check
+
+    def stop(run_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(review, "check", stop)
+    world.answer("--from-file", rc=130)  # "skip" is stored
+    monkeypatch.setattr(review, "check", real)
+    world.private().rename(world.tmp / "away")
+    before = stored(world)
+    names = sorted(p.name for p in world.private().parent.iterdir())
+    got = world.cli("review", world.run.id, "--discard-edits")
+    assert "set_aside" not in got
+    assert stored(world) == before != {}
+    assert sorted(p.name for p in world.private().parent.iterdir()) == sorted(
+        [*names, "review.json"]
+    )
+    assert world.answer("--from-file")["answered"] == 0  # a fresh file that is read again
