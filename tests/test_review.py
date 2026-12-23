@@ -1105,3 +1105,104 @@ def test_a_value_equal_to_the_current_state_stores_nothing(world):
     rows[0]["to"] = "Medien"
     save(world, rows)
     assert world.answer("--from-file")["answered"] == 0
+
+
+# -- gate round 4 ------------------------------------------------------------------------------
+
+
+def file_to(world, src, to):
+    """The user sets `to` of one row in the file."""
+    rows = json.loads(world.private().read_text())["rows"]
+    next(r for r in rows if r["src"] == src)["to"] = to
+    save(world, rows)
+
+
+def meanwhile(world, monkeypatch, data, *, stop=False):
+    """While the next command looks at the folder, `data` is saved over the file."""
+    real = review.check
+
+    def saved(run_):
+        monkeypatch.setattr(review, "check", real)
+        found = real(run_)
+        world.private().write_bytes(data)
+        if stop:
+            raise KeyboardInterrupt
+        return found
+
+    monkeypatch.setattr(review, "check", saved)
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["finishes", "stopped"])
+@pytest.mark.parametrize("by", ["file", "chat"])
+def test_the_old_value_saved_again_during_from_file_is_not_passed_over(
+    world, monkeypatch, by, stop
+):
+    """R4-1: the file then equals the copy that was there before."""
+    reviewed(world)
+    if by == "file":  # "skip" is stored and shown, the user changes it
+        file_to(world, "a.txt", "skip")
+        world.answer("--from-file")
+        old = world.private().read_bytes()
+        file_to(world, "a.txt", "Medien")
+    else:  # the file shows the old value, the change is already stored by chat
+        world.answer("--row", "1", "--to", "Medien")
+        old = world.private().read_bytes()
+        file_to(world, "a.txt", "Medien")
+    meanwhile(world, monkeypatch, old, stop=stop)
+    world.answer("--from-file", rc=130 if stop else 0)
+    assert world.rows()["a.txt"].dst == "Medien"
+    assert "--from-file" in world.cli("approve", world.run.id, rc=2)
+    assert world.private().read_bytes() == old
+    world.answer("--from-file")  # the way out takes what the file says now
+    got = world.rows()["a.txt"]
+    assert (got.how == "skip") if by == "file" else (got.dst == "Dokumente")
+    assert world.answer("--from-file")["answered"] == 0
+
+
+def test_a_stop_between_two_answers_leaves_the_file_unread(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    file_to(world, "b.txt", "skip")
+    real, calls = review.runs.record_entry, []
+
+    def stop(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(*args)
+
+    monkeypatch.setattr(review.runs, "record_entry", stop)
+    world.answer("--from-file", rc=130)
+    monkeypatch.setattr(review.runs, "record_entry", real)
+    assert "--from-file" in world.cli("review", world.run.id, rc=2)
+    world.answer("--from-file")
+    assert {r.how for r in world.rows().values() if r.src in ("a.txt", "b.txt")} == {"skip"}
+
+
+def test_a_file_saved_broken_during_from_file_is_not_written_over(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "Medien")
+    meanwhile(world, monkeypatch, b"{ half saved")
+    assert world.answer("--from-file")["answered"] == 1
+    assert world.private().read_bytes() == b"{ half saved"
+
+
+@pytest.mark.parametrize("kind", ["folder", "link", "fifo"])
+def test_a_copy_that_is_no_file_is_named_before_anything_is_moved(world, kind):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    held = world.private().read_bytes()
+    copy = world.private("review.sent.json")
+    copy.rename(world.tmp / "copy")
+    if kind == "folder":
+        copy.mkdir()
+    elif kind == "link":
+        copy.symlink_to(world.tmp / "copy")
+    else:
+        os.mkfifo(copy)
+    err = world.cli("review", world.run.id, "--discard-edits", rc=2)
+    assert "review.sent.json is not a file; rename it" in err
+    assert world.private().read_bytes() == held
+    assert not list(world.private().parent.glob("review.json.discarded.*"))
+    copy.rename(world.tmp / "moved")  # the way out
+    world.cli("review", world.run.id, "--discard-edits")
