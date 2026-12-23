@@ -181,6 +181,8 @@ move is reported and left where it is.
 - An agent with shell access can move files without tidyfold. The permission prompts of Claude
   Code limit that, not tidyfold.
 - Files changed in the last two minutes and unfinished downloads are skipped.
+- A folder in the target that is named like one of your categories counts as sorted, even if it was
+  there before tidyfold. Its content is not planned, and the report does not count it as left.
 
 ## License
 
