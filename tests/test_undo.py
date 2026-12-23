@@ -19,11 +19,24 @@ from test_apply import (
     World,
     full_world,
     hook_rename,
+    said,
     same_tree,
     snapshot,
 )
 
-from tidyfold import approve, datafs, fsguard, journal, lock, plan, protect, strictjson, taxonomy
+from tidyfold import (
+    approve,
+    datafs,
+    fsguard,
+    journal,
+    lock,
+    plan,
+    protect,
+    review,
+    strictjson,
+    taxonomy,
+    volume,
+)
 from tidyfold import undo as undo_module
 
 
@@ -231,7 +244,7 @@ def test_stop_before_the_mode_keeps_the_folder_and_reports_it(world):
     made = os.stat(world.target / "Inbox").st_ino
     dry = world.undo(confirm=False)
     got = world.undo()
-    kept = [{"name": "Inbox", "reason": "folder_mode_differs", "now": "Inbox"}]
+    kept = [{"name": "Inbox", "reason": "folder_mode_differs", "now": "Inbox", "mode": "0770"}]
     assert dry["left"] == kept and got["left"] == kept and got["moved_back"] == 4
     assert os.stat(world.target / "Inbox").st_ino == made  # the folder that was there
     assert (world.target / "Inbox/d.txt").exists()
@@ -467,6 +480,141 @@ def test_unsettled_folder_removal_is_reported_by_its_path(world):
     got = world.undo()
     wanted = {"name": line["dst"], "reason": "unsettled", "now": line["dst"]}
     assert wanted in got["left"], got
+
+
+# round 2: dry and real agree on names the volume treats as one
+
+
+@pytest.mark.parametrize(
+    ("first", "second"),
+    [("a.txt", "A.txt"), ("\u00e9.txt", "e\u0301.txt")],
+    ids=["case", "unicode-form"],
+)
+def test_dry_undo_judges_names_as_the_volume_does(world, first, second):
+    world.put(first, "one")
+    world.ready()
+    world.move()
+    world.put(second, "two")
+    world.plan()
+    (row,) = [r for r in review.effective_rows(world.run) if r.src == second]
+    world.cli("answer", world.run.id, "--row", str(row.n), "--to", "Medien")
+    world.approve()
+    assert world.move()["moved"] == 1
+    dry = world.undo(confirm=False)
+    real = world.undo()
+    assert said(dry) == said(real), (dry, real)
+    contents = sorted(p.read_text() for p in world.target.rglob("*") if p.is_file())
+    assert contents == ["one", "two"]
+
+
+@pytest.mark.parametrize("kind", ["stranded", "unsettled"])
+def test_one_entry_that_cannot_be_dealt_with_does_not_stop_undo(world, kind):
+    moved_world(world)
+    end = world.target / "Dokumente" / "d.txt"
+    if kind == "stranded":
+
+        def around(do):
+            got = do()
+            os.rename(world.target / "Inbox" / "d.txt", world.tmp / "d.txt")
+            (world.target / "Inbox" / "d.txt").write_text("newcomer")
+            end.write_text("another newcomer")  # the way back is taken
+            return got
+
+        hook_rename(world, around, "d.txt")
+    else:
+
+        def stops(*args):
+            raise KeyboardInterrupt
+
+        real = fsguard.move_noreplace
+        world.monkeypatch.setattr(fsguard, "move_noreplace", stops)
+        world.undo(rc=130)
+        world.monkeypatch.setattr(fsguard, "move_noreplace", real)
+        assert len(journal.pending(world.journal())) == 1
+        world.monkeypatch.setitem(journal._SETTLE, "undo_move", lambda fd, line: None)
+    got = world.undo()
+    assert got["reasons"][kind] == 1 and got["moved_back"] == 3, got
+
+
+def test_undo_says_where_an_entry_went_that_it_could_not_take_back(world):
+    moved_world(world)
+    away = world.tmp / "away"
+
+    def around(do):
+        os.rename(world.target / "Inbox", away)
+        got = do()
+        (world.target / "Dokumente" / "d.txt").write_text("newcomer")  # the way back is taken
+        return got
+
+    hook_rename(world, around, "d.txt")
+    got = world.undo()
+    wanted = {
+        "name": "Inbox/d.txt",
+        "reason": "stranded",
+        "now": os.path.realpath(away / "d.txt"),
+        "outside_target": True,
+    }
+    assert wanted in got["left"], got
+
+
+def test_undo_with_the_source_folder_taken_away_takes_the_entry_back_into_it(world):
+    moved_world(world)
+    docs, away = world.target / "Dokumente", world.tmp / "docs"
+
+    def around(do):
+        os.rename(docs, away)
+        return do()
+
+    hook_rename(world, around, "d.txt")
+    got = world.undo()
+    wanted = {
+        "name": "Inbox/d.txt",
+        "reason": "stranded",
+        "now": os.path.realpath(away / "d.txt"),
+        "outside_target": True,
+    }
+    assert wanted in got["left"], got
+    assert (away / "d.txt").exists() and not (world.target / "Inbox" / "d.txt").exists()
+    assert len(journal.pending(world.journal())) == 1
+    os.rename(away, docs)
+    world.undo()  # the path leads there again: closed as not moved, then taken back
+    assert (world.target / "Inbox" / "d.txt").exists() and not journal.pending(world.journal())
+
+
+def test_undo_searches_the_target_for_an_entry_that_was_swapped_away(world):
+    moved_world(world)
+    end = world.target / "Inbox" / "d.txt"
+
+    def around(do):
+        got = do()
+        os.rename(end, world.target / "kept.txt")
+        end.write_text("other")
+        return got
+
+    hook_rename(world, around, "d.txt")
+    got = world.undo()
+    assert {"name": "Inbox/d.txt", "reason": "swapped", "now": "kept.txt"} in got["left"], got
+
+
+def test_undo_finds_the_renamed_target_after_the_volume_got_another_number(world):
+    world.monkeypatch.setattr(volume, "identity", lambda fd: "vol-a")
+    start = moved_world(world)
+    stored = world.run.root / world.run.rel / "private" / "target.json"
+    data = json.loads(stored.read_text())
+    stored.write_text(json.dumps({**data, "dev": data["dev"] + 1000}))
+    os.rename(world.target, world.tmp / "renamed")
+    assert world.undo(target=world.tmp / "renamed")["moved_back"] == 4
+    same_tree(snapshot(world.tmp / "renamed"), start, remade=("Inbox",))
+
+
+def test_folder_someone_made_again_is_journalled_as_restored(world):
+    moved_world(world)
+    (world.target / "Inbox").mkdir()
+    os.chmod(world.target / "Inbox", 0o770)
+    got = world.undo()
+    assert got["left"] == [] and got["folders_restored"] == 0, got
+    lines = [e["state"] for e in world.journal() if e["op"] == "undo_rmdir"]
+    assert lines == ["intent", "done"]
 
 
 # row 5: stop at every call
@@ -743,7 +891,8 @@ def scenario(folder, capture, command, at, mode, recovery, seen=None, note=None)
     got = world.undo()
     if got["left"]:  # a stop inside the restore of a folder: it is kept, with fewer rights
         name = got["left"][0]["name"]
-        kept = {"name": name, "reason": "folder_mode_differs", "now": name}
+        mode = f"{stat.S_IMODE(start[name][1]):04o}"
+        kept = {"name": name, "reason": "folder_mode_differs", "now": name, "mode": mode}
         assert name in REMOVED and got["left"] == [kept], got
         wanted = stat.S_IMODE(start[name][1])
         assert stat.S_IMODE(os.lstat(world.target / name).st_mode) & ~wanted == 0, "more rights"

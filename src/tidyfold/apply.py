@@ -110,12 +110,15 @@ def shift(
     source: tuple[str, tuple[int, int]],
     target: tuple[str, tuple[int, int]],
     judges: tuple = (None, None),
-) -> None:
+) -> dict:
     """Move one entry without replacing, journalled; `done` only for a move that holds.
 
     `source` and `target` are (path of the entry, identity of its folder as judged), `line` has
-    the identity of the entry. Raises `MovedBack` (journalled as failed) or `journal.Stranded`
-    (the intent stays open).
+    the identity of the entry. Returns the `done` line. A move holds only if both folders are
+    still reached from the root and the entry is at its new name. Else it is taken back into the
+    folder it came from, wherever that is: `MovedBack` (journalled as failed), or
+    `journal.Stranded` if it is not back at its path (the intent stays open, a later call
+    settles it once the path leads to it again).
     """
     (from_folder, _, name), (to_folder, _, new) = (
         p.rpartition("/") for p in (source[0], target[0])
@@ -128,31 +131,40 @@ def shift(
         def wrong() -> str:
             if not _leads_to(root_fd, to_folder, to_fd):
                 return "folder_changed"
+            if not _leads_to(root_fd, from_folder, from_fd):
+                return "folder_changed"
             try:
                 st = journal.stat_at(to_fd, new)
             except OSError:
                 return "folder_changed"
             return "" if st is not None and plan.same_identity(line, st) else "swapped"
 
-        def act() -> None:
+        def fields() -> dict:
+            st = journal.stat_at(to_fd, new)
+            return {} if st is None else {"ctime_ns": st.st_ctime_ns}
+
+        def stranded(fd: int, at: str) -> journal.Stranded:
+            return journal.Stranded(journal.seen_at(root_fd, fd, at, line.dev, line.ino))
+
+        def act() -> dict:
             fsguard.move_noreplace(from_fd, name, to_fd, new)
             reason = wrong()
             if not reason:
-                return
+                return fields()
             try:
                 fsguard.move_noreplace(to_fd, new, from_fd, name)
             except fsguard.NotDurable:
                 raise  # taken back but not synced: `after` finds nothing, `settle` decides
             except OSError as e:
-                raise journal.Stranded(journal.Stranded.private_text) from e
+                raise stranded(to_fd, new) from e
             if not _leads_to(root_fd, from_folder, from_fd):
-                raise journal.Stranded(journal.Stranded.private_text)
+                raise stranded(from_fd, name)
             raise MovedBack(reason)
 
         def after() -> dict:
-            return {} if wrong() else {"ino": line.ino}
+            return {} if wrong() else {"ino": line.ino, **fields()}
 
-        journal.change(log, entry, act, after=after)
+        return journal.change(log, entry, act, after=after)
 
 
 # what a folder must be like to be removed
@@ -301,7 +313,9 @@ class Report:
         self.started = time.monotonic()
         self._kept: set[str] = set()
 
-    def keep(self, path: str, reason: str, now: str | None = None) -> None:
+    def keep(
+        self, path: str, reason: str, now: str | None = None, *, mode: int | None = None
+    ) -> None:
         """Entry `path` was not dealt with; `now` is where it is, None if that is not known."""
         if path in self._kept:  # the first reason says more: an open intent comes first
             return
@@ -309,12 +323,23 @@ class Report:
         self.reasons[reason] += 1
         if len(self.left) < _LEFT_CAP:
             shown = self._view.for_claude
-            where = None if now is None else shown(now)
-            self.left.append({"name": shown(path), "reason": reason, "now": where})
+            # an absolute `now` is outside the target; the view takes relative paths only
+            outside = now is not None and now.startswith("/")
+            where = None if now is None else shown(now.lstrip("/"))
+            if outside and not self._view.private:
+                where = "/" + where
+            item = {"name": shown(path), "reason": reason, "now": where}
+            if outside:
+                item["outside_target"] = True
+            if mode is not None:  # the one the folder must get before a later call
+                item["mode"] = f"{mode:04o}"
+            self.left.append(item)
 
     def unsettled(self, root_fd: int, entry: dict) -> None:
         src, dst = entry["src"], entry["dst"]
         now = journal.whereabouts(root_fd, src, dst, entry["dev"], entry["ino"], replaced=True)
+        if now is None and entry["op"] in ("move", "undo_move"):
+            now = journal.find(root_fd, entry["dev"], entry["ino"])
         self.keep(src or dst, journal.why_open(root_fd, entry), now)
 
     def payload(self, run: runs.Bare, held, **counts: int) -> dict:
@@ -352,7 +377,7 @@ class _Move:
         self.run, self.root_fd, self.held, self.log, self.report = run, root_fd, held, log, report
         self.root_dev = os.fstat(root_fd).st_dev
         # entries tidyfold moved itself are not refused as too young one level deeper
-        self.ours = plan.moved_by_us(log.entries)
+        self.ours = plan.moved_by_us(log.entries)  # kept up to date as this command moves
         self.moved = self.made = self.removed = 0
         self.below = journal.Below(root_fd, virtual=held is None)
 
@@ -513,23 +538,24 @@ class _Move:
         else:
             judges = (self._passable(row.folder), self._destination)
             source = row.src, _key(os.fstat(src_fd))
-            shift(self.log, entry, self.root_fd, row, source, (target, key), judges)
-        # a second name of the same file: this rename has set its ctime too
-        self.ours |= {(row.dev, row.ino)}
+            done = shift(self.log, entry, self.root_fd, row, source, (target, key), judges)
+            # this also answers for a second name of the file: the rename set the shared ctime
+            self.ours[row.dev, row.ino] = done.get("ctime_ns")
         self.moved += 1
         return ""
 
     def run_row(self, row: plan.Row) -> None:
         if self.held is not None:
             self.held.check()
+        seen = None
         try:
             reason = self.row(row)
         except (fsguard.NotDurable, fsguard.NoReplaceUnsupported):
             raise
         except MovedBack as e:
             reason = e.reason
-        except journal.Stranded:
-            reason = "stranded"
+        except journal.Stranded as e:
+            reason, seen = "stranded", e.now
         except journal.Unsettled:
             reason = "unsettled"
         except folders.FolderRefused:
@@ -539,10 +565,11 @@ class _Move:
         except OSError as e:
             reason = reason_of(e)
         if reason:
-            target = f"{row.dst}/{row.src.rpartition('/')[2]}" if reason == "stranded" else None
-            now = journal.whereabouts(
-                self.root_fd, row.src, target, row.dev, row.ino, view=self.below
+            now = seen or journal.whereabouts(
+                self.root_fd, row.src, None, row.dev, row.ino, view=self.below
             )
+            if now is None and reason in journal.LOST:
+                now = journal.find(self.root_fd, row.dev, row.ino)
             self.report.keep(row.src, reason, now)
 
     def _is_category(self, path: str) -> bool:

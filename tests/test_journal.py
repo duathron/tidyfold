@@ -2,6 +2,9 @@
 
 import errno
 import os
+import stat
+import sys
+from types import SimpleNamespace
 
 import pytest
 
@@ -193,6 +196,91 @@ def test_settle_claims_only_an_own_folder(target, root_fd, monkeypatch, own):
         monkeypatch.setattr(os, "geteuid", lambda: other)
     entry = journal.record("mkdir", dst="f")
     assert settled(root_fd, entry) == ("done" if own else "failed")
+
+
+def test_a_file_at_the_place_of_a_removed_folder_is_not_the_folder(target, root_fd):
+    (target / "f").write_text("x")
+    mode = stat.S_IMODE(os.lstat(target / "f").st_mode)
+    entry = journal.record("undo_rmdir", src="f", dev=1, ino=2, mode=mode)
+    assert settled(root_fd, entry) == "failed"
+
+
+def test_the_ctime_of_a_line_is_a_number():
+    line = journal.record("rmdir", src="a", dev=1, ino=2, mode=0o700)
+    assert journal.parse({**line, "ctime_ns": 5}).ctime_ns == 5
+    for bad in ("5", None):
+        with pytest.raises(journal.JournalError):
+            journal.parse({**line, "ctime_ns": bad})
+
+
+def test_virtual_steps(target, root_fd):
+    (target / "a").write_text("x")
+    below = journal.Below(root_fd, virtual=True)
+    below.mkdir("n", 0o750)
+    assert stat.S_IMODE(below.lookup("n").st_mode) == 0o750
+    below.move("a", "n/b")
+    assert below.lookup("a") is None and below.lookup("n/b") is not None
+    assert below.listing("") == ["n"] and below.listing("n") == ["b"]
+    below.remove("n/b")
+    assert below.lookup("n/b") is None and below.listing("n") == []
+    assert os.listdir(target) == ["a"]
+
+
+@pytest.mark.parametrize("ignores", [False, True])
+@pytest.mark.parametrize(
+    ("name", "other"), [("new", "NEW"), ("Stra\u00dfe", "STRASSE")], ids=["case", "sharp-s"]
+)
+def test_virtual_names_are_equal_as_on_the_volume(
+    target, root_fd, monkeypatch, ignores, name, other
+):
+    monkeypatch.setattr(journal, "_ignores_case", lambda fd: ignores)
+    (target / "old").write_text("x")
+    below = journal.Below(root_fd, virtual=True)
+    below.move("old", name)
+    assert (below.lookup(other) is not None) == ignores
+    assert below.lookup("old") is None
+    below.remove(other)
+    assert (below.lookup(name) is None) == ignores
+    assert below.listing("") == ([] if ignores else [name])
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS ignores the Unicode form")
+def test_virtual_names_ignore_the_unicode_form_on_macos(target, root_fd, monkeypatch):
+    for ignores in (False, True):
+        monkeypatch.setattr(journal, "_ignores_case", lambda fd, ignores=ignores: ignores)
+        below = journal.Below(root_fd, virtual=True)
+        below.mkdir("\u00e9", 0o700)
+        assert below.lookup("e\u0301") is not None
+
+
+@pytest.mark.parametrize("platform", [sys.platform, "linux"])
+def test_the_volume_is_asked_about_case(target, root_fd, monkeypatch, platform):
+    (target / "name").write_text("x")
+    wanted = os.path.exists(target / "NAME")
+    monkeypatch.setattr(journal, "sys", SimpleNamespace(platform=platform))
+    assert journal._ignores_case(root_fd) is wanted
+
+
+def test_two_spellings_of_a_virtual_folder_are_one(target, root_fd):
+    (target / "d").mkdir()
+    (target / "a").write_text("x")
+    if not (target / "D").exists():
+        pytest.skip("this volume tells the spellings apart")
+    below = journal.Below(root_fd, virtual=True)
+    below.move("a", "D/b")
+    assert below.lookup("d/b") is not None and below.listing("d") == ["b"]
+
+
+def test_find_searches_the_target_only(target, root_fd, tmp_path):
+    (target / "d" / "e").mkdir(parents=True)
+    (target / "d" / "e" / "f").write_text("x")
+    (tmp_path / "far").mkdir()
+    (tmp_path / "far" / "g").write_text("x")
+    os.symlink(tmp_path / "far", target / "link")
+    st = os.lstat(target / "d" / "e" / "f")
+    assert journal.find(root_fd, st.st_dev, st.st_ino) == "d/e/f"
+    st = os.lstat(tmp_path / "far" / "g")
+    assert journal.find(root_fd, st.st_dev, st.st_ino) is None
 
 
 # effects
