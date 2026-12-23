@@ -711,7 +711,8 @@ def test_one_file_has_one_row_after_a_rename_of_the_spelling(world, old, new):
     world.plan()
     world.answer("--row", world.n(new), "--skip")
     assert going(world) == []
-    assert [r.problem for r in review.effective_rows(world.run)].count("gone") == 1
+    # the row of the old spelling stands for the same file, so it is not counted as gone
+    assert [r.src for r in review.effective_rows(world.run)] == [new]
 
 
 @pytest.mark.parametrize("marker", [".git", ".obsidian"])
@@ -1206,3 +1207,198 @@ def test_a_copy_that_is_no_file_is_named_before_anything_is_moved(world, kind):
     assert not list(world.private().parent.glob("review.json.discarded.*"))
     copy.rename(world.tmp / "moved")  # the way out
     world.cli("review", world.run.id, "--discard-edits")
+
+
+# -- gate round 5 ------------------------------------------------------------------------------
+
+
+def stopped_at_the_first_answer(world, monkeypatch):
+    real = review.runs.record_entry
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(review.runs, "record_entry", stop)
+    world.answer("--from-file", rc=130)
+    monkeypatch.setattr(review.runs, "record_entry", real)
+
+
+@pytest.mark.parametrize("value", [False, None], ids=["false", "null"])
+@pytest.mark.parametrize("when", ["stopped", "during-check"])
+def test_no_typed_value_makes_a_half_read_file_read(world, monkeypatch, value, when):
+    """R5-1: the mark of the copy is no value the file could hold."""
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    rows = json.loads(world.private().read_text())["rows"]
+    rows[0]["to"] = value
+    typed = json.dumps({**json.loads(world.private().read_text()), "rows": rows}).encode()
+    if when == "stopped":
+        stopped_at_the_first_answer(world, monkeypatch)
+        world.private().write_bytes(typed)
+    else:
+        meanwhile(world, monkeypatch, typed)
+        world.answer("--from-file")
+    assert "--discard-edits" in world.cli("approve", world.run.id, rc=2)
+    assert "--discard-edits" in world.answer("--from-file", rc=2)  # no destination, a way out
+    assert world.private().read_bytes() == typed
+    world.cli("review", world.run.id, "--discard-edits")
+    assert world.answer("--from-file")["answered"] == 0
+
+
+def test_the_mark_alone_makes_the_file_unread(world, monkeypatch):
+    """Whatever the file holds: also the copy written over it, or no file at all."""
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    held = world.private().read_bytes()
+    stopped_at_the_first_answer(world, monkeypatch)
+    marked = world.private("review.sent.json").read_bytes()
+    for data in (held, marked, None):
+        if data is None:
+            world.private().rename(world.tmp / "away")
+        else:
+            world.private().write_bytes(data)
+        for argv in (["review"], ["answer", "--row", "1", "--skip"], ["approve"]):
+            err = world.cli(argv[0], world.run.id, *argv[1:], rc=2)
+            assert "--discard-edits" in err
+    assert "review RUN --discard-edits" in world.answer("--from-file", rc=2)
+    world.private().write_bytes(b"{ half saved")
+    assert "correct the file" in world.answer("--from-file", rc=2)  # not "run it again"
+    world.cli("review", world.run.id, "--discard-edits")
+    assert world.answer("--from-file")["answered"] == 0
+
+
+def test_from_file_takes_a_row_changed_back_after_two_stops(world, monkeypatch):
+    reviewed(world)
+    old = world.private().read_bytes()
+    file_to(world, "a.txt", "skip")
+    real = review.check
+
+    def stop(run_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(review, "check", stop)
+    world.answer("--from-file", rc=130)  # "skip" is stored
+    monkeypatch.setattr(review, "check", real)
+    world.private().write_bytes(old)
+    file_to(world, "b.txt", "skip")
+    stopped_at_the_first_answer(world, monkeypatch)  # nothing new is stored
+    world.private().write_bytes(old)  # both back to what the copy holds
+    assert world.answer("--from-file")["answered"] == 1
+    got = world.rows()
+    assert (got["a.txt"].dst, got["b.txt"].dst) == ("Dokumente", "Dokumente")
+    assert world.cli("review", world.run.id)["totals"]["skipped"] == 0
+
+
+def test_the_second_of_two_changed_rows_saved_back_is_not_passed_over(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    one = world.private().read_bytes()
+    file_to(world, "b.txt", "skip")
+    meanwhile(world, monkeypatch, one)
+    assert world.answer("--from-file")["answered"] == 2
+    assert "--from-file" in world.cli("approve", world.run.id, rc=2)
+    assert world.answer("--from-file")["answered"] == 1
+    got = world.rows()
+    assert (got["a.txt"].how, got["b.txt"].dst) == ("skip", "Dokumente")
+
+
+def test_a_mark_that_cannot_be_written_stores_nothing(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+
+    def full(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(review.datafs, "atomic_write", full)
+    assert "cannot write the review file" in world.answer("--from-file", rc=2)
+    assert stored(world) == {}
+
+
+def test_a_from_file_without_changes_leaves_no_mark(world, monkeypatch):
+    reviewed(world)
+    real = review.check
+
+    def stop(run_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(review, "check", stop)
+    world.answer("--from-file", rc=130)
+    monkeypatch.setattr(review, "check", real)
+    world.review()
+
+
+@pytest.mark.parametrize("mark", ["5", "[true]", '["1"]', "[[1]]"])
+def test_a_damaged_mark_is_a_damaged_copy(world, mark):
+    reviewed(world)
+    path = world.private("review.sent.json")
+    path.write_bytes(path.read_bytes().replace(b"{", b'{"reading": ' + mark.encode() + b",", 1))
+    assert "--discard-edits" in world.cli("review", world.run.id, rc=2)
+    assert "--discard-edits" in world.answer("--from-file", rc=2)
+    world.cli("review", world.run.id, "--discard-edits")
+
+
+def test_a_save_during_a_discarding_review_is_not_written_over(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    meanwhile(world, monkeypatch, b"{ half saved")
+    world.cli("review", world.run.id, "--discard-edits", rc=2)
+    assert world.private().read_bytes() == b"{ half saved"
+
+
+# -- rows of one object ------------------------------------------------------------------------
+
+
+def test_after_two_levels_and_an_undo_nothing_is_gone(world):
+    world.put("a.txt")
+    world.start()
+    world.plan()
+    top = world.rows()["a.txt"]
+    (world.target / "Dokumente").mkdir()
+    (world.target / "a.txt").rename(world.target / "Dokumente" / "a.txt")
+    world.moved(top)
+    world.answer("--folder", "Dokumente", "--subcategories", world.subs())
+    world.plan()
+    below = world.rows()["Dokumente/a.txt"]
+    got = world.review()  # after the move: the old row is not "gone" either
+    assert got["totals"]["gone"] == 0
+    (world.target / "Dokumente" / "Briefe").mkdir()
+    (world.target / "Dokumente" / "a.txt").rename(world.target / "Dokumente" / "Briefe" / "a.txt")
+    world.moved(below)
+    assert world.review()["totals"]["gone"] == 0
+    (world.target / "Dokumente" / "Briefe" / "a.txt").rename(world.target / "a.txt")
+    world.moved(below, op="undo_move")
+    world.moved(top, op="undo_move")
+    got = world.review()
+    assert (got["totals"]["gone"], got["totals"]["rows"], got["ready"]) == (0, 1, 1)
+    everything = review.effective_rows(world.run, include_done=True)
+    assert [(r.src, r.problem) for r in everything] == [("a.txt", "")]
+
+
+def test_an_old_row_of_a_moved_object_is_not_gone(world):
+    world.put("a.txt")
+    world.plan()
+    (world.target / "a.txt").rename(world.target / "b.txt")
+    world.plan()
+    (world.target / "Dokumente").mkdir()
+    (world.target / "b.txt").rename(world.target / "Dokumente" / "b.txt")
+    world.moved(world.rows()["b.txt"])
+    assert review.effective_rows(world.run) == []
+
+
+def test_a_vanished_object_stays_gone_with_all_its_rows(world):
+    world.put("a.txt")
+    world.plan()
+    (world.target / "a.txt").rename(world.target / "b.txt")
+    world.plan()
+    (world.target / "b.txt").rename(world.tmp / "away")
+    assert world.review()["totals"]["gone"] == 2  # no row stands for the object
+
+
+def test_a_removed_name_of_a_hard_link_never_becomes_ready(world):
+    world.put("eins.txt")
+    os.link(world.target / "eins.txt", world.target / "zwei.txt")
+    world.plan()
+    assert going(world) == ["eins.txt", "zwei.txt"]
+    (world.target / "zwei.txt").rename(world.tmp / "away")
+    assert going(world) == ["eins.txt"]
+    assert world.review()["totals"]["gone"] == 0  # the object is there, under its other name
