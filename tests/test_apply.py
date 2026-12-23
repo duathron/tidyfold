@@ -1307,8 +1307,8 @@ def test_what_tidyfold_moved_itself_is_not_too_young(world):
     world.plan()
     world.approve()
     got = both(world.move)  # again, at once after the undo
-    # the row of the level below is still listed, its file is back at the top: "gone", not young
-    assert (got["moved"], got["reasons"]) == (2, {"gone": 1}), got
+    # the old row of the level below is not listed as "gone": its file is back at the top
+    assert (got["moved"], got["reasons"]) == (2, {}), got
 
 
 def test_second_name_of_a_hardlinked_file_is_not_too_young(world):
