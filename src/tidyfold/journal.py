@@ -6,8 +6,18 @@ object, never a row number.
 
 `settle` closes the intents that a stopped command left open, by looking at the folder, one rule
 per op. What fits neither "happened" nor "did not happen" stays open: it is reported and nothing
-is touched. A folder found after an unfinished `mkdir`, empty and owned by the user, counts as
-made by tidyfold.
+is touched. While an intent is open no second one with the same op and paths can be written
+(`Unsettled`), so a later line cannot hide it. A folder found after an unfinished `mkdir`, empty
+and owned by the user, counts as made by tidyfold.
+
+A stop around a move leaves one of these, and `settle` answers each:
+
+- entry still at its start: failed (also after it was moved back, before the `failed` line);
+- entry at the path it was to go to: done;
+- edited in place since (same object, other size or time), the other name free: the same answers;
+  the line keeps the planned size and time, so `undo` judges the edit as after any move;
+- neither name holds the object (the destination folder was taken away or swapped, the entry was
+  replaced by an atomic save): stays open and is reported; once it is back, a later call settles.
 
 `effects` is what is still in force: moves, made folders and removed folders that no `undo_*`
 line has taken back.
@@ -42,6 +52,16 @@ _FULL = (errno.ENOSPC, errno.EDQUOT)
 
 class JournalError(view.UserError):
     private_text = "the journal of the run cannot be used; nothing more was changed"
+
+
+class Unsettled(view.UserError):
+    private_text = "an earlier change of this entry is not settled; nothing was done with it"
+
+
+class Stranded(view.UserError):
+    """An entry was moved, the move did not hold and could not be taken back."""
+
+    private_text = "an entry could not be moved back; its change stays open in the journal"
 
 
 class Stopped(view.UserError):
@@ -169,9 +189,13 @@ def change(
     the change happened but could not be made durable. An OSError does not say whether the
     change happened: the folder is asked, as `settle` does.
     """
+    if any(_slot(other) == _slot(entry) for other in pending(log.entries)):
+        raise Unsettled(Unsettled.private_text)
     log.add(entry)
     try:
         got = act() if act is not None else None
+    except Stranded:
+        raise  # the intent stays open: nothing is true about this entry that a line could say
     except fsguard.NotDurable as e:
         found: Mapping = {}
         if after is not None:
@@ -218,6 +242,64 @@ def stat_at(fd: int, name: str) -> os.stat_result | None:
         return None
 
 
+_KIND_OF = {stat.S_IFREG: "file", stat.S_IFDIR: "dir", stat.S_IFLNK: "link"}
+
+
+def identity_of(st: os.stat_result) -> dict:
+    """The identity fields of a journal line for what `st` describes."""
+    return {
+        "dev": st.st_dev,
+        "ino": st.st_ino,
+        "kind": _KIND_OF.get(stat.S_IFMT(st.st_mode), "other"),
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+    }
+
+
+def _same_object(st: os.stat_result | None, dev: int, ino: int) -> bool:
+    return st is not None and (st.st_dev, st.st_ino) == (dev, ino)
+
+
+def _at(root_fd: int, path: str | None, view: "Below | None" = None) -> os.stat_result | None:
+    if path is None:
+        return None
+    try:
+        return view.lookup(path) if view else lookup(root_fd, path)
+    except (OSError, folders.FolderRefused):
+        return None
+
+
+def whereabouts(
+    root_fd: int,
+    src: str | None,
+    dst: str | None,
+    dev,
+    ino,
+    *,
+    replaced: bool = False,
+    view: "Below | None" = None,
+) -> str | None:
+    """The path where the entry is, as far as the two names of a line can tell.
+
+    The name that holds the object; with `replaced`, else the one name that holds anything at
+    all (the object was replaced there); else None.
+    """
+    found = [(path, st) for path in (dst, src) if (st := _at(root_fd, path, view)) is not None]
+    for path, st in found:
+        if _same_object(st, dev, ino):
+            return path
+    return found[0][0] if replaced and len(found) == 1 else None
+
+
+def why_open(root_fd: int, entry: Mapping) -> str:
+    """The reason reported for an intent that `settle` leaves open."""
+    if entry["op"] in _TWO_PATHS:
+        there = [st for p in (entry["src"], entry["dst"]) if (st := _at(root_fd, p)) is not None]
+        if len(there) == 1 and not _same_object(there[0], entry["dev"], entry["ino"]):
+            return "unsettled_replaced"
+    return "unsettled"
+
+
 def lookup(root_fd: int, path: str) -> os.stat_result | None:
     """lstat of `path` below the target; None if it or a folder above it does not exist."""
     try:
@@ -225,6 +307,95 @@ def lookup(root_fd: int, path: str) -> os.stat_result | None:
             return stat_at(fd, name)
     except FileNotFoundError:
         return None
+
+
+@dataclass(eq=False)
+class _Made:
+    """A folder that the dry run would make."""
+
+    mode: int
+
+
+class Below:
+    """What is where below the target: what `move` and `undo` ask before each step.
+
+    With `virtual` (the dry run) it is the disk as the steps so far would leave it: `move`, `mkdir`
+    and `remove` say what a step would do, and a folder takes its content along when it moves.
+    Without, the disk answers and those three do nothing: the step has changed the disk itself.
+
+    A node is the path on the disk of an object (where it really is) or a `_Made` folder.
+    """
+
+    def __init__(self, root_fd: int, *, virtual: bool) -> None:
+        self.root_fd, self.virtual = root_fd, virtual
+        self._edits: dict[object, dict[str, object]] = {}  # folder node -> name -> node or None
+
+    def _child(self, node: object, name: str) -> object:
+        edits = self._edits.get(node, {})
+        if name in edits:
+            return edits[name]
+        if isinstance(node, _Made):
+            return None
+        path = f"{node}/{name}" if node else name
+        return path if lookup(self.root_fd, path) is not None else None
+
+    def _node(self, path: str) -> object:
+        node: object = ""
+        for name in path.split("/") if path else ():
+            node = self._child(node, name)
+            if node is None:
+                break
+        return node
+
+    def real(self, path: str) -> str | None:
+        """Where on the disk the object at `path` is; None if there is none yet or no more."""
+        if not self.virtual:
+            return path
+        node = self._node(path)
+        return node if isinstance(node, str) else None
+
+    def lookup(self, path: str) -> os.stat_result | None:
+        """As `lookup`; a folder that is not made yet has no identity."""
+        if not self.virtual:
+            return lookup(self.root_fd, path)
+        node = self._node(path)
+        if node is None:
+            return None
+        if isinstance(node, _Made):
+            return os.stat_result((stat.S_IFDIR | node.mode, 0, 0, 1, os.geteuid(), 0, 0, 0, 0, 0))
+        return lookup(self.root_fd, node) if node else os.fstat(self.root_fd)
+
+    def listing(self, path: str) -> list[str]:
+        """The names in the folder `path`."""
+        node = self._node(path) if self.virtual else path
+        found: set[str] = set()
+        if isinstance(node, str):
+            fd = folders.dir_chain(self.root_fd, node)
+            try:
+                found = set(listing(fd))
+            finally:
+                os.close(fd)
+        for name, child in self._edits.get(node, {}).items():
+            (found.discard if child is None else found.add)(name)
+        return sorted(found)
+
+    def _put(self, path: str, node: object) -> None:
+        above, _, name = path.rpartition("/")
+        self._edits.setdefault(self._node(above), {})[name] = node
+
+    def move(self, src: str, dst: str) -> None:
+        if self.virtual:
+            node = self._node(src)
+            self._put(src, None)
+            self._put(dst, node)
+
+    def mkdir(self, path: str, mode: int) -> None:
+        if self.virtual:
+            self._put(path, _Made(mode))
+
+    def remove(self, path: str) -> None:
+        if self.virtual:
+            self._put(path, None)
 
 
 def listing(fd: int) -> list[str]:
@@ -251,24 +422,30 @@ def _empty_own(root_fd: int, path: str, st: os.stat_result) -> bool:
 Outcome = tuple[str, dict] | None
 
 
-def _holds(root_fd: int, path: str, line: Line) -> bool:
-    st = lookup(root_fd, path)
-    return st is not None and plan.same_identity(line, st)
-
-
-def _moved(before: bool, behind: bool) -> Outcome:
-    """`before`: the entry is where it started. `behind`: it is where it was to go."""
-    if before == behind:
+def _moved(root_fd: int, start: str, end: str, line: Line) -> Outcome:
+    """Did the entry get from `start` to `end`? None if the folder cannot tell."""
+    there, behind = lookup(root_fd, start), lookup(root_fd, end)
+    at_start = there is not None and plan.same_identity(line, there)
+    at_end = behind is not None and plan.same_identity(line, behind)
+    if at_start != at_end:
+        return ("done" if at_end else "failed"), {}
+    if at_start:
         return None
-    return ("done" if behind else "failed"), {}
+    # edited in place since: the same object, and the other name is free
+    for st, other, state in ((behind, there, "done"), (there, behind, "failed")):
+        if other is None and st is not None:
+            found = identity_of(st)
+            if (found["dev"], found["ino"], found["kind"]) == (line.dev, line.ino, line.kind):
+                return state, {}
+    return None
 
 
 def _settle_move(root_fd: int, line: Line) -> Outcome:
-    return _moved(_holds(root_fd, line.src, line), _holds(root_fd, line.dst, line))
+    return _moved(root_fd, line.src, line.dst, line)
 
 
 def _settle_undo_move(root_fd: int, line: Line) -> Outcome:
-    return _moved(_holds(root_fd, line.dst, line), _holds(root_fd, line.src, line))
+    return _moved(root_fd, line.dst, line.src, line)
 
 
 def _settle_mkdir(root_fd: int, line: Line) -> Outcome:
@@ -294,12 +471,11 @@ def _settle_undo_mkdir(root_fd: int, line: Line) -> Outcome:
 
 
 def _settle_undo_rmdir(root_fd: int, line: Line) -> Outcome:
+    # Nothing is removed on the strength of a guess: a folder with another mode stays, `undo`
+    # reports it, and the next call counts it as restored once the mode is right.
     st = lookup(root_fd, line.src)
-    if st is None:
-        return "failed", {}
-    # without its mode the folder is not restored: the intent stays open and `undo` redoes it
-    whole = stat.S_IMODE(st.st_mode) == line.mode and _empty_own(root_fd, line.src, st)
-    return ("done", {}) if whole else None
+    whole = st is not None and stat.S_ISDIR(st.st_mode) and stat.S_IMODE(st.st_mode) == line.mode
+    return ("done" if whole else "failed"), {}
 
 
 def _settle_ds_store(root_fd: int, line: Line) -> Outcome:
@@ -317,11 +493,15 @@ _SETTLE = {
 }
 
 
+def _slot(entry: Mapping) -> tuple:
+    return entry["op"], entry["src"], entry["dst"]
+
+
 def pending(entries: Sequence[dict]) -> list[dict]:
     """The intents without a later `done` or `failed` line."""
     open_ones: dict[tuple, dict] = {}
     for entry in entries:
-        key = entry["op"], entry["src"], entry["dst"]
+        key = _slot(entry)
         if entry["state"] == "intent":
             open_ones[key] = entry
         else:

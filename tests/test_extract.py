@@ -667,13 +667,14 @@ def test_sandbox_refuses_to_write(tmp_path):
 @needs_sandbox
 def test_sandbox_refuses_to_signal_another_process():
     victim = subprocess.Popen(["/bin/sleep", "30"])  # this test's own child
+    # KILL, not TERM: a caller that blocks TERM (a push hook) hands that down to the child
     try:
-        out = sandboxed("/bin/kill", "-TERM", str(victim.pid))
+        out = sandboxed("/bin/kill", "-KILL", str(victim.pid))
         assert out.returncode != 0 and b"not permitted" in out.stderr
         assert victim.poll() is None
         loose = extract._PROFILE + "(allow signal)"
-        assert sandboxed("/bin/kill", "-TERM", str(victim.pid), profile=loose).returncode == 0
-        assert victim.wait(5) == -15
+        assert sandboxed("/bin/kill", "-KILL", str(victim.pid), profile=loose).returncode == 0
+        assert victim.wait(5) == -9
     finally:
         victim.kill()
         victim.wait(5)

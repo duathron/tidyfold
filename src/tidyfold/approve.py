@@ -184,6 +184,7 @@ def _approve_held(run: runs.Run, given: str | None) -> int:
     if mac:
         if dialog(message(run, rows, listed)) is not True:
             return _refuse("not confirmed in the dialog")
+        review.refuse_unread_edits(run)  # saved while the dialog was open
         rows, now = _current(run)
         if now != listed:
             return _refuse("the list changed while the dialog was open; run review again")

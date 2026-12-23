@@ -779,7 +779,10 @@ def test_same_number_on_another_volume(root, target, monkeypatch, loader):
     inject(monkeypatch, "vol-b")
     with pytest.raises(run.RunError, match="could not be recognised"):
         loader(root, made.id)
-    inject(monkeypatch, None)
+    inject(monkeypatch, None)  # the run knows its volume: no identity is not that volume
+    with pytest.raises(run.RunError, match="could not be recognised"):
+        loader(root, made.id)
+    inject(monkeypatch, VOLUME)
     assert loader(root, made.id).key == made.key
 
 
@@ -789,7 +792,10 @@ def test_undo_finds_the_folder_the_command_names(root, target, tmp_path, monkeyp
     if not renumbered:
         rewrite(made, dev=new)
     target.rename(tmp_path / "renamed")
-    assert run.load_for_undo(root, made.id, tmp_path / "renamed").key == made.key
+    (tmp_path / "link").symlink_to("renamed")
+    found = run.load_for_undo(root, made.id, tmp_path / "link")
+    assert found.key == made.key
+    assert found.target == os.path.realpath(tmp_path / "renamed")
     if renumbered:
         rewrite(made, devs=[])
         assert run.load_for_undo(root, made.id).key == (old, made.key[1])
@@ -800,7 +806,8 @@ def test_the_named_folder_must_have_the_inode(root, target, tmp_path, monkeypatc
     target.rename(tmp_path / "renamed")
     other = tmp_path / "other"
     other.mkdir()
-    assert run.load_for_undo(root, made.id, other).key == (old, made.key[1])
+    bare = run.load_for_undo(root, made.id, other)
+    assert (bare.target, bare.key) == (made.target, (old, made.key[1]))
 
 
 @pytest.mark.parametrize("loader", [run.load, run.load_for_undo])

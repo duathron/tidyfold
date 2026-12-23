@@ -616,7 +616,7 @@ def test_rows_added_or_removed_stores_nothing(world, edit):
 def test_from_file_needs_a_review(world):
     world.put("a.txt")
     world.plan()
-    assert "run review again" in world.answer("--from-file", rc=2)
+    assert "run `review RUN`" in world.answer("--from-file", rc=2)
 
 
 def test_from_file_refuses_a_row_whose_entry_changed_since(world):
@@ -626,7 +626,8 @@ def test_from_file_refuses_a_row_whose_entry_changed_since(world):
     (world.target / "a.txt").rename(world.tmp / "held")
     world.put("a.txt", "other file")
     world.plan()
-    assert "run review again" in world.answer("--from-file", rc=2)
+    err = world.answer("--from-file", rc=2)
+    assert "row 1 is not current" in err and "--discard-edits" in err
     assert stored(world) == {}
     assert world.cli("review", world.run.id, rc=2).count("--discard-edits") == 1
 
@@ -710,7 +711,8 @@ def test_one_file_has_one_row_after_a_rename_of_the_spelling(world, old, new):
     world.plan()
     world.answer("--row", world.n(new), "--skip")
     assert going(world) == []
-    assert [r.problem for r in review.effective_rows(world.run)].count("gone") == 1
+    # the row of the old spelling stands for the same file, so it is not counted as gone
+    assert [r.src for r in review.effective_rows(world.run)] == [new]
 
 
 @pytest.mark.parametrize("marker", [".git", ".obsidian"])
@@ -833,9 +835,9 @@ def test_files_of_two_reviews_do_not_mix(world):
     old = world.private().read_bytes()
     world.review()
     world.private().write_bytes(old.replace(b'"to": "Dokumente"', b'"to": "Medien"', 1))
-    assert "run review again" in world.answer("--from-file", rc=2)
+    assert "--discard-edits" in world.answer("--from-file", rc=2)
     assert stored(world) == {}
-    world.review()  # no unread edits: it writes both again
+    world.cli("review", world.run.id, "--discard-edits")
     assert world.answer("--from-file")["answered"] == 0
 
 
@@ -860,7 +862,7 @@ def test_a_damaged_copy_asks_for_a_new_review(world, damage):
     world.private("review.sent.json").write_bytes(damage.replace(b'"T"', f'"{token}"'.encode()))
     if damage.startswith(b'{"token": "T"'):
         save(world, [5, 5, 6])
-    assert "run review again" in world.answer("--from-file", rc=2)
+    assert "--discard-edits" in world.answer("--from-file", rc=2)
     assert stored(world) == {}
     world.cli("review", world.run.id, "--discard-edits")
     assert world.answer("--from-file")["answered"] == 0
@@ -934,3 +936,469 @@ def test_the_subcategory_file_must_be_a_small_regular_file(world, kind):
     err = world.answer("--folder", "Dokumente", "--subcategories", str(path), rc=2)
     assert ("too large" if kind == "large" else "not a regular file") in err
     assert run.subcategories(world.run) == {}
+
+
+# -- gate round 3 ------------------------------------------------------------------------------
+
+
+def old_buffer(world, how):
+    """The file as an editor holds it, with a skip in it, saved after tidyfold wrote a new one."""
+    rows = reviewed(world)
+    content = json.loads(world.private().read_text())
+    if how == "review-again":
+        world.review()
+    elif how == "from-file":
+        rows[1]["to"] = "Medien"
+        save(world, rows)
+        world.answer("--from-file")
+    else:
+        content["token"] = "x"
+    content["rows"][0]["to"] = "skip"
+    world.private().write_text(json.dumps(content))
+
+
+@pytest.mark.parametrize("how", ["review-again", "from-file", "token-line"])
+def test_a_save_with_another_token_is_unread(world, how):
+    old_buffer(world, how)
+    held = world.private().read_bytes()
+    before = stored(world)
+    for argv in (["review"], ["answer", "--row", "1", "--skip"], ["approve"]):
+        err = world.cli(argv[0], world.run.id, *argv[1:], rc=2)
+        assert "--discard-edits" in err and "--from-file" not in err
+    assert "--discard-edits" in world.answer("--from-file", rc=2)
+    assert world.private().read_bytes() == held and stored(world) == before
+    got = world.cli("review", world.run.id, "--discard-edits")
+    assert Path(got["set_aside"]).read_bytes() == held
+    assert world.answer("--from-file")["answered"] == 0
+
+
+@pytest.mark.parametrize("damage", ["no-copy", "broken-copy", "broken", "extra-key", "token-type"])
+def test_anything_not_written_last_is_unread(world, damage):
+    reviewed(world)
+    content = json.loads(world.private().read_text())
+    if damage == "no-copy":
+        world.private("review.sent.json").rename(world.tmp / "copy")
+    elif damage == "broken-copy":
+        world.private("review.sent.json").write_text("{")
+    elif damage == "broken":
+        world.private().write_text("{")
+    elif damage == "extra-key":
+        world.private().write_text(json.dumps({**content, "note": 1}))
+    else:
+        for name in ("review.json", "review.sent.json"):
+            world.private(name).write_text(json.dumps({**content, "token": 5}))
+    held = world.private().read_bytes()
+    assert "--discard-edits" in world.cli("review", world.run.id, rc=2)
+    assert "--discard-edits" in world.answer("--from-file", rc=2)
+    assert world.private().read_bytes() == held
+    world.cli("review", world.run.id, "--discard-edits")
+
+
+def test_a_missing_review_file_is_no_edit(world):
+    reviewed(world)
+    world.private().rename(world.tmp / "away")
+    assert "run `review RUN`" in world.answer("--from-file", rc=2)
+    world.answer("--row", "1", "--skip")
+    assert "set_aside" not in world.cli("review", world.run.id, "--discard-edits")
+
+
+def test_a_stale_row_of_the_file_names_both_ways_out(world):
+    rows = reviewed(world)
+    rows[0]["to"] = "Medien"
+    rows[1]["to"] = "Medien"
+    save(world, rows)
+    (world.target / "a.txt").write_text("saved again with more text")
+    err = world.answer("--from-file", rc=2)
+    assert "row 1 is not current (stale)" in err and "--from-file" in err
+    assert "--discard-edits" in err and "plan RUN" in err
+    assert stored(world) == {}
+    rows[0]["to"] = json.loads(world.private("review.sent.json").read_text())["rows"][0]["to"]
+    save(world, rows)
+    assert world.answer("--from-file")["answered"] == 1  # the first way out
+
+
+@pytest.mark.parametrize("first", [True, False], ids=["first-review", "later-review"])
+def test_a_stop_between_the_two_writes(world, monkeypatch, first):
+    world.put("a.txt")
+    world.plan()
+    if not first:
+        world.review()
+    real = review.datafs.atomic_write
+    calls = []
+
+    def stop(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(*args)
+
+    monkeypatch.setattr(review.datafs, "atomic_write", stop)
+    world.cli("review", world.run.id, rc=130)
+    monkeypatch.setattr(review.datafs, "atomic_write", real)
+    if first:  # the copy is written first: no file of the user's, nothing to refuse
+        world.cli("review", world.run.id)
+    else:
+        assert "--discard-edits" in world.cli("review", world.run.id, rc=2)
+        world.cli("review", world.run.id, "--discard-edits")
+
+
+@pytest.mark.parametrize("command", ["review", "from-file"])
+def test_a_save_while_the_folder_is_looked_at_is_not_written_over(world, monkeypatch, command):
+    rows = reviewed(world)
+    rows[0]["to"] = "Medien"
+    if command == "from-file":
+        save(world, rows)
+    real = review.check
+    late = []
+
+    def saved_meanwhile(run_):
+        found = real(run_)
+        data = world.private().read_bytes()  # raw: json may not be parsed below review
+        assert b'"to": "Dokumente"' in data
+        world.private().write_bytes(data.replace(b'"to": "Dokumente"', b'"to": "skip"', 1))
+        late.append(world.private().read_bytes())
+        return found
+
+    monkeypatch.setattr(review, "check", saved_meanwhile)
+    if command == "review":
+        world.cli("review", world.run.id, rc=2)
+    else:
+        assert world.answer("--from-file")["answered"] == 1
+    assert world.private().read_bytes() == late[0]
+
+
+def test_an_opened_folder_with_another_identity_is_stale(world):
+    world.put("ordner/innen.txt")
+    world.plan(model(yes=10))
+    world.answer("--row", "1", "--open")
+    (world.target / "ordner").rename(world.tmp / "first")
+    world.put("ordner/neu.txt")
+    world.plan(model(yes=10))
+    (world.target / "ordner").rename(world.tmp / "second")
+    (world.tmp / "first").rename(world.target / "ordner")
+    assert world.rows()["ordner"].problem == "stale"
+
+
+def test_rows_of_a_level_folder_that_became_protected(world):
+    world.put("Dokumente/brief.txt")
+    world.start()
+    world.answer("--folder", "Dokumente", "--subcategories", world.subs())
+    world.plan()
+    assert going(world) == ["Dokumente/brief.txt"]  # null control
+    (world.target / "Dokumente" / ".git").mkdir()
+    assert world.rows()["Dokumente/brief.txt"].problem == "folder_closed"
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="root reads everything")
+def test_a_folder_that_cannot_be_looked_into_is_not_gone(world):
+    opened_project(world)
+    (world.target / "projekt").chmod(0)
+    try:
+        assert {world.rows()[f"projekt/{f}.txt"].problem for f in "ab"} == {"folder_closed"}
+    finally:
+        (world.target / "projekt").chmod(0o700)
+
+
+def test_a_value_equal_to_the_current_state_stores_nothing(world):
+    reviewed(world)
+    world.answer("--row", "1", "--to", "Medien")
+    rows = json.loads(world.private().read_text())["rows"]
+    rows[0]["to"] = "Medien"
+    save(world, rows)
+    assert world.answer("--from-file")["answered"] == 0
+
+
+# -- gate round 4 ------------------------------------------------------------------------------
+
+
+def file_to(world, src, to):
+    """The user sets `to` of one row in the file."""
+    rows = json.loads(world.private().read_text())["rows"]
+    next(r for r in rows if r["src"] == src)["to"] = to
+    save(world, rows)
+
+
+def meanwhile(world, monkeypatch, data, *, stop=False):
+    """While the next command looks at the folder, `data` is saved over the file."""
+    real = review.check
+
+    def saved(run_):
+        monkeypatch.setattr(review, "check", real)
+        found = real(run_)
+        world.private().write_bytes(data)
+        if stop:
+            raise KeyboardInterrupt
+        return found
+
+    monkeypatch.setattr(review, "check", saved)
+
+
+@pytest.mark.parametrize("stop", [False, True], ids=["finishes", "stopped"])
+@pytest.mark.parametrize("by", ["file", "chat"])
+def test_the_old_value_saved_again_during_from_file_is_not_passed_over(
+    world, monkeypatch, by, stop
+):
+    """R4-1: the file then equals the copy that was there before."""
+    reviewed(world)
+    if by == "file":  # "skip" is stored and shown, the user changes it
+        file_to(world, "a.txt", "skip")
+        world.answer("--from-file")
+        old = world.private().read_bytes()
+        file_to(world, "a.txt", "Medien")
+    else:  # the file shows the old value, the change is already stored by chat
+        world.answer("--row", "1", "--to", "Medien")
+        old = world.private().read_bytes()
+        file_to(world, "a.txt", "Medien")
+    meanwhile(world, monkeypatch, old, stop=stop)
+    world.answer("--from-file", rc=130 if stop else 0)
+    assert world.rows()["a.txt"].dst == "Medien"
+    assert "--from-file" in world.cli("approve", world.run.id, rc=2)
+    assert world.private().read_bytes() == old
+    world.answer("--from-file")  # the way out takes what the file says now
+    got = world.rows()["a.txt"]
+    assert (got.how == "skip") if by == "file" else (got.dst == "Dokumente")
+    assert world.answer("--from-file")["answered"] == 0
+
+
+def test_a_stop_between_two_answers_leaves_the_file_unread(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    file_to(world, "b.txt", "skip")
+    real, calls = review.runs.record_entry, []
+
+    def stop(*args):
+        calls.append(args)
+        if len(calls) == 2:
+            raise KeyboardInterrupt
+        return real(*args)
+
+    monkeypatch.setattr(review.runs, "record_entry", stop)
+    world.answer("--from-file", rc=130)
+    monkeypatch.setattr(review.runs, "record_entry", real)
+    assert "--from-file" in world.cli("review", world.run.id, rc=2)
+    world.answer("--from-file")
+    assert {r.how for r in world.rows().values() if r.src in ("a.txt", "b.txt")} == {"skip"}
+
+
+def test_a_file_saved_broken_during_from_file_is_not_written_over(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "Medien")
+    meanwhile(world, monkeypatch, b"{ half saved")
+    assert world.answer("--from-file")["answered"] == 1
+    assert world.private().read_bytes() == b"{ half saved"
+
+
+@pytest.mark.parametrize("kind", ["folder", "link", "fifo"])
+def test_a_copy_that_is_no_file_is_named_before_anything_is_moved(world, kind):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    held = world.private().read_bytes()
+    copy = world.private("review.sent.json")
+    copy.rename(world.tmp / "copy")
+    if kind == "folder":
+        copy.mkdir()
+    elif kind == "link":
+        copy.symlink_to(world.tmp / "copy")
+    else:
+        os.mkfifo(copy)
+    err = world.cli("review", world.run.id, "--discard-edits", rc=2)
+    assert "review.sent.json is not a file; rename it" in err
+    assert world.private().read_bytes() == held
+    assert not list(world.private().parent.glob("review.json.discarded.*"))
+    copy.rename(world.tmp / "moved")  # the way out
+    world.cli("review", world.run.id, "--discard-edits")
+
+
+# -- gate round 5 ------------------------------------------------------------------------------
+
+
+def stopped_at_the_first_answer(world, monkeypatch):
+    real = review.runs.record_entry
+
+    def stop(*args):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(review.runs, "record_entry", stop)
+    world.answer("--from-file", rc=130)
+    monkeypatch.setattr(review.runs, "record_entry", real)
+
+
+@pytest.mark.parametrize("value", [False, None], ids=["false", "null"])
+@pytest.mark.parametrize("when", ["stopped", "during-check"])
+def test_no_typed_value_makes_a_half_read_file_read(world, monkeypatch, value, when):
+    """R5-1: the mark of the copy is no value the file could hold."""
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    rows = json.loads(world.private().read_text())["rows"]
+    rows[0]["to"] = value
+    typed = json.dumps({**json.loads(world.private().read_text()), "rows": rows}).encode()
+    if when == "stopped":
+        stopped_at_the_first_answer(world, monkeypatch)
+        world.private().write_bytes(typed)
+    else:
+        meanwhile(world, monkeypatch, typed)
+        world.answer("--from-file")
+    assert "--discard-edits" in world.cli("approve", world.run.id, rc=2)
+    assert "--discard-edits" in world.answer("--from-file", rc=2)  # no destination, a way out
+    assert world.private().read_bytes() == typed
+    world.cli("review", world.run.id, "--discard-edits")
+    assert world.answer("--from-file")["answered"] == 0
+
+
+def test_the_mark_alone_makes_the_file_unread(world, monkeypatch):
+    """Whatever the file holds: also the copy written over it, or no file at all."""
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    held = world.private().read_bytes()
+    stopped_at_the_first_answer(world, monkeypatch)
+    marked = world.private("review.sent.json").read_bytes()
+    for data in (held, marked, None):
+        if data is None:
+            world.private().rename(world.tmp / "away")
+        else:
+            world.private().write_bytes(data)
+        for argv in (["review"], ["answer", "--row", "1", "--skip"], ["approve"]):
+            err = world.cli(argv[0], world.run.id, *argv[1:], rc=2)
+            assert "--discard-edits" in err
+    assert "review RUN --discard-edits" in world.answer("--from-file", rc=2)
+    world.private().write_bytes(b"{ half saved")
+    assert "correct the file" in world.answer("--from-file", rc=2)  # not "run it again"
+    world.cli("review", world.run.id, "--discard-edits")
+    assert world.answer("--from-file")["answered"] == 0
+
+
+def test_from_file_takes_a_row_changed_back_after_two_stops(world, monkeypatch):
+    reviewed(world)
+    old = world.private().read_bytes()
+    file_to(world, "a.txt", "skip")
+    real = review.check
+
+    def stop(run_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(review, "check", stop)
+    world.answer("--from-file", rc=130)  # "skip" is stored
+    monkeypatch.setattr(review, "check", real)
+    world.private().write_bytes(old)
+    file_to(world, "b.txt", "skip")
+    stopped_at_the_first_answer(world, monkeypatch)  # nothing new is stored
+    world.private().write_bytes(old)  # both back to what the copy holds
+    assert world.answer("--from-file")["answered"] == 1
+    got = world.rows()
+    assert (got["a.txt"].dst, got["b.txt"].dst) == ("Dokumente", "Dokumente")
+    assert world.cli("review", world.run.id)["totals"]["skipped"] == 0
+
+
+def test_the_second_of_two_changed_rows_saved_back_is_not_passed_over(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    one = world.private().read_bytes()
+    file_to(world, "b.txt", "skip")
+    meanwhile(world, monkeypatch, one)
+    assert world.answer("--from-file")["answered"] == 2
+    assert "--from-file" in world.cli("approve", world.run.id, rc=2)
+    assert world.answer("--from-file")["answered"] == 1
+    got = world.rows()
+    assert (got["a.txt"].how, got["b.txt"].dst) == ("skip", "Dokumente")
+
+
+def test_a_mark_that_cannot_be_written_stores_nothing(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+
+    def full(*args):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(review.datafs, "atomic_write", full)
+    assert "cannot write the review file" in world.answer("--from-file", rc=2)
+    assert stored(world) == {}
+
+
+def test_a_from_file_without_changes_leaves_no_mark(world, monkeypatch):
+    reviewed(world)
+    real = review.check
+
+    def stop(run_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(review, "check", stop)
+    world.answer("--from-file", rc=130)
+    monkeypatch.setattr(review, "check", real)
+    world.review()
+
+
+@pytest.mark.parametrize("mark", ["5", "[true]", '["1"]', "[[1]]"])
+def test_a_damaged_mark_is_a_damaged_copy(world, mark):
+    reviewed(world)
+    path = world.private("review.sent.json")
+    path.write_bytes(path.read_bytes().replace(b"{", b'{"reading": ' + mark.encode() + b",", 1))
+    assert "--discard-edits" in world.cli("review", world.run.id, rc=2)
+    assert "--discard-edits" in world.answer("--from-file", rc=2)
+    world.cli("review", world.run.id, "--discard-edits")
+
+
+def test_a_save_during_a_discarding_review_is_not_written_over(world, monkeypatch):
+    reviewed(world)
+    file_to(world, "a.txt", "skip")
+    meanwhile(world, monkeypatch, b"{ half saved")
+    world.cli("review", world.run.id, "--discard-edits", rc=2)
+    assert world.private().read_bytes() == b"{ half saved"
+
+
+# -- rows of one object ------------------------------------------------------------------------
+
+
+def test_after_two_levels_and_an_undo_nothing_is_gone(world):
+    world.put("a.txt")
+    world.start()
+    world.plan()
+    top = world.rows()["a.txt"]
+    (world.target / "Dokumente").mkdir()
+    (world.target / "a.txt").rename(world.target / "Dokumente" / "a.txt")
+    world.moved(top)
+    world.answer("--folder", "Dokumente", "--subcategories", world.subs())
+    world.plan()
+    below = world.rows()["Dokumente/a.txt"]
+    got = world.review()  # after the move: the old row is not "gone" either
+    assert got["totals"]["gone"] == 0
+    (world.target / "Dokumente" / "Briefe").mkdir()
+    (world.target / "Dokumente" / "a.txt").rename(world.target / "Dokumente" / "Briefe" / "a.txt")
+    world.moved(below)
+    assert world.review()["totals"]["gone"] == 0
+    (world.target / "Dokumente" / "Briefe" / "a.txt").rename(world.target / "a.txt")
+    world.moved(below, op="undo_move")
+    world.moved(top, op="undo_move")
+    got = world.review()
+    assert (got["totals"]["gone"], got["totals"]["rows"], got["ready"]) == (0, 1, 1)
+    everything = review.effective_rows(world.run, include_done=True)
+    assert [(r.src, r.problem) for r in everything] == [("a.txt", "")]
+
+
+def test_an_old_row_of_a_moved_object_is_not_gone(world):
+    world.put("a.txt")
+    world.plan()
+    (world.target / "a.txt").rename(world.target / "b.txt")
+    world.plan()
+    (world.target / "Dokumente").mkdir()
+    (world.target / "b.txt").rename(world.target / "Dokumente" / "b.txt")
+    world.moved(world.rows()["b.txt"])
+    assert review.effective_rows(world.run) == []
+
+
+def test_a_vanished_object_stays_gone_with_all_its_rows(world):
+    world.put("a.txt")
+    world.plan()
+    (world.target / "a.txt").rename(world.target / "b.txt")
+    world.plan()
+    (world.target / "b.txt").rename(world.tmp / "away")
+    assert world.review()["totals"]["gone"] == 2  # no row stands for the object
+
+
+def test_a_removed_name_of_a_hard_link_never_becomes_ready(world):
+    world.put("eins.txt")
+    os.link(world.target / "eins.txt", world.target / "zwei.txt")
+    world.plan()
+    assert going(world) == ["eins.txt", "zwei.txt"]
+    (world.target / "zwei.txt").rename(world.tmp / "away")
+    assert going(world) == ["eins.txt"]
+    assert world.review()["totals"]["gone"] == 0  # the object is there, under its other name

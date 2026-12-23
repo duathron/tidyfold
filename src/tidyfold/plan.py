@@ -373,7 +373,9 @@ def entries(run: Run, root_fd: int, folder: str) -> Entries:
                 leave(src, verdict.reason)
                 continue
             moved = is_dir and (st.st_dev, st.st_ino) in whole
-            if opened and is_dir and verdict.klass == protect.Klass.FREE and not moved:
+            # a category folder is that, whatever was answered before it became one
+            open_it = opened and is_dir and not category and not moved
+            if open_it and verdict.klass == protect.Klass.FREE:
                 try:
                     below = folders.dir_chain(root_fd, src)
                 except FileNotFoundError:

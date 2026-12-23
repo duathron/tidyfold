@@ -1,10 +1,14 @@
 """The volume identity: the parsers, this machine, and on macOS real disk images."""
 
 import os
+import plistlib
+import re
 import shutil
 import subprocess
 import sys
+import time
 import uuid
+from pathlib import Path
 
 import pytest
 
@@ -74,43 +78,66 @@ def test_here(tmp_path):
 # ---------------------------------------------------------------- real disk images
 
 
+def hdiutil(*argv, check=True):
+    # shorter than the limit of the test, so a hung call fails here and the images are detached
+    return subprocess.run(["hdiutil", *argv], capture_output=True, timeout=60, check=check)
+
+
+def whole_disk(entities):
+    """The disk of an image: the lowest number; an APFS container comes after it."""
+    entries = [e["dev-entry"] for e in entities]
+    disks = [e for e in entries if re.fullmatch(r"/dev/disk[0-9]+", e)]
+    return min(disks, key=lambda d: int(d.removeprefix("/dev/disk")), default=None)
+
+
 class Images:
-    """Disk images made by one test; only what it attached is detached."""
+    """Disk images of one test, all files in `folder`; no other image is ever detached."""
 
     def __init__(self, folder):
         self.folder = folder
-        self.attached = []
+        self.mounted = {}  # mount point -> disk
 
     def make(self, name, fs="APFS"):
         image = self.folder / f"{name}.dmg"
-        argv = [
-            "hdiutil",
-            "create",
-            "-size",
-            "12m",
-            "-fs",
-            fs,
-            "-volname",
-            f"tfv{name}",
-            str(image),
-        ]
-        done = subprocess.run(argv, capture_output=True, timeout=120, check=False)
-        if done.returncode:
+        argv = ["create", "-size", "12m", "-fs", fs, "-volname", f"tfv{name}", str(image)]
+        if hdiutil(*argv, check=False).returncode:
             pytest.skip(f"hdiutil cannot make a {fs} image here")
         return image
 
     def attach(self, image, at):
         at.mkdir(exist_ok=True)
-        argv = ["hdiutil", "attach", str(image), "-nobrowse", "-mountpoint", str(at)]
-        self.attached.append(at)  # before the call: a failed attach may have mounted
-        subprocess.run(argv, capture_output=True, timeout=120, check=True)
+        argv = ["attach", str(image), "-nobrowse", "-noverify", "-plist", "-mountpoint", str(at)]
+        self.mounted[at] = whole_disk(plistlib.loads(hdiutil(*argv).stdout)["system-entities"])
 
     def detach(self, at):
-        # only a mount point: any other path could name the volume that holds it
-        if os.path.ismount(at):
-            argv = ["hdiutil", "detach", str(at), "-force"]
-            subprocess.run(argv, capture_output=True, timeout=120, check=True)
-        self.attached.remove(at)
+        self._eject(self.mounted.pop(at), [at])
+
+    def _eject(self, disk, mount_points, check=True):
+        # `hdiutil detach` of a mounted image takes many times longer than these two steps;
+        # if `umount` fails, `-force` still takes the image away
+        for at in mount_points:
+            subprocess.run(["umount", str(at)], capture_output=True, timeout=60, check=False)
+        return hdiutil("detach", disk, "-force", check=check)
+
+    def left(self):
+        """Disk -> mount points of every attached image of this test, as the system lists them."""
+        found = {}
+        for image in plistlib.loads(hdiutil("info", "-plist").stdout)["images"]:
+            if Path(image["image-path"]).is_relative_to(self.folder.resolve()):
+                entities = image.get("system-entities", [])
+                if disk := whole_disk(entities):
+                    found[disk] = [e["mount-point"] for e in entities if "mount-point" in e]
+        return found
+
+    def close(self):
+        """Also what a failed or timed out attach left, with or without a mount point."""
+        deadline = time.monotonic() + 60
+        said = []
+        # a busy system can refuse a detach, or list an image for a moment after it
+        while left := self.left():
+            assert time.monotonic() < deadline, f"still attached: {left}; {said}"
+            said = [self._eject(*item, check=False).stderr for item in left.items()]
+            time.sleep(1)
 
 
 @pytest.fixture
@@ -121,8 +148,7 @@ def images(tmp_path):
     try:
         yield made
     finally:
-        for at in list(made.attached):
-            made.detach(at)
+        made.close()
 
 
 @pytest.fixture
@@ -134,33 +160,73 @@ def root(tmp_path):
 
 
 @pytest.mark.timeout(300)
+def test_a_timed_out_attach_leaves_nothing_attached(images, tmp_path, monkeypatch):
+    image = images.make("one", "HFS+")
+    real = subprocess.run
+
+    def late(argv, **kwargs):
+        done = real(argv, **kwargs)
+        if argv[1] == "attach":
+            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
+        return done
+
+    with monkeypatch.context() as patched:
+        patched.setattr(subprocess, "run", late)
+        with pytest.raises(subprocess.TimeoutExpired):
+            images.attach(image, tmp_path / "mnt")
+    assert images.left()
+    images.close()
+    assert not images.left()
+    assert not os.path.ismount(tmp_path / "mnt")
+
+
+def targets_with_one_inode(one, two):
+    """A folder `target` on both volumes with the same inode number.
+
+    How many inodes a new volume has used for system files differs, so many folders are made on
+    both and a number that both gave out is taken.
+    """
+    made = []
+    for volume_root in (one, two):
+        inodes = {}
+        for n in range(100):
+            folder = volume_root / f"d{n}"
+            folder.mkdir()
+            inodes[folder.stat().st_ino] = folder
+        made.append(inodes)
+    shared = max(made[0].keys() & made[1].keys())
+    made[0][shared].rename(one / "target")
+    made[1][shared].rename(two / "target")
+
+
+@pytest.mark.timeout(300)
 @pytest.mark.parametrize("fs", ["APFS", "HFS+"])
 def test_replug_of_a_real_volume(images, tmp_path, root, fs):
     image, other = images.make("one", fs), images.make("two", fs)
     mnt, mnt2 = tmp_path / "mnt", tmp_path / "mnt2"
+    images.attach(other, mnt2)  # takes the lower device number
     images.attach(image, mnt)
-    (mnt / "target").mkdir()
+    targets_with_one_inode(mnt, mnt2)
     real, key = lock.resolve(mnt / "target")
     made = run.create(root, real, key, overrides={}, private=False)
     made.open_journal().append({"dev": key[0], "ino": 1})
     first = look(mnt)
+    assert first != look(mnt2)
     images.detach(mnt)
+    images.detach(mnt2)
 
-    images.attach(other, mnt2)  # takes the free number
-    images.attach(image, mnt)
+    images.attach(image, mnt)  # the lower number is free now
     new = os.stat(mnt / "target").st_dev
     assert new != key[0], "the number did not change: the test shows nothing"
-    assert look(mnt) == first != look(mnt2)
+    assert look(mnt) == first
     got = run.load(root, made.id)
     assert got.key == (new, key[1])
     assert got.read_journal() == [{"dev": new, "ino": 1}]
 
     # another volume with a folder of the same inode at the same path is not the target
     images.detach(mnt)
-    images.detach(mnt2)
     images.attach(other, mnt)
-    (mnt / "target").mkdir()
-    assert os.stat(mnt / "target").st_ino == key[1], "the inodes differ: the test shows nothing"
+    assert os.stat(mnt / "target").st_ino == key[1]
     with pytest.raises(run.RunError, match="could not be recognised"):
         run.load(root, made.id)
 

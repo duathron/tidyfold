@@ -9,7 +9,7 @@ A device number is not stable: a volume gets another one when it is attached aga
 run is then still the same one if it has the same inode and the volume is recognised
 (`volume.identity`). Every number the run has seen is kept in `target.json`, written before any
 record can carry it, and every read of a record turns these numbers, and no other, into the
-current one (`_current`).
+current one (`_current`). A run that knows its volume takes no folder whose volume shows none.
 
 The answers and the journal are never set aside: a foreign header or a damaged line stops the
 command. The rows are planned data: `open_rows` sets rows of another version or other settings
@@ -117,14 +117,24 @@ def _look(path: str) -> tuple[tuple[int, int], str | None] | None:
         os.close(fd)
 
 
-def _find(root: Path, rel: PurePosixPath, target: _Target, at: str | None) -> tuple[int, int]:
-    """The (dev, ino) that the folder of the run has now, as `at` or its stored path shows it.
+def _real(path: str) -> str | None:
+    try:
+        return os.path.realpath(path)
+    except (OSError, ValueError):
+        return None
 
-    The number of `start` if neither shows it: the caller's identity check then refuses. A new
-    number is stored before it is returned.
+
+def _find(
+    root: Path, rel: PurePosixPath, target: _Target, at: str | None
+) -> tuple[str, tuple[int, int]]:
+    """Where the folder of the run is and its (dev, ino) now, as `at` or its stored path shows it.
+
+    The stored path and the number of `start` if neither shows it: the caller's identity check then
+    refuses. A new number is stored before it is returned.
     """
     foreign = False
-    for path in (at, target.path):
+    named = None if at is None else _real(at)
+    for path in (named, target.path):
         seen = None if path is None else _look(path)
         if seen is None or seen[0][1] != target.ino:
             continue
@@ -132,8 +142,8 @@ def _find(root: Path, rel: PurePosixPath, target: _Target, at: str | None) -> tu
         same = target.volume is not None and found == target.volume
         if key[0] == target.dev:
             # another volume can get the number; only two known identities can tell
-            if same or target.volume is None or found is None:
-                return key
+            if same or target.volume is None:
+                return path, key
             foreign = True
         elif same:
             if key[0] not in target.devs:
@@ -141,12 +151,12 @@ def _find(root: Path, rel: PurePosixPath, target: _Target, at: str | None) -> tu
                     _write_target(root, rel, replace(target, devs=(*target.devs, key[0])))
                 except (OSError, ValueError) as e:
                     raise RunError(_NOT_SAVED) from e
-            return key
-        elif path == at:  # the folder the user named
+            return path, key
+        elif path == named:  # the folder the user named
             raise RunError(_UNKNOWN_VOLUME)
     if foreign:
         raise RunError(_UNKNOWN_VOLUME)
-    return target.dev, target.ino
+    return target.path, (target.dev, target.ino)
 
 
 def _current(run: "Bare", records: list[dict]) -> list[dict]:
@@ -300,6 +310,10 @@ def load_for_undo(root: Path, run_id: str, at: str | os.PathLike | None = None) 
 
     `at`: the folder the command names. It finds the target after a replug also when it was
     renamed or its volume is mounted elsewhere.
+
+    `target` of the result is the real path where the folder was found, else the stored path, at
+    which the folder is then not (`key` is the number of `start`). It is a path, not a proof:
+    open it and compare with `key` before any use.
     """
     if not _ID.fullmatch(run_id):
         raise RunError(_NO_RUN)
@@ -314,8 +328,8 @@ def load_for_undo(root: Path, run_id: str, at: str | os.PathLike | None = None) 
     ):
         raise RunError(_DAMAGED)
     target = _read_target(root, rel)
-    key = _find(root, rel, target, None if at is None else os.fspath(at))
-    return Bare(root, run_id, rel, target.path, key, head["private_names"])
+    path, key = _find(root, rel, target, None if at is None else os.fspath(at))
+    return Bare(root, run_id, rel, path, key, head["private_names"])
 
 
 def load(root: Path, run_id: str) -> Run:
