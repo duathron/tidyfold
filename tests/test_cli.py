@@ -197,7 +197,7 @@ def test_confirm_locks_and_sets_mutating(env):
     assert len(lock_files()) == 1
 
 
-@pytest.mark.parametrize("exc", [FileNotFoundError("x"), RuntimeError("x"), lock.LockBusy("x")])
+@pytest.mark.parametrize("exc", [FileNotFoundError("x"), RuntimeError("x")])
 def test_body_exception_reported(env, exc, capsys):
     folder, build = env
     pkg, mod = build()
@@ -1379,3 +1379,71 @@ def test_emit_utf8_regardless_of_locale():
 def test_emit_bytes_exact(capfdbinary):
     cli.emit({"b": 1, "a": chr(0xE4)})
     assert capfdbinary.readouterr().out == b'{"a": "\xc3\xa4", "b": 1}\n'
+
+
+LOCK_ERRORS = [
+    (
+        lock.LockBusy("/elsewhere"),
+        3,
+        "folder is in use by another run: /elsewhere",
+        "folder is in use by another run",
+    ),
+    (lock.LockError("own lock file lost"), 2, "own lock file lost", "lock error"),
+    (
+        lock.BadTarget("cannot use target folder x"),
+        2,
+        "cannot use target folder x",
+        "target folder unusable",
+    ),
+]
+
+
+@pytest.mark.parametrize(("exc", "code", "plain", "private"), LOCK_ERRORS)
+@pytest.mark.parametrize("flags", [[], ["--private-names"]], ids=["plain", "private"])
+@pytest.mark.parametrize("confirm", [["--confirm"], []], ids=["confirm", "dry"])
+def test_lock_errors_inside_a_command(env, capsys, exc, code, plain, private, flags, confirm):
+    folder, build = env
+    pkg, mod = build()
+
+    def hook(args):
+        raise exc
+
+    mod.HOOK[0] = hook
+    assert main([*flags, "alpha", str(folder), *confirm], package=pkg) == code
+    shown = private if flags else plain
+    assert capsys.readouterr().err == f"tidyfold: {shown}\n"
+    assert MUTATING.get() is False
+    assert probe_free(folder) if confirm else lock_files() == []
+
+
+@pytest.mark.parametrize("flags", [[], ["--private-names"]], ids=["plain", "private"])
+@pytest.mark.parametrize("confirm", [["--confirm"], []], ids=["confirm", "dry"])
+def test_empty_target_is_refused(env, tmp_path, monkeypatch, capsys, flags, confirm):
+    """T31: "" must not become the current folder."""
+    folder, build = env
+    pkg, mod = build()
+    monkeypatch.chdir(folder)
+    assert main([*flags, "alpha", "", *confirm], package=pkg) == 2
+    assert capsys.readouterr().err == "tidyfold: no target folder given\n"
+    assert mod.RECORDS == []
+    assert lock_files() == []
+
+
+KEEP_STATE = one_command(
+    'f = open("%TMP%/state.json", "w")\n'
+    "try:\n"
+    '    cli.emit({"a": 1})\n'
+    "finally:\n"
+    "    f.close()\n"
+    "return 0",
+    head="from tidyfold import cli",
+)
+
+
+@pytest.mark.parametrize(
+    "redirect", ["<&- >&- 2>&-", ">&- 2>&-", "<&- >&-", ">&-"], ids=["all", "12", "01", "1"]
+)
+def test_json_never_lands_in_a_state_file(tmp_path, monkeypatch, redirect):
+    """Row 15: fds 0 to 2 closed at start."""
+    run_through_sh(tmp_path, monkeypatch, KEEP_STATE, redirect)
+    assert (tmp_path / "state.json").read_text() == ""

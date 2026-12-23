@@ -1,6 +1,7 @@
 import http.server
 import json
 import os
+import re
 import socket
 import socketserver
 import subprocess
@@ -452,7 +453,7 @@ def test_spec_ok_duplicates_exact_and_latest():
 
 
 def test_verify_ok():
-    v = backend.verify(SPEC, probe=mp(GOOD))
+    v = backend.verify(SPEC, probe=mp(GOOD), find=lambda: "/x/ollama")
     assert isinstance(v, backend.Verified)
     assert v.spec == SPEC
 
@@ -470,7 +471,7 @@ def test_verified_needs_token():
 def test_verify_probes_when_no_probe():
     payload = {"models": [{"name": "pplx-decider:latest", "size": 9, "capabilities": ["decision"]}]}
     with Srv(fixed(json.dumps(payload).encode())) as s:
-        v = backend.verify(spec_for(s.port))
+        v = backend.verify(spec_for(s.port), find=lambda: "/x/ollama")
     assert isinstance(v, backend.Verified)
 
 
@@ -666,7 +667,8 @@ def test_no_time_left_is_not_ollama(t):
 
 # ---- ask -------------------------------------------------------------------
 
-V = backend.verify(SPEC, probe=mp(GOOD))
+CLI = "/opt/dummy/ollama"
+V = backend.verify(SPEC, probe=mp(GOOD), find=lambda: CLI)
 CHOICES = {"finanzen": "Steuern, Rechnungen", "medien": "Fotos, Videos"}
 Q = "Welche Gruppe?"
 SECRET = b"SECRET-STDERR"
@@ -697,7 +699,7 @@ def test_ask_argv_env_stdin_shape(monkeypatch):
     assert r == backend.Answer("finanzen", 100, None)
     ((argv, kw),) = f.calls
     assert argv == [
-        "ollama",
+        CLI,
         "run",
         "pplx-decider",
         "--nowordwrap",
@@ -716,30 +718,29 @@ def test_ask_argv_env_stdin_shape(monkeypatch):
     assert "shell" not in kw or kw["shell"] is False
 
 
-def test_ask_env_values_from_environment(monkeypatch):
-    monkeypatch.setenv("PATH", "/x/bin")
-    monkeypatch.setenv("HOME", "/h")
+@pytest.mark.parametrize("home, want", [("/h", "/h"), (None, "/")])
+def test_ask_child_environment_is_fixed(monkeypatch, home, want):
+    monkeypatch.setenv("PATH", ".:/x/bin")
+    monkeypatch.setenv("OLLAMA_MODELS", "/planted")
+    monkeypatch.setenv("HTTP_PROXY", "http://planted")
+    if home is None:
+        monkeypatch.delenv("HOME", raising=False)
+    else:
+        monkeypatch.setenv("HOME", home)
     f = Fake()
     backend.ask(V, "yesno", Q, "t", runner=f)
-    env = f.calls[0][1]["env"]
-    assert env["PATH"] == "/x/bin" and env["HOME"] == "/h"
-
-
-def test_ask_env_defaults(monkeypatch):
-    monkeypatch.delenv("PATH", raising=False)
-    monkeypatch.delenv("HOME", raising=False)
-    f = Fake()
-    backend.ask(V, "yesno", Q, "t", runner=f)
-    env = f.calls[0][1]["env"]
-    assert env["PATH"] == "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"
-    assert env["HOME"] == "/"
+    assert f.calls[0][1]["env"] == {
+        "PATH": "/usr/bin:/bin",
+        "HOME": want,
+        "OLLAMA_HOST": "127.0.0.1:11434",
+    }
 
 
 def test_ask_yesno_argv_has_no_choice():
     f = Fake()
     backend.ask(V, "yesno", Q, "t", runner=f)
     assert f.calls[0][0] == [
-        "ollama",
+        CLI,
         "run",
         "pplx-decider",
         "--nowordwrap",
@@ -749,11 +750,108 @@ def test_ask_yesno_argv_has_no_choice():
 
 
 def test_ask_port_in_env():
-    v = backend.verify(BackendSpec("pplx-decider", 4242, "5m"), probe=mp(GOOD))
+    spec = BackendSpec("pplx-decider", 4242, "5m")
+    v = backend.verify(spec, probe=mp(GOOD), find=lambda: CLI)
     f = Fake()
     backend.ask(v, "yesno", Q, "t", runner=f)
     assert f.calls[0][1]["env"]["OLLAMA_HOST"] == "127.0.0.1:4242"
     assert "--keepalive=5m" in f.calls[0][0]
+
+
+OLLAMA_FILE = r"(?:[a-zA-Z]:)?(?:\./|/|\\)[\S\\ ]+?\.(?i:jpg|jpeg|png|webp|wav)\b"
+PATHS = [
+    "/Volumes/x/Pictures/id.png",
+    "./id.JPG",
+    r".\id.jpeg",
+    r"C:\pics\id.webp",
+    "~/voice.wav",
+    "a/b.png",
+    r"\\host\share\id.png",
+]
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_ask_no_path_reaches_the_program(path):
+    assert re.search(OLLAMA_FILE, "see " + path)  # the raw text would attach the file
+    f = Fake(b"a  50%\n")
+    choices = {"a": "see " + path, "b": "y"}
+    backend.ask(V, "choice", "is " + path, "Auszug: " + path + "\n", choices, runner=f)
+    ((argv, kw),) = f.calls
+    sent = kw["input"].decode()
+    for part in [sent, *argv[1:]]:
+        assert "/" not in part and "\\" not in part
+        assert not re.search(OLLAMA_FILE, part)
+    assert sent == "Auszug: " + path.replace("/", " ").replace("\\", " ") + "\n"
+
+
+def test_ask_text_of_only_slashes_is_empty():
+    f = Fake()
+    with pytest.raises(ValueError):
+        backend.ask(V, "yesno", Q, "/\\/", runner=f)
+    assert f.calls == []
+
+
+def _cli(folder, mode=0o755):
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "ollama").write_text("#!/bin/sh\n")
+    (folder / "ollama").chmod(mode)
+    return str(folder / "ollama")
+
+
+def test_program_ignores_relative_path_entries(tmp_path, monkeypatch):
+    monkeypatch.setattr(backend, "_FIXED", ())
+    _cli(tmp_path)
+    _cli(tmp_path / "sub")
+    monkeypatch.chdir(tmp_path)
+    for path in ("", ".", ":", "sub", "sub/..", "./sub"):
+        monkeypatch.setenv("PATH", path)
+        assert backend.find_program() is None, path
+    monkeypatch.setenv("PATH", f".:{tmp_path / 'sub'}")
+    assert backend.find_program() == str(tmp_path / "sub" / "ollama")
+
+
+def test_program_order_and_fixed_places(tmp_path, monkeypatch):
+    (tmp_path / "isdir" / "ollama").mkdir(parents=True)
+    _cli(tmp_path / "noexec", 0o644)
+    first, fixed = _cli(tmp_path / "first"), _cli(tmp_path / "fixed")
+    monkeypatch.setattr(backend, "_FIXED", (str(tmp_path / "gone" / "ollama"), fixed))
+    skipped = f"{tmp_path / 'isdir'}:{tmp_path / 'noexec'}"
+    monkeypatch.setenv("PATH", f"{skipped}:{tmp_path / 'first'}")
+    assert backend.find_program() == first
+    monkeypatch.setenv("PATH", skipped)
+    assert backend.find_program() == fixed
+    monkeypatch.delenv("PATH")
+    assert backend.find_program() == fixed
+
+
+def test_fixed_places_are_absolute():
+    assert "/usr/local/bin/ollama" in backend._FIXED
+    assert "/opt/homebrew/bin/ollama" in backend._FIXED
+    assert "/Applications/Ollama.app/Contents/Resources/ollama" in backend._FIXED
+    assert all(os.path.isabs(p) for p in backend._FIXED)
+
+
+def test_verify_without_a_program(monkeypatch):
+    assert backend.verify(SPEC, probe=mp(GOOD), find=lambda: None) == ["no_program"]
+    monkeypatch.setattr(backend, "_FIXED", ())
+    monkeypatch.setenv("PATH", ".")
+    assert backend.verify(SPEC, probe=mp(GOOD)) == ["no_program"]
+
+
+def test_program_is_resolved_once(monkeypatch):
+    calls = []
+    v = backend.verify(SPEC, probe=mp(GOOD), find=lambda: calls.append(1) or CLI)
+    monkeypatch.setenv("PATH", ".")
+    f = Fake()
+    backend.ask(v, "yesno", Q, "t", runner=f)
+    backend.ask(v, "yesno", Q, "t", runner=f)
+    assert len(calls) == 1 and [c[0][0] for c in f.calls] == [CLI, CLI]
+
+
+def test_handle_without_program_starts_nothing():
+    f = Fake()
+    assert backend.ask(backend.Verified(SPEC, backend._TOKEN), "yesno", Q, "t", runner=f) is None
+    assert f.calls == []
 
 
 @pytest.mark.parametrize("text", ["-rf --verbose " + chr(0) + chr(0xDC80), "x" * 1_000_000, "-x"])
@@ -813,9 +911,16 @@ BAD_OUT = [
 @pytest.mark.parametrize("out, kind", BAD_OUT)
 def test_ask_parse_rejects(out, kind, capsys):
     ch = CHOICES if kind == "choice" else None
-    assert backend.ask(V, kind, Q, "t", ch, runner=Fake(out)) is None
+    assert backend.ask(V, kind, Q, "t", ch, runner=Fake(out)) is backend.UNUSABLE
     cap = capsys.readouterr()
     assert "SECRET-STDERR" not in cap.out + cap.err
+
+
+def test_unusable_has_no_truth_value():
+    with pytest.raises(TypeError):
+        bool(backend.UNUSABLE)
+    assert repr(backend.UNUSABLE) == "UNUSABLE"
+    assert not isinstance(backend.UNUSABLE, str)
 
 
 def test_ask_nonzero_rc():
@@ -880,10 +985,12 @@ def test_ask_bad_arguments(kind, choices, q, text):
 def test_ask_choice_bounds_ok():
     f = Fake(b"l0  50%\n")
     two = {"a": "x", "b": "y"}
-    assert backend.ask(V, "choice", Q, "t", two, runner=Fake(b"a  50%\n")) is not None
+    ok = backend.Answer
+    assert type(backend.ask(V, "choice", Q, "t", two, runner=Fake(b"a  50%\n"))) is ok
     many = {f"l{i}": "x" for i in range(26)}
-    assert backend.ask(V, "choice", Q, "t", many, runner=f) is not None
-    assert backend.ask(V, "choice", Q, "t", {"a" * 24: "x", "b": "y"}, runner=Fake(b"b  1%\n"))
+    assert type(backend.ask(V, "choice", Q, "t", many, runner=f)) is ok
+    last = backend.ask(V, "choice", Q, "t", {"a" * 24: "x", "b": "y"}, runner=Fake(b"b  1%\n"))
+    assert type(last) is ok
 
 
 def test_ask_secret_not_in_result_or_output(capsys):

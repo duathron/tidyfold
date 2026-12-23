@@ -259,6 +259,12 @@ SHAPE_CASES = {
     "empty-sample": fake("pass", sample="lambda d: []"),
     "wrong-first-token": fake("pass", sample='lambda d: [["other", str(d)]]'),
     "no-confirm": fake("pass", mutating=True, sample=PLAIN_SAMPLE),
+    "empty-argv": fake("pass", sample='lambda d: [[], ["alpha", str(d)]]'),
+    "confirm-only-in-a-set-up-step": fake(
+        "pass",
+        mutating=True,
+        sample='lambda d: [["other", "--confirm"], ["alpha", str(d)]]',
+    ),
 }
 
 
@@ -847,7 +853,7 @@ FORMAT_CASES = {
     "wrong-first-token": (
         fake("pass", sample='lambda d: [["other", str(d)]]'),
         False,
-        ["sample-shape: alpha (plain) argv must start with the command name"],
+        ["sample-shape: alpha (plain) sample must run the command itself"],
     ),
     "no-confirm": (
         fake("pass", mutating=True, sample=PLAIN_SAMPLE),
@@ -1562,6 +1568,7 @@ WITNESS_LIMITS_NOW = (
         "process arguments, exit codes, extended attributes, system services and processes "
         "that hide the marker or do not show it yet (while starting a program) are not checked"
     ),
+    "the model and the approval dialog are stand-ins: what the real ones get or show is not checked",
 )
 
 
@@ -1889,3 +1896,102 @@ def test_fixture_batch_error_is_raised(tmp_path, monkeypatch):
         leakfix.make_fixture(tmp_path / "f")
     assert refused
     assert all("-batch" in name for name in refused)
+
+
+# ---------------------------------------------------------------- set-up steps and the driver
+
+STEPS = """
+from tidyfold import cli
+
+def register(sub):
+    p = sub.add("start", mutating=False, help="x", sample=lambda d: [["start"]], shows_names=False)
+    p.set_defaults(func=lambda args: cli.emit({"id": next(IDS)}) or 0)
+    a = sub.add("alpha", mutating=False, help="x", sample=lambda d: SAMPLE, shows_names=False)
+    a.add_argument("run")
+    a.set_defaults(func=lambda args: 0 if args.run == WANTED else 7)
+
+IDS = iter(["first"])
+"""
+
+
+def steps(sample: str, wanted: str = "first") -> str:
+    return STEPS + f"\nSAMPLE = {sample}\nWANTED = {wanted!r}\n"
+
+
+HASH_STEPS = """import tidyfold.cli as cli
+
+def register(sub):
+    p = sub.add("list", mutating=False, help="x", sample=lambda d: [["list"]], shows_names=False)
+    p.set_defaults(func=lambda args: cli.emit({"hash": "abc"}) or 0)
+    q = sub.add("plain", mutating=False, help="x", sample=lambda d: [["plain"]], shows_names=False)
+    q.set_defaults(func=lambda args: cli.emit({"other": 1}) or 0)
+    a = sub.add("alpha", mutating=False, help="x", sample=lambda d: SAMPLE, shows_names=False)
+    a.add_argument("value")
+    a.set_defaults(func=lambda args: 0 if args.value == WANTED else 7)
+"""
+
+
+def hash_steps(sample: str, wanted: str = "abc") -> str:
+    return HASH_STEPS + f"\nSAMPLE = {sample}\nWANTED = {wanted!r}\n"
+
+
+STEP_CASES = {
+    "hash-replaced": (hash_steps('[["list"], ["plain"], ["alpha", "{hash}"]]'), []),
+    "hash-other-value": (
+        hash_steps('[["list"], ["alpha", "{hash}"]]', "abd"),
+        ["sample-failed: alpha (plain) rc=7"],
+    ),
+    "no-hash-step": (
+        hash_steps('[["plain"], ["alpha", "{hash}"]]'),
+        ["sample-failed: alpha (plain) no hash"],
+    ),
+    "token-replaced": (steps('[["start"], ["alpha", "{run}"]]'), []),
+    "token-inside-an-argument": (steps('[["start"], ["alpha", "x-{run}"]]', "x-first"), []),
+    "other-value": (
+        steps('[["start"], ["alpha", "{run}"]]', "second"),
+        ["sample-failed: alpha (plain) rc=7"],
+    ),
+    "no-start-step": (
+        steps('[["alpha", "{run}"]]'),
+        ["sample-failed: alpha (plain) no run id"],
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(STEP_CASES))
+def test_witness_set_up_steps_and_the_run_token(tmp_path, monkeypatch, case):
+    source, expected = STEP_CASES[case]
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, source)
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=False)
+    assert [x for x in v if " alpha " in x] == expected
+
+
+MODEL = (
+    "from tidyfold import backend\n"
+    "spec = backend.BackendSpec('pplx-decider', 1, '1m')\n"
+    "assert backend.version(spec).status == 'ok'\n"
+    "handle = backend.verify(spec)\n"
+    "got = backend.ask(handle, 'choice', 'q', 't', {'aa': 'x', 'bb': 'y'})\n"
+    "assert (got.label, got.pct) == ('aa', 90)\n"
+    "assert backend.ask(handle, 'yesno', 'q', 't').p_yes == 90"
+)
+
+
+def test_driver_answers_for_the_model(tmp_path, monkeypatch):
+    """Port 1 has no server: without the stand-ins the command fails."""
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(MODEL))
+    assert run_witness(tmp_path, pkg_dir, pkg_name, private=True) == (1, [])
+
+
+@pytest.mark.parametrize("program", ["ollama", "/usr/bin/osascript"])
+def test_driver_refuses_the_real_programs(tmp_path, monkeypatch, program):
+    body = f"subprocess.run([{program!r}, '--version'], capture_output=True)"
+    pkg_dir, pkg_name = make_package(tmp_path, monkeypatch, fake(body))
+    _n, v = run_witness(tmp_path, pkg_dir, pkg_name, private=True)
+    assert v == ["sample-failed: alpha (private) rc=1"]
+
+
+def test_real_registry_samples_reach_start(tmp_path):
+    """Row 12: `start` has a sample, and it succeeds with the real command."""
+    command = next(c for c in cli.iter_commands() if c.name == "start")
+    assert [a[0] for a in command.sample(tmp_path)] == ["start"]

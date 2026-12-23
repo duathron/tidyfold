@@ -1,11 +1,13 @@
+import ast
 import hashlib
 import json
 import os
+from pathlib import Path
 
 import pytest
 
-from tidyfold import view
-from tidyfold.config import ConfigError, effective
+from tidyfold import config, view
+from tidyfold.config import ConfigError, effective, load
 
 LITERAL = {
     "model": "pplx-decider",
@@ -185,3 +187,92 @@ def test_config_error_is_user_error():
 
 def test_config_error_private_text():
     assert ConfigError.private_text == "settings are not valid"
+
+
+# ---- load: the data directory's settings
+
+
+def settings(root: Path) -> Path:
+    (root / "data").mkdir(exist_ok=True)
+    return root / "data" / "config.json"
+
+
+def refused(root: Path, overrides=None) -> str:
+    with pytest.raises(ConfigError) as info:
+        load(root, overrides or {})
+    assert str(root) not in str(info.value)
+    return str(info.value)
+
+
+def test_load_missing_file_means_defaults(tmp_path):
+    assert load(tmp_path / "root", {}) == effective(None, {})
+
+
+def test_load_reads_the_file_and_applies_overrides(tmp_path):
+    settings(tmp_path).write_text('{"max_depth": 2, "fill_threshold": 7}')
+    got = load(tmp_path, {"fill_threshold": 9})
+    assert (got.values["max_depth"], got.values["fill_threshold"]) == (2, 9)
+
+
+@pytest.mark.parametrize("kind", ["link", "dangling", "dir", "fifo"])
+def test_load_refuses_what_is_not_a_regular_file(tmp_path, kind):
+    path = settings(tmp_path)
+    (tmp_path / "real.json").write_text("{}")
+    if kind == "link":
+        os.symlink(tmp_path / "real.json", path)
+    elif kind == "dangling":
+        os.symlink(tmp_path / "nowhere", path)
+    elif kind == "dir":
+        path.mkdir()
+    else:
+        os.mkfifo(path)
+    assert refused(tmp_path) == "data/config.json: cannot read settings: OSError"
+
+
+@pytest.mark.parametrize(
+    "content", ["[", "[]", '{"nope": 1}', '{"max_depth": 9}'], ids=["json", "root", "key", "value"]
+)
+def test_load_errors_name_the_relative_file(tmp_path, content):
+    settings(tmp_path).write_text(content)
+    assert "data/config.json" in refused(tmp_path)
+
+
+def test_load_override_errors_name_overrides(tmp_path):
+    assert refused(tmp_path, {"max_depth": 9}).endswith("(in overrides)")
+
+
+def effective_users(source: str) -> list[int]:
+    """Lines that reach `config.effective`: as an attribute of `config` or by import."""
+    lines = []
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Attribute) and node.attr == "effective":
+            base = node.value
+            name = base.attr if isinstance(base, ast.Attribute) else getattr(base, "id", None)
+            if name == "config":
+                lines.append(node.lineno)
+        elif isinstance(node, ast.ImportFrom) and (node.module or "").endswith("config"):
+            lines += [node.lineno for a in node.names if a.name in ("effective", "*")]
+    return lines
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "config.effective(None, {})",
+        "tidyfold.config.effective(None, {})",
+        "f = config.effective",
+        "from tidyfold.config import effective as e",
+        "from .config import *",
+    ],
+)
+def test_effective_scan_finds(source):
+    assert effective_users(source) == [1]
+
+
+def test_only_load_calls_effective():
+    package = Path(config.__file__).parent
+    modules = [p for p in package.rglob("*.py") if p.name != "config.py"]
+    assert modules
+    assert {
+        p.name: effective_users(p.read_text()) for p in modules if effective_users(p.read_text())
+    } == {}

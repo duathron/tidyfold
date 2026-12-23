@@ -462,3 +462,89 @@ def test_open_fd_fsyncs_dir_on_create_only(root, monkeypatch):
     assert seen == [True]
     os.close(datafs.open_fd(root, LOCK, create=True))
     assert seen == [True]
+
+
+# ---- create_new
+
+NEW = PurePosixPath("data/f")
+
+
+def test_create_new_writes_one_private_file(root):
+    w = datafs.create_new(root, NEW, b"hello")
+    st = os.stat(w.path)
+    assert w.path == root / "data" / "f"
+    assert w.path.read_bytes() == b"hello"
+    assert (mode(w.path), st.st_nlink) == (0o600, 1)
+    assert w.identity == (st.st_dev, st.st_ino)
+    assert os.listdir(root / "data") == ["f"]
+
+
+@pytest.mark.parametrize("kind", ["file", "empty", "dir", "link", "dangling"])
+def test_create_new_never_replaces(root, tmp_path, kind):
+    p = root / "data" / "f"
+    (tmp_path / "t").write_text("t")
+    if kind in ("file", "empty"):
+        p.write_text("mine" if kind == "file" else "")
+    elif kind == "dir":
+        p.mkdir()
+    else:
+        p.symlink_to(tmp_path / ("t" if kind == "link" else "nowhere"))
+    before = os.lstat(p)
+    with pytest.raises(FileExistsError):
+        datafs.create_new(root, NEW, b"new")
+    after = os.lstat(p)
+    assert (before.st_ino, before.st_size) == (after.st_ino, after.st_size)
+    assert (tmp_path / "t").read_text() == "t"
+    assert not (tmp_path / "nowhere").exists()
+    assert os.listdir(root / "data") == ["f"]
+
+
+def test_create_new_file_appearing_before_the_last_step_stays(root, monkeypatch):
+    real = os.link
+
+    def appear(src, dst):
+        Path(dst).write_bytes(b"theirs")
+        real(src, dst)
+
+    monkeypatch.setattr(datafs.os, "link", appear)
+    with pytest.raises(FileExistsError):
+        datafs.create_new(root, NEW, b"new")
+    assert (root / "data" / "f").read_bytes() == b"theirs"
+    assert os.listdir(root / "data") == ["f"]
+
+
+@pytest.mark.parametrize("step", ["durable_fsync", "link"])
+def test_create_new_failure_leaves_nothing(root, monkeypatch, step):
+    def boom(*a, **k):
+        raise OSError("boom")
+
+    monkeypatch.setattr(datafs if step == "durable_fsync" else datafs.os, step, boom)
+    with pytest.raises(OSError, match="boom"):
+        datafs.create_new(root, NEW, b"new")
+    assert os.listdir(root / "data") == []
+
+
+def test_create_new_fsync_order(root, monkeypatch):
+    calls = []
+    orig = datafs.durable_fsync
+
+    def spy(fd):
+        st = os.fstat(fd)
+        if stat.S_ISREG(st.st_mode):
+            calls.append("file")
+        else:
+            calls.append(("dir", os.listdir(root / "data")))
+        orig(fd)
+
+    monkeypatch.setattr(datafs, "durable_fsync", spy)
+    datafs.create_new(root, NEW, b"x")
+    assert calls == ["file", ("dir", ["f"])]
+
+
+@pytest.mark.parametrize("rel", ["x/f", "data/../f", "data"])
+def test_create_new_bad_rel(root, rel):
+    (root / "x").mkdir()
+    with pytest.raises(ValueError):
+        datafs.create_new(root, PurePosixPath(rel), b"x")
+    assert not (root / "x" / "f").exists()
+    assert not (root / "f").exists()

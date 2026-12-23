@@ -447,8 +447,21 @@ def test_anomalies_fold_twin():
     assert scan.anomalies("Rechnung_2024-03.pdf") is False
 
 
-def test_anomalies_flags_decomposed_accent():
-    assert scan.anomalies("e" + chr(0x301) + ".txt") is True
+def test_anomalies_accepts_a_decomposed_accent():
+    assert scan.anomalies("U" + chr(0x308) + "bersicht.txt") is False
+    assert scan.anomalies("e" + chr(0x301) + ".txt") is False
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "q" + chr(0x301) + ".txt",  # a mark that does not compose
+        chr(0x301) + ".txt",
+        "U" + chr(0x308) + chr(0x202E) + ".txt",
+    ],
+)
+def test_anomalies_keeps_what_does_not_compose(name):
+    assert scan.anomalies(name) is True
 
 
 def test_scan_rows_and_counts_literal(tmp_path, capfdbinary, monkeypatch):

@@ -17,6 +17,14 @@ _VERSION = r"[0-9]{1,4}\.[0-9]{1,4}\.[0-9]{1,6}(-[0-9A-Za-z.]{1,32})?"
 _TOKEN = object()
 _LABEL = r"[a-z][a-z0-9_]{0,23}"
 _ANSWER = r"(\S+) +([0-9]{1,3})%\n?"
+# where Ollama installs its CLI: the macOS app and Homebrew, the Linux install script and packages
+_FIXED = (
+    "/usr/local/bin/ollama",
+    "/opt/homebrew/bin/ollama",
+    "/usr/bin/ollama",
+    "/Applications/Ollama.app/Contents/Resources/ollama",
+)
+_CHILD_PATH = "/usr/bin:/bin"
 
 
 @dataclass(frozen=True)
@@ -159,10 +167,21 @@ def spec_ok(spec: BackendSpec, models_probe: Probe) -> list[str]:
     return problems
 
 
+def find_program() -> str | None:
+    """The `ollama` CLI by absolute path: absolute PATH entries, then the fixed places.
+
+    An empty or relative entry would start a file that came with the current folder.
+    """
+    entries = os.environ.get("PATH", "").split(os.pathsep)
+    found = [os.path.join(d, "ollama") for d in entries if os.path.isabs(d)]
+    return next((p for p in (*found, *_FIXED) if os.path.isfile(p) and os.access(p, os.X_OK)), None)
+
+
 @dataclass(frozen=True)
 class Verified:
     spec: BackendSpec
     _token: object
+    program: str | None = None
 
     def __post_init__(self) -> None:
         if self._token is not _TOKEN:
@@ -170,13 +189,16 @@ class Verified:
 
 
 def verify(
-    spec: BackendSpec, *, timeout: float = 3.0, probe: Probe | None = None
+    spec: BackendSpec, *, timeout: float = 3.0, probe: Probe | None = None, find=None
 ) -> Verified | list[str]:
     p = probe if probe is not None else models(spec, timeout=timeout)
     problems = spec_ok(spec, p)
     if problems:
         return problems
-    return Verified(spec, _TOKEN)
+    program = (find or find_program)()
+    if program is None:
+        return ["no_program"]
+    return Verified(spec, _TOKEN, program)
 
 
 @dataclass(frozen=True)
@@ -186,10 +208,36 @@ class Answer:
     p_yes: int | None
 
 
+class Unusable:
+    """The model ran, but its output is not one offered label with 0 to 100 percent.
+
+    Test with `is UNUSABLE`: it has no truth value, so it cannot pass as an answer or as None.
+    """
+
+    def __bool__(self) -> bool:
+        raise TypeError("UNUSABLE has no truth value")
+
+    def __repr__(self) -> str:
+        return "UNUSABLE"
+
+
+UNUSABLE = Unusable()
+
+
 def _line(value: object, what: str) -> str:
     if not isinstance(value, str) or not value or any(c in value for c in "\x00\n\r"):
         raise ValueError(f"{what}: must be a non-empty single-line string")
     return value
+
+
+def _no_paths(value: str) -> str:
+    """No "/" and no "\\" in anything the model is shown.
+
+    `ollama run` attaches every existing picture or sound file whose path it finds in the piped
+    text (`extractFileNames`, cmd/interactive.go, v0.40.25); every match of its pattern needs
+    one of the two. Questions and descriptions are not scanned there; they are cleaned as well.
+    """
+    return value.replace("/", " ").replace("\\", " ")
 
 
 def ask(
@@ -201,7 +249,8 @@ def ask(
     *,
     timeout: float = 300.0,
     runner=subprocess.run,
-) -> Answer | None:
+) -> Answer | Unusable | None:
+    """None: no answer (not started, timeout, exit code not 0). UNUSABLE: see `Unusable`."""
     if type(verified) is not Verified:
         raise TypeError("ask needs a Verified handle from verify()")
     if kind not in ("choice", "yesno"):
@@ -211,17 +260,20 @@ def ask(
             raise ValueError("yesno takes no choices")
     elif choices is None or not 2 <= len(choices) <= 26:
         raise ValueError("choice needs 2 to 26 choices")
-    _line(question, "question")
+    question = _no_paths(_line(question, "question"))
     pairs = []
     for label, desc in (choices or {}).items():
         if not isinstance(label, str) or not re.fullmatch(_LABEL, label, re.ASCII):
             raise ValueError("bad choice label")
-        pairs.append(f"--choice={label}={_line(desc, 'description')}")
-    if not isinstance(text, str) or not text.strip():
+        pairs.append(f"--choice={label}={_no_paths(_line(desc, 'description'))}")
+    if not isinstance(text, str) or not _no_paths(text).strip():
         raise ValueError("text must be non-empty")
+    text = _no_paths(text)
+    if verified.program is None:
+        return None
     spec = verified.spec
     argv = [
-        "ollama",
+        verified.program,
         "run",
         spec.model,
         "--nowordwrap",
@@ -230,7 +282,7 @@ def ask(
         *pairs,
     ]
     env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin:/usr/local/bin:/opt/homebrew/bin"),
+        "PATH": _CHILD_PATH,
         "HOME": os.environ.get("HOME", "/"),
         "OLLAMA_HOST": f"127.0.0.1:{spec.port}",
     }
@@ -245,18 +297,20 @@ def ask(
         )
     except (subprocess.SubprocessError, OSError, ValueError):
         return None
-    if done.returncode != 0 or not isinstance(done.stdout, bytes):
+    if done.returncode != 0:
         return None
+    if not isinstance(done.stdout, bytes):
+        return UNUSABLE
     try:
         out = done.stdout.decode("utf-8")
     except UnicodeDecodeError:
-        return None
+        return UNUSABLE
     m = re.fullmatch(_ANSWER, out, re.ASCII)
     if m is None or int(m.group(2)) > 100:
-        return None
+        return UNUSABLE
     label, pct = m.group(1), int(m.group(2))
     offered = {"yes", "no"} if kind == "yesno" else set(choices)
     if label not in offered:
-        return None
+        return UNUSABLE
     p_yes = (pct if label == "yes" else 100 - pct) if kind == "yesno" else None
     return Answer(label, pct, p_yes)
