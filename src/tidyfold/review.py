@@ -63,6 +63,12 @@ _FOREIGN = (
     "missing or damaged); run `review RUN --discard-edits` to set it aside, then edit the new one"
 )
 _NO_FILE = "there is no review file; run `review RUN`"
+_NO_FILE_HALF_READ = "there is no review file; run `review RUN --discard-edits`"
+_READING = "reading"  # key of the copy while `--from-file` stores what the file says
+_HALF_READ = (
+    "an `answer RUN --from-file` did not take the whole file; run it again, or run "
+    "`review RUN --discard-edits`"
+)
 
 
 class ReviewError(view.UserError):
@@ -84,12 +90,25 @@ class EditedFile(UnreadEdits):
     private_text: ClassVar[str] = _EDITED
 
 
+class HalfRead(UnreadEdits):
+    private_text: ClassVar[str] = _HALF_READ
+
+
 class UnreadableFile(UnreadEdits):
     private_text: ClassVar[str] = _UNREADABLE
 
 
 class ForeignFile(UnreadEdits):
     private_text: ClassVar[str] = _FOREIGN
+
+
+class CopyBlocked(ReviewError):
+    private_text: ClassVar[str] = (
+        "private/review.sent.json is not a file; rename it, then run `review RUN` again"
+    )
+
+    def __init__(self) -> None:
+        super().__init__(type(self).private_text)
 
 
 class FileRefused(ReviewError):
@@ -248,7 +267,8 @@ def effective_rows(run: runs.Run, include_done: bool = False) -> list[plan.Row]:
     folder is not entered any more), "destination_protected" (a folder on the way to `dst` is
     protected now) or the reason `plan` leaves the entry out. A folder that is
     entered drops out. Without `include_done` moved rows are left out, and of two rows for one
-    path only the newer one counts.
+    path only the newer one counts. A "gone" row is left out if another row stands for the same
+    object (dev, ino).
 
     With `include_done` (for reports only) moved rows are returned unjudged, and if the target
     folder is gone or replaced all rows are, without a problem; `folder_there` says so.
@@ -256,7 +276,7 @@ def effective_rows(run: runs.Run, include_done: bool = False) -> list[plan.Row]:
     answers = runs.entry_answers(run)
     lists = _lists(run)
     journal = run.read_journal()
-    rows = plan.rows(run)
+    rows = every = plan.rows(run)
     moved = {row.n for row in rows if plan.state(row, journal) == "moved"}
     if not include_done:
         newest = {row.src: row.n for row in rows}  # `plan.rows` is ordered by n
@@ -266,6 +286,10 @@ def effective_rows(run: runs.Run, include_done: bool = False) -> list[plan.Row]:
     if not pairs or (include_done and not folder_there(run)):
         return merged
     judged = _judged(run, pairs)
+    # after levels and undo one object has several rows: an old one of them is not "gone"
+    there = {(r.dev, r.ino) for r in judged if r.problem != "gone"}
+    there |= {(r.dev, r.ino) for r in every if r.n in moved}
+    judged = [r for r in judged if r.problem != "gone" or (r.dev, r.ino) not in there]
     done = [new for new in merged if new.n in moved]
     return sorted([*judged, *done], key=lambda row: row.n)
 
@@ -377,17 +401,33 @@ def _write_files(run: runs.Run, checked: Sequence[plan.Row]) -> None:
         raise ReviewError("cannot write the review file") from e
 
 
+def _mark_as_being_read(run: runs.Run, sent: dict, changed: set[int]) -> None:
+    """The copy gets the key `reading`: the numbers of the rows the file changes.
+
+    While it is there the file counts as unread, whatever it holds, until `--from-file` or
+    `review` writes both files again.
+    """
+    data = _json_bytes({**sent, _READING: sorted(changed)})
+    try:
+        datafs.atomic_write(run.root, _private(run, _SENT), data)
+    except (OSError, ValueError) as e:
+        raise ReviewError("cannot write the review file") from e
+
+
 def _read_review(run: runs.Run, name: str) -> dict | None:
     """One of the two files; None if it is missing, ValueError if it is not of the shape."""
     got = datafs.read(run.root, _private(run, name))
     if got is None:
         return None
     obj = strictjson.loads(got[0].removeprefix(_BOM))  # editors add it; CRLF is JSON blank space
+    mark = {_READING} if name == _SENT else set()  # only the copy may carry it
     if (
         not isinstance(obj, dict)
-        or obj.keys() != {"token", "rows"}
+        or obj.keys() - mark != {"token", "rows"}
         or type(obj["token"]) is not str
         or not isinstance(obj["rows"], list)
+        or not isinstance(obj.get(_READING, []), list)
+        or any(type(n) is not int for n in obj.get(_READING, []))
     ):
         raise ValueError("not a review file")
     return obj
@@ -399,7 +439,17 @@ def _same(a: object, b: object) -> bool:
 
 
 def _unread(run: runs.Run) -> type[UnreadEdits] | None:
-    """Why `review.json` must not be passed over, or None. Only a missing file is no edit."""
+    """Why `review.json` must not be passed over, or None.
+
+    A copy with the mark of an unfinished `--from-file` is reason enough. Else only a missing
+    file is no edit.
+    """
+    try:
+        sent = _read_review(run, _SENT)
+    except (OSError, ValueError):
+        sent = None
+    if sent is not None and _READING in sent:
+        return HalfRead
     broken = False
     try:
         edited = _read_review(run, _FILE)
@@ -407,10 +457,6 @@ def _unread(run: runs.Run) -> type[UnreadEdits] | None:
         edited, broken = None, True
     if edited is None and not broken:
         return None
-    try:
-        sent = _read_review(run, _SENT)
-    except (OSError, ValueError):
-        sent = None
     if sent is None:
         return ForeignFile
     if broken:
@@ -493,20 +539,38 @@ def _load(args: argparse.Namespace) -> runs.Run:
     return run
 
 
+def _check_copy(run: runs.Run) -> None:
+    """`review` could not write over a copy that is no file: say so before anything is moved."""
+    try:
+        mode = os.lstat(run.root / _private(run, _SENT)).st_mode
+    except OSError:
+        return
+    if not stat.S_ISREG(mode):
+        raise CopyBlocked
+
+
 def _review(args: argparse.Namespace) -> int:
     run = _load(args)
     with plan.hold(run):
+        _check_copy(run)
         aside = None
-        if args.discard_edits and _unread(run) is not None:
+        kept = run.root / _private(run, _FILE)
+        discarding = args.discard_edits and _unread(run) is not None
+        if discarding and os.path.lexists(kept):
             try:
                 aside = datafs.move_aside(run.root, _private(run, _FILE), "discarded")
             except (OSError, ValueError) as e:
                 raise ReviewError(
                     "cannot move private/review.json aside; rename it yourself"
                 ) from e
-        refuse_unread_edits(run)
+        if not discarding:
+            refuse_unread_edits(run)
         checked = check(run)
-        refuse_unread_edits(run)  # saved while the folder was looked at
+        # saved while the folder was looked at
+        if not discarding:
+            refuse_unread_edits(run)
+        elif os.path.lexists(kept):
+            raise _unread(run) or ForeignFile
         _write_files(run, checked)
         done = _summary(run, checked, args.view)
         if aside is not None:
@@ -603,9 +667,10 @@ def _from_file(run: runs.Run) -> dict:
     try:
         edited = _read_review(run, _FILE)
     except (OSError, ValueError) as e:
-        raise (_unread(run) or UnreadableFile) from e
+        found = _unread(run)
+        raise (found if found not in (None, HalfRead) else UnreadableFile) from e
     if edited is None:
-        raise ReviewError(_NO_FILE)
+        raise ReviewError(_NO_FILE if _unread(run) is None else _NO_FILE_HALF_READ)
     try:
         sent = _read_review(run, _SENT)
     except (OSError, ValueError) as e:
@@ -617,6 +682,8 @@ def _from_file(run: runs.Run) -> dict:
     rows = {row.n: row for row in effective_rows(run)}
     lists = _lists(run)
     answers = []
+    # rows an unfinished call changed: what is stored for them may differ from `old`
+    changed = set(sent.get(_READING, []))
     try:
         for new, old in zip(edited["rows"], sent["rows"], strict=True):
             n = old["n"]
@@ -627,8 +694,9 @@ def _from_file(run: runs.Run) -> dict:
             ):
                 raise FileRefused(f"row {n}: only the field `to` may be changed")
             to = new["to"]
-            if _same(to, old["to"]):
+            if n not in changed and _same(to, old["to"]):
                 continue
+            changed.add(n)
             row = rows.get(n)
             if row is None:  # a number is never used twice, so the row of `n` is the one reviewed
                 raise RowOutdated(int(n), "the plan changed")
@@ -647,6 +715,8 @@ def _from_file(run: runs.Run) -> dict:
         raise
     except (KeyError, TypeError, ValueError) as e:  # the copy is not what `review` wrote
         raise ForeignFile from e
+    if changed:
+        _mark_as_being_read(run, sent, changed)
     for row, action, dst in answers:
         runs.record_entry(run, row.src, row.dev, row.ino, action, dst)
     checked = check(run)
