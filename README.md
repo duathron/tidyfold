@@ -135,7 +135,9 @@ category list names.
 ./bin/tidyfold report RUN
 ```
 
-`./bin/tidyfold report` without `RUN` lists the runs, to find an earlier one.
+`report RUN` says where the run stands; only `moved` means that nothing planned is left.
+`./bin/tidyfold report` without `RUN` lists the newest 50 runs, to find an earlier one; with
+`--all` it lists every run.
 
 Optional: subfolders for full folders, and identical files. `REL` is a category folder, `list.json`
 a list of at least two `{"name": ..., "description": ...}`. After `answer`, run `plan`, `review`,

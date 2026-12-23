@@ -41,7 +41,17 @@ and `problems` of `plan` and `report`. In `left`, `now` is where the entry is (`
 | `folder_mode_differs` | a restored folder has other permissions | set them as they were, run `undo` again |
 | `stranded` | a step could not be taken back | do not move things by hand; show `now` to the user |
 | `unsettled` | an earlier stopped step cannot be judged | check `now` and the old place by hand |
-| `unsettled_replaced` | after a stop another object lies at that place | check it; the original is elsewhere |
+| `unsettled_replaced` | after a stop, another object lies there; an app may have saved the file anew | the file is where `now` says; repeating does not help; check it, keep it or move it by hand |
+
+## Folders that `levels` did not count
+
+In `not_counted` of `levels`.
+
+| Code | What happened | What the user can do |
+| :- | :- | :- |
+| `refused` | the folder is protected or was replaced | look at that folder |
+| `not_a_folder` | a file or link has the name of the folder | rename it |
+| `unreadable` | the folder cannot be read | give read permission |
 
 ## Why the model or the plan asks
 

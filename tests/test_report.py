@@ -205,7 +205,7 @@ def test_partly_moved(root, target, capfd):
     call(capfd, "move", str(target), "--run", run.id, "--confirm")
     out = report(capfd, run)
     assert (out["state"], out["moved"]["count"], out["open"]["examples"]) == (
-        "moved",
+        "partly_moved",
         2,
         ["zqbrief.txt"],
     )
@@ -532,6 +532,10 @@ def test_an_opened_folder_that_move_removed_is_not_gone(root, target, capfd):
     assert done["folders_removed"] == 1
     out = report(capfd, run)
     assert (out["gone"]["count"], out["moved"]["count"]) == (0, 4)
+    assert out["state"] == "moved"  # the opened folder itself is nothing left to do
+    undo(capfd, run, target)  # the folder made again is another object
+    out = report(capfd, run)
+    assert (out["open"]["count"], out["stale"]["count"], out["gone"]["count"]) == (4, 0, 0)
 
 
 def test_taken_back_entries_without_an_older_row_are_not_gone(
@@ -565,6 +569,20 @@ def test_an_entry_renamed_by_hand_and_moved_again_is_one(root, target, capfd, tm
     assert (target / "Papiere/Briefe/zqanders.txt").exists()
     out = report(capfd, run)
     assert (out["moved"]["count"], out["gone"]["count"]) == (3, 0)
+    assert out["moved_missing"]["count"] == 0
+    undo(capfd, run, target)  # the first move of the renamed file cannot be taken back
+    out = report(capfd, run)
+    assert (out["moved"]["count"], out["moved_missing"]["count"]) == (0, 0)
+    assert (out["moved_back"]["count"], out["gone"]["count"]) == (3, 0)
+
+
+def test_two_hard_links_that_are_both_gone_are_two_missing(root, target, capfd, tmp_path):
+    os.link(target / "zqfoto.jpg", target / "zzfoto.jpg")
+    run = make(root, target)
+    moved(capfd, run, target)
+    for name in ("zqfoto.jpg", "zzfoto.jpg"):
+        (target / "Medien" / name).rename(tmp_path / name)
+    assert report(capfd, run)["moved_missing"]["count"] == 2
 
 
 def test_a_replaced_file_has_one_row(root, target, capfd):
@@ -609,7 +627,15 @@ def test_a_move_stopped_between_two_entries_is_not_finished(root, target, capfd,
     stop_after_first(monkeypatch, "move")
     call(capfd, "move", str(target), "--run", run.id, "--confirm", code=130)
     out = report(capfd, run)
-    assert (out["state"], out["waiting"], out["moved"]["count"]) == ("moved", 2, 1)
+    assert (out["state"], out["waiting"], out["moved"]["count"]) == ("partly_moved", 2, 1)
+    assert call(capfd, "report")["runs"][0]["state"] == "partly_moved"
+    lists = (root / "data" / "categories.json").read_text()
+    (root / "data" / "categories.json").write_text(
+        json.dumps([{**c, "name": f"Neu{c['name']}"} for c in CATS])
+    )
+    out = report(capfd, run)
+    assert (out["state"], out["waiting"]) == ("partly_moved", 1)  # one approval no longer holds
+    (root / "data" / "categories.json").write_text(lists)
     call(capfd, "move", str(target), "--run", run.id, "--confirm")
     out = report(capfd, run)
     assert (out["state"], out["waiting"], out["moved"]["count"]) == ("moved", 0, 3)
@@ -655,11 +681,135 @@ def test_an_undo_that_leaves_an_entry(root, target, capfd):
         (["move", "undo_move", "ds_store"], ["mkdir"], "partly_undone"),
         (["move", "undo_move", "ds_store"], [], "undone"),
         (["move", "undo_move", "move"], ["move"], "moved"),
+        (["mkdir"], ["mkdir"], "planned"),  # stopped before the first entry
     ],
 )
 def test_state_of_the_journal(ops, standing, state):
-    done, left = ([{"op": op} for op in found] for found in (ops, standing))
-    assert report_module._state("current", [], done, left, True) == state
+    def line(op):
+        return {"op": op, "src": "x", "dst": "K/x", "dev": 1, "ino": 2}
+
+    done, left = ([line(op) for op in found] for found in (ops, standing))
+    moved_row = {"src": "x", "dev": 1, "ino": 2, "n": 1, "how": "model"}
+    assert report_module._state([moved_row], {}, [], done, left) == state
+
+
+def _row(n, src, ino, how="model"):
+    return {"n": n, "src": src, "dev": 1, "ino": ino, "how": how}
+
+
+def _line(src, ino, op="move"):
+    return {"op": op, "src": src, "dst": f"K/{src}", "dev": 1, "ino": ino}
+
+
+@pytest.mark.parametrize(
+    ("rows", "answers", "standing", "left"),
+    [
+        ([_row(1, "a", 1)], {}, [_line("a", 1)], False),
+        ([_row(1, "a", 1), _row(2, "b", 2)], {}, [_line("a", 1)], True),
+        ([_row(1, "a", 1), _row(2, "b", 2)], {("b", 1, 2): "skip"}, [_line("a", 1)], False),
+        ([_row(1, "a", 1), _row(2, "b", 2, "skip")], {}, [_line("a", 1)], False),
+        # a later answer takes the skip back
+        ([_row(1, "a", 1), _row(2, "b", 2, "skip")], {("b", 1, 2): "to"}, [_line("a", 1)], True),
+        # the file was replaced before the move: the newer row counts
+        ([_row(1, "a", 1), _row(2, "a", 9)], {}, [_line("a", 9)], False),
+        ([_row(1, "a", 9), _row(2, "a", 1)], {}, [_line("a", 9)], True),
+        # the next level of a moved entry is still to do
+        ([_row(1, "a", 1), _row(2, "K/a", 1)], {}, [_line("a", 1)], True),
+        ([_row(1, "a", 1), _row(2, "K/a", 1)], {}, [_line("a", 1), _line("K/a", 1)], False),
+        # hard links are two entries
+        ([_row(1, "a", 1), _row(2, "b", 1)], {}, [_line("a", 1)], True),
+        # an opened folder: nothing planned below it, or all of it moved, or the folder removed
+        ([_row(1, "d", 3)], {("d", 1, 3): "open"}, [], True),
+        ([_row(1, "d", 3), _row(2, "d/x", 4)], {("d", 1, 3): "open"}, [_line("d/x", 4)], False),
+        ([_row(1, "d", 3)], {("d", 1, 3): "open"}, [_line("d", 3, "rmdir")], False),
+        # its folder was moved as a whole
+        ([_row(1, "d", 3), _row(2, "d/x", 4)], {}, [_line("d", 3)], False),
+        ([_row(1, "d", 3), _row(2, "dx", 4)], {}, [_line("d", 3)], True),
+    ],
+)
+def test_what_is_left(rows, answers, standing, left):
+    assert report_module._left(rows, answers, standing) is left
+
+
+def test_a_skipped_entry_leaves_a_run_moved(root, target, capfd):
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    n = next(r.n for r in plan.rows(run) if r.src == "zqvage.txt")
+    call(capfd, "answer", run.id, "--row", str(n), "--skip")
+    approved(capfd, run)
+    call(capfd, "move", str(target), "--run", run.id, "--confirm")
+    assert report(capfd, run)["state"] == "moved"
+    assert call(capfd, "report")["runs"][0]["state"] == "moved"
+
+
+@pytest.mark.parametrize("damage", ["damaged", "set_aside"])
+def test_rows_that_cannot_be_read_never_read_as_finished(root, target, capfd, damage):
+    run = make(root, target)
+    moved(capfd, run, target)
+    rows = root / run.rel / "private" / "rows.jsonl"
+    if damage == "damaged":
+        rows.write_bytes(b"not json\n")
+    else:
+        rows.rename(rows.with_name("rows.jsonl.stale.1"))
+    assert report(capfd, run)["state"] == "partly_moved"
+
+
+def test_a_moved_entry_that_is_not_there_any_more_is_not_counted(root, target, capfd, tmp_path):
+    run = make(root, target)
+    moved(capfd, run, target)
+    assert report(capfd, run)["moved_missing"]["count"] == 0
+    (target / "Medien" / "zqfoto.jpg").rename(tmp_path / "out.jpg")  # taken out
+    (target / "Papiere" / "zqbrief.txt").rename(target / "zqbrief.txt")  # put back by hand
+    out = report(capfd, run)
+    assert (out["moved"]["count"], out["moved_missing"]["count"]) == (1, 2)
+    assert list(full_list(out)["moved_to"]) == ["zqvage.txt"]
+    assert out["state"] == "moved"  # the records say so; the group says what differs
+    place = target / full_list(out)["moved_to"]["zqvage.txt"]
+    other = place.with_name("other.txt")
+    other.write_text("another file")
+    other.rename(place)  # another object under the moved name
+    out = report(capfd, run)
+    assert (out["moved"]["count"], out["moved_missing"]["count"]) == (0, 3)
+    target.rename(Path(f"{target}-away"))
+    out = report(capfd, run)
+    assert (out["moved"]["count"], out["moved_missing"]) == (3, None)
+
+
+def test_a_removed_hard_link_is_missing_beside_the_earlier_one(root, target, capfd):
+    os.link(target / "zqfoto.jpg", target / "zzfoto.jpg")
+    run = make(root, target)
+    moved(capfd, run, target)
+    (target / "Medien" / "zzfoto.jpg").rename(target / "elsewhere.jpg")
+    out = report(capfd, run)
+    assert (out["moved"]["count"], out["moved_missing"]["examples"]) == (3, ["zzfoto.jpg"])
+
+
+def test_another_object_at_the_old_place_is_not_the_entry_taken_back():
+    back = [(1, 2, "a")]
+    st = os.stat(__file__)
+    fd = os.open(Path(__file__).parent, os.O_RDONLY)
+    try:
+        here = (st.st_dev, st.st_ino, Path(__file__).name)
+        other = (st.st_dev, st.st_ino + 1, Path(__file__).name)
+        assert report_module._places(fd, [], [here, other, *back])[2] == {here}
+    finally:
+        os.close(fd)
+
+
+def test_an_id_that_is_none_is_listed_as_unreadable(root, target, capfd):
+    make(root, target)
+    (root / "runs" / "handmade").mkdir()
+    (root / "runs" / "handmade" / "run.json").write_text("{}")
+    states = {r["run"]: r["state"] for r in call(capfd, "report")["runs"]}
+    assert states.pop("handmade") == "unreadable" and list(states.values()) == ["new"]
+
+
+def test_the_folder_of_a_listed_run_is_escaped(root, tmp_path, capfd):
+    odd = tmp_path / "odd\u202ename"
+    odd.mkdir()
+    make(root, odd)
+    (folder,) = [r["folder"] for r in call(capfd, "report")["runs"]]
+    assert "\u202e" not in folder and "name" in folder
 
 
 # -- which rows and entries are counted ------------------------------------------------------
@@ -692,6 +842,14 @@ def test_a_skipped_row_is_not_asking(root, target, capfd):
     assert report(capfd, run)["asking"]["count"] == 0
 
 
+def test_the_groups_keep_the_order_of_the_rows(root, target, capfd, monkeypatch):
+    run = make(root, target)
+    call(capfd, "plan", run.id)
+    real = review.effective_rows
+    monkeypatch.setattr(review, "effective_rows", lambda *a, **kw: real(*a, **kw)[::-1])
+    assert report(capfd, run)["open"]["examples"] == ["zqbrief.txt", "zqfoto.jpg", "zqvage.txt"]
+
+
 def test_a_row_without_destination_is_asking(root, target, capfd, monkeypatch):
     run = make(root, target)
     call(capfd, "plan", run.id)
@@ -716,6 +874,10 @@ def test_a_moved_entry_without_a_row_is_still_suspicious(root, target, capfd, mo
     call(capfd, "plan", run.id)
     out = report(capfd, run)
     assert (out["plan"]["status"], out["suspicious"]["count"]) == ("none", 1)
+    at = target / full_list(out)["moved_to"][hostile]
+    at.rename(at.with_name("elsewhere.txt"))  # no longer there, and still to be looked at
+    out = report(capfd, run)
+    assert (out["moved_missing"]["count"], out["suspicious"]["count"]) == (1, 1)
 
 
 def test_a_broken_settings_file_is_not_a_refused_folder(root, target, capfd):
@@ -732,7 +894,7 @@ def test_a_broken_settings_file_is_not_a_refused_folder(root, target, capfd):
 
 
 def test_the_runs_are_listed_newest_first(root, target, capfd, tmp_path):
-    assert call(capfd, "report") == {"runs": [], "total": 0}
+    assert call(capfd, "report") == {"runs": [], "total": 0, "not_shown": 0}
     old = make(root, target)
     moved(capfd, old, target)
     (tmp_path / "other").mkdir()
@@ -759,4 +921,6 @@ def test_the_list_is_capped(root, target, capfd, monkeypatch):
         make(root, target)
     monkeypatch.setattr(report_module, "_RUNS", 2)
     out = call(capfd, "report")
-    assert (len(out["runs"]), out["total"]) == (2, 3)
+    assert (len(out["runs"]), out["total"], out["not_shown"]) == (2, 3, 1)
+    out = call(capfd, "report", "--all")
+    assert (len(out["runs"]), out["total"], out["not_shown"]) == (3, 3, 0)

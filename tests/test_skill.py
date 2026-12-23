@@ -260,7 +260,17 @@ def test_duplicates_can_be_called_without_sending_names():
 
 # Where the program says why an entry stays. Refusals of a whole target folder are not here:
 # `doctor` and `start` print their text.
-_REASON_FILES = ("apply", "undo", "journal", "collision", "review", "classify", "plan", "protect")
+_REASON_FILES = (
+    "levels",
+    "apply",
+    "undo",
+    "journal",
+    "collision",
+    "review",
+    "classify",
+    "plan",
+    "protect",
+)
 _NO_REASON = {"ok", "file", "dir", "link", "other"}
 _ENTRY_CHECKS = {"_never"}  # the only returns of `protect` that are about an entry
 _REASON_CALLS = {"keep", "leave", "_asked", "MovedBack"}
@@ -325,6 +335,47 @@ def test_every_reason_of_the_program_is_explained():
         codes |= reason_codes(module, _read(path))
     assert {"not_approved", "vanished", "too_young", "suspicious", "cannot_open"} <= codes
     assert unexplained(codes, _read(SKILL_DIR / "modes" / "reasons.md")) == []
+
+
+def states(source: str) -> set[str]:
+    """Every state `report` can say: what `_state` returns, and the list's own."""
+    found: set[str] = set()
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.FunctionDef) and node.name == "_state":
+            for inner in ast.walk(node):
+                if isinstance(inner, ast.Return):
+                    found |= set(_texts(inner.value))
+        elif isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values, strict=True):
+                if isinstance(key, ast.Constant) and key.value == "state":
+                    found |= set(_texts(value))
+    return found
+
+
+def undescribed(codes: set[str], text: str) -> list[str]:
+    """The states that have no line in the table: `| `state` | meaning |`."""
+    return sorted(codes - set(re.findall(r"^\| `([a-z_]+)` \| [^|]+ \|$", text, re.MULTILINE)))
+
+
+def test_every_state_and_uncounted_folder_is_explained():
+    found = states(_read(ROOT / "src" / "tidyfold" / "report.py"))
+    assert {"new", "partly_moved", "interrupted", "undone", "unreadable"} <= found
+    assert undescribed(found, _read(SKILL_DIR / "modes" / "move.md")) == []
+    levels = reason_codes("levels", _read(ROOT / "src" / "tidyfold" / "levels.py"))
+    assert {"refused", "not_a_folder", "unreadable"} <= levels
+    assert unexplained(levels, _read(SKILL_DIR / "modes" / "reasons.md")) == []
+
+
+def test_state_extraction_null_control():
+    source = """
+def _state(x):
+    return "a_one" if x else "a_two"
+def other():
+    return "not_one"
+out = {"state": "l_one"}
+"""
+    assert states(source) == {"a_one", "a_two", "l_one"}
+    assert undescribed({"a", "b"}, "| `a` | means |\n`b`") == ["b"]
 
 
 def test_reason_extraction_null_control():

@@ -455,8 +455,8 @@ def flow(world: World) -> dict:
     assert not (target / "Kramkiste").exists()
 
     report = world.launch("report", world.run)
-    # the colliding row is still open
-    assert report["state"] == "moved" and report["open"]["count"] > 0
+    # the colliding row is still open, and two folders were asked about
+    assert report["state"] == "partly_moved" and report["open"]["count"] > 0
     assert report["moved"]["count"] == moved["moved"]
     assert report["skipped_by_user"]["count"] == 1 and report["collisions"]["count"] == 1
     levels = world.launch("levels", world.run)
@@ -574,7 +574,7 @@ def test_two_levels_with_the_default_age(tmp_path, port):
     # what stayed at the top was never moved, so it is still new; nothing below is held back
     assert [e for e in deeper["left"] if e["name"].startswith("Finanzen/")] == []
     report = world.launch("report", world.run)
-    assert (report["state"], report["waiting"]) == ("moved", 0), report
+    assert (report["state"], report["waiting"]) == ("partly_moved", 0), report
     assert (report["moved"]["count"], report["gone"]["count"]) == (moved["moved"], 0), report
 
     assert world.undo()["reasons"] == {}
@@ -592,7 +592,7 @@ def test_a_stop_between_two_entries(tmp_path, port):
     args = ("move", str(world.target), "--run", world.run, "--confirm")
     world.driver(*args, fault="between:5", expect=STOPPED)
     report = world.launch("report", world.run)
-    assert report["state"] == "moved" and report["waiting"] > 0, report
+    assert report["state"] == "partly_moved" and report["waiting"] > 0, report
     assert report["moved"]["count"] == 5
     done = world.driver(*args)
     report = world.launch("report", world.run)
