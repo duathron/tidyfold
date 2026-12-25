@@ -54,6 +54,7 @@ _EDITED = (
     "them, or `review RUN --discard-edits` to set the file aside"
 )
 _UNREADABLE = "private/review.json cannot be read; " + _WAYS
+_DROP = "run `review RUN --discard-edits` and then `plan RUN`"
 _UNDO_ROW = (
     "put back its `to` and run `answer RUN --from-file` again, or run "
     "`review RUN --discard-edits` and then `plan RUN`"
@@ -126,9 +127,17 @@ class RowOutdated(ReviewError):
     private_text: ClassVar[str] = "a changed row of the edited review file is not current; " + (
         _UNDO_ROW
     )
+    way_out: ClassVar[str] = _UNDO_ROW
 
     def __init__(self, n: int, problem: str) -> None:
-        super().__init__(f"row {n} is not current ({problem}); {_UNDO_ROW}")
+        super().__init__(f"row {n} is not current ({problem}); {self.way_out}")
+
+
+class HalfReadRowOutdated(RowOutdated):
+    """A row that an unfinished `--from-file` changed: no `to` in the file makes it current."""
+
+    private_text: ClassVar[str] = "a row of an unfinished `--from-file` is not current; " + _DROP
+    way_out: ClassVar[str] = _DROP
 
 
 Lists = tuple[Sequence[taxonomy.Category], Mapping[str, Sequence[taxonomy.Category]]]
@@ -683,7 +692,8 @@ def _from_file(run: runs.Run) -> dict:
     lists = _lists(run)
     answers = []
     # rows an unfinished call changed: what is stored for them may differ from `old`
-    changed = set(sent.get(_READING, []))
+    pending = frozenset(sent.get(_READING, []))
+    changed = set(pending)
     try:
         for new, old in zip(edited["rows"], sent["rows"], strict=True):
             n = old["n"]
@@ -697,13 +707,14 @@ def _from_file(run: runs.Run) -> dict:
             if n not in changed and _same(to, old["to"]):
                 continue
             changed.add(n)
+            outdated = HalfReadRowOutdated if n in pending else RowOutdated
             row = rows.get(n)
             if row is None:  # a number is never used twice, so the row of `n` is the one reviewed
-                raise RowOutdated(int(n), "the plan changed")
+                raise outdated(int(n), "the plan changed")
             if _same(to, _to(row)):
                 continue
             if _outdated(row):
-                raise RowOutdated(row.n, row.problem)
+                raise outdated(row.n, row.problem)
             if to == _SKIP:
                 answers.append((row, _SKIP, None))
                 continue

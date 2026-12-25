@@ -178,12 +178,18 @@ def _run(args: argparse.Namespace) -> int:
     effective = config.load(root, {})
     if args.init:
         _init(root, args.init)
-    cats = load(root, effective)
+    try:
+        cats = load(root, effective)
+    except MissingList:
+        raise
+    except TaxonomyError as e:
+        raise TaxonomyError(f"{e} (in {root / _REL})") from e  # for the user to correct
     cli.emit(
         {
             "categories": [asdict(c) for c in cats],
             "count": len(cats),
             "base_hash": base_hash(cats),
+            "file": str(root / _REL),  # to open and edit
         }
     )
     return 0

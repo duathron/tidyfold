@@ -1404,6 +1404,47 @@ def test_a_removed_name_of_a_hard_link_never_becomes_ready(world):
     assert world.review()["totals"]["gone"] == 0  # the object is there, under its other name
 
 
+@pytest.mark.parametrize("private", [False, True], ids=["plain", "private"])
+@pytest.mark.parametrize("change", ["stale", "replanned"])
+def test_an_outdated_row_of_a_stopped_from_file_names_only_discarding(
+    world, monkeypatch, change, private
+):
+    """Putting `to` back does not help for a row the copy lists as being read."""
+    world.start(private=private)
+    reviewed(world)
+    old = world.private().read_bytes()
+    file_to(world, "a.txt", "skip")
+    real = review.check
+
+    def stop(run_):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(review, "check", stop)
+    world.answer("--from-file", rc=130)  # "skip" is stored
+    monkeypatch.setattr(review, "check", real)
+    (world.target / "a.txt").write_text("changed since", encoding="utf-8")
+    if change == "replanned":
+        world.plan()
+    world.private().write_bytes(old)  # `to` is the original one again
+    err = world.answer("--from-file", rc=2)
+    assert "review RUN --discard-edits` and then `plan RUN" in err
+    assert "--from-file` again" not in err and "put back" not in err
+    world.cli("review", world.run.id, "--discard-edits")
+    world.plan()
+    world.review()
+    assert world.answer("--from-file")["answered"] == 0
+
+
+def test_an_old_row_of_a_changed_entry_is_not_gone(world):
+    world.put("a.txt")
+    world.plan()
+    (world.target / "a.txt").rename(world.target / "b.txt")
+    world.plan()
+    (world.target / "b.txt").write_text("changed since", encoding="utf-8")
+    got = [(r.src, r.problem) for r in review.effective_rows(world.run)]
+    assert got == [("b.txt", "stale")]
+
+
 def test_discard_edits_without_a_review_file_leads_out_of_a_stopped_from_file(world, monkeypatch):
     """The copy carries the mark and there is nothing to set aside."""
     reviewed(world)

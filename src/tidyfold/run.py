@@ -305,6 +305,11 @@ def _read_object(root: Path, rel: PurePosixPath, keys: set[str] | None = None) -
     return obj
 
 
+def is_id(name: str) -> bool:
+    """Whether `name` can be the id of a run; anything else under `runs/` is not one."""
+    return _ID.fullmatch(name) is not None
+
+
 def load_for_undo(root: Path, run_id: str, at: str | os.PathLike | None = None) -> Bare:
     """The run as `run.json` and `private/target.json` say; nothing else is read or judged.
 
@@ -315,7 +320,7 @@ def load_for_undo(root: Path, run_id: str, at: str | os.PathLike | None = None) 
     which the folder is then not (`key` is the number of `start`). It is a path, not a proof:
     open it and compare with `key` before any use.
     """
-    if not _ID.fullmatch(run_id):
+    if not is_id(run_id):
         raise RunError(_NO_RUN)
     rel = PurePosixPath("runs") / run_id
     head = _read_object(root, rel / "run.json", {"format", "id", "created", "private_names"})

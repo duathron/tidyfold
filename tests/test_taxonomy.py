@@ -319,8 +319,11 @@ def test_init_writes_the_example_and_prints_it(capfd, lang):
             for c in loaded
         ],
         "count": len(loaded),
+        "file": str(data_file()),
     }
+    assert data_file().is_absolute()
     assert run(capfd, "categories")[:2] == (0, out)
+    assert json.loads(run(capfd, "--private-names", "categories")[1]) == json.loads(out)
 
 
 def test_init_never_overwrites(capfd):
@@ -389,3 +392,12 @@ def test_command_unsafe_data_dir(capfd, monkeypatch):
 def test_command_is_registered_as_not_mutating():
     command = next(c for c in cli.iter_commands() if c.name == "categories")
     assert (command.mutating, command.shows_names) == (False, False)
+
+
+def test_an_invalid_list_is_named_with_its_path(capfd):
+    assert run(capfd, "categories", "--init", "de")[0] == 0
+    data_file().write_text("[]", encoding="utf-8")
+    rc, out, err = run(capfd, "categories")
+    assert (rc, out) == (2, "") and str(data_file()) in err
+    rc, out, err = run(capfd, "--private-names", "categories")
+    assert rc == 2 and str(data_file()) not in err
