@@ -63,8 +63,9 @@ The first line shows what the script would do, the second one does it:
   `~/.bash_profile` on macOS. On macOS, if `~/.bash_profile` does not exist, it uses
   `~/.bash_login` or `~/.profile` if you have one. It only appends. It leaves the profile alone if
   `TIDYFOLD_DATA_DIR` is already set or named there. For another shell, or if `~/.zshenv` names
-  `ZDOTDIR` without exporting it, it prints the line for you. If the clone already holds data in
-  `data/` or `runs/`, it leaves the profile alone, so that this data stays in use.
+  `ZDOTDIR` without exporting it, it prints the line for you. If nothing names
+  `TIDYFOLD_DATA_DIR` yet and the clone already holds data in `data/` or `runs/`, it leaves the
+  profile alone, so that this data stays in use.
 - It runs `tidyfold doctor` and shows what is not ready yet.
 
 The script uses no `sudo`, downloads nothing itself and deletes nothing. You can run it again.

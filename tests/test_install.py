@@ -376,6 +376,42 @@ def test_a_named_folder_comes_before_data_in_the_clone(box, env):
     assert box.calls()[-1] == f"data={env.get('TIDYFOLD_DATA_DIR', f'{box.home}/tidyfold-data')}"
 
 
+ALSO = "The clone also holds data in data/ or runs/; with this profile line it "
+
+
+@pytest.mark.parametrize(
+    ("text", "data", "said"),
+    [
+        (f"{LINE}\n", True, ALSO + "is not used.\n"),
+        ("export TIDYFOLD_DATA_DIR=/x\n", True, ALSO + "may not be used.\n"),
+        (f"{LINE}\n", False, None),
+    ],
+)
+def test_named_profile_and_data_in_the_clone(box, text, data, said):
+    if data:
+        fill(box, "list")
+    (box.home / ".zshrc").write_text(text)
+    rc, out, err = box.run()
+    assert (rc, err) == (0, "")
+    if said:
+        assert said in out
+    else:
+        assert "also holds data" not in out
+
+
+@pytest.mark.parametrize("linked", [False, True])
+def test_the_clone_that_is_the_data_folder(tmp_path, linked):
+    """Its data is what the line of this script names: nothing to warn about."""
+    box = Box(tmp_path, clone="clone" if linked else "home/tidyfold-data")
+    if linked:
+        (box.home / "tidyfold-data").symlink_to(box.clone)
+    fill(box, "list")
+    (box.home / ".zshrc").write_text(f"{LINE}\n")
+    rc, out, _err = box.run()
+    assert rc == 0
+    assert "also holds data" not in out
+
+
 # a variable that only this terminal may have
 
 NEW_TERMINAL = "A new terminal may not have it; add it to your shell profile to keep this folder.\n"
@@ -500,6 +536,17 @@ def test_relative_zdotdir(box):
     rc, _out, err = box.run(ZDOTDIR="zd")
     assert rc == 1
     assert LINE in err
+    assert box.state() == before
+
+
+def test_relative_zdotdir_that_names_it_is_not_read(box):
+    (box.cwd / "zd").mkdir()
+    (box.cwd / "zd" / ".zshrc").write_text(f"{LINE}\n")
+    before = box.state()
+    rc, out, err = box.run(ZDOTDIR="zd")
+    assert rc == 1
+    assert "The file zd/.zshrc cannot be changed." in err
+    assert "already names" not in out
     assert box.state() == before
 
 
@@ -731,6 +778,7 @@ def test_the_readme_says_what_the_script_does():
         "`~/.profile`",
         "It only appends",
         "uses no `sudo`, downloads nothing itself and deletes nothing",
+        "If nothing names `TIDYFOLD_DATA_DIR` yet",
         "already holds data in `data/` or `runs/`",
         "`~/.zshenv` names `ZDOTDIR`",
         "the data can end up inside the clone, and deleting the clone deletes it",

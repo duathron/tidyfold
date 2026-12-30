@@ -84,7 +84,7 @@ fi
 # one data folder, named in the shell profile
 # does the file hold a line, not a comment, with this word?
 names() {
-    [ -f "$1" ] && [ -r "$1" ] &&
+    [ "${1#/}" != "$1" ] && [ -f "$1" ] && [ -r "$1" ] &&
         LC_ALL=C command -p grep -a -v '^[[:space:]]*#' "$1" |
         LC_ALL=C command -p grep -a -q "$2"
 }
@@ -163,7 +163,18 @@ if [ -n "${TIDYFOLD_DATA_DIR:-}" ]; then
 elif names "$profile" TIDYFOLD_DATA_DIR; then
     say "$profile already names TIDYFOLD_DATA_DIR; it was not changed."
     # the value is only known if it is the line of this script
-    LC_ALL=C command -p grep -q -x -F "$line" "$profile" || data=
+    state="is not used"
+    folder=
+    if LC_ALL=C command -p grep -q -x -F "$line" "$profile"; then
+        folder=$(CDPATH='' cd -P "$data" 2>/dev/null && pwd -P)
+    else
+        data=
+        state="may not be used"
+    fi
+    # not if the clone itself is the data folder of this script's line
+    if [ "$folder" != "$root" ] && clone_data; then
+        say "The clone also holds data in data/ or runs/; with this profile line it $state."
+    fi
 elif clone_data; then
     # a new data folder would hide what is there
     data=$root
