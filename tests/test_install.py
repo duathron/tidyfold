@@ -273,6 +273,8 @@ def test_empty_variable_counts_as_not_set(box):
         "TIDYFOLD_DATA_DIR=/x; export TIDYFOLD_DATA_DIR\n",
         "  export TIDYFOLD_DATA_DIR=/x\n",
         "\xff\0\nexport TIDYFOLD_DATA_DIR=/x",
+        # a commented copy of the script's line is not the script's line
+        f"# {LINE}\nexport TIDYFOLD_DATA_DIR=/x\n",
     ],
 )
 def test_profile_already_names_it(box, text):
@@ -286,6 +288,151 @@ def test_profile_already_names_it(box, text):
     # another value: the check would look at the wrong folder, so it is not run
     assert "The check was skipped" in out
     assert "program" not in box.calls()
+
+
+def test_read_only_profile_that_names_it(box):
+    profile = box.home / ".zshrc"
+    profile.write_text(f"{LINE}\n")
+    profile.chmod(0o400)
+    before = box.state()
+    rc, out, err = box.run()
+    assert (rc, err) == (0, "")
+    assert "already names TIDYFOLD_DATA_DIR" in out
+    assert box.state() == before
+
+
+# data that is already in the clone
+
+
+def fill(box, what: str) -> None:
+    if what == "list":
+        (box.clone / "data").mkdir()
+        (box.clone / "data" / ".gitkeep").touch()
+        (box.clone / "data" / "categories.json").write_text("{}")
+    elif what == "run":
+        (box.clone / "runs" / "20260101-000000-abcd").mkdir(parents=True)
+    elif what == "hidden":
+        (box.clone / "runs").mkdir()
+        (box.clone / "runs" / ".lock").touch()
+    elif what == "near a marker":
+        (box.clone / "data").mkdir()
+        (box.clone / "data" / "old.gitkeep").touch()
+    elif what == "a file":
+        (box.clone / "data").write_text("x")
+    else:
+        (box.clone / "data").symlink_to("nowhere")
+
+
+@pytest.mark.parametrize("args", [[], ["--dry-run"]])
+@pytest.mark.parametrize("shell", ["/bin/zsh", "/usr/bin/fish"])
+@pytest.mark.parametrize("what", ["list", "run", "hidden", "near a marker", "a file", "dangling"])
+def test_data_in_the_clone_stays_in_use(box, what, shell, args):
+    fill(box, what)
+    before = box.state()
+    rc, out, err = box.run(*args, shell=shell)
+    assert (rc, err) == (0, "")
+    assert box.state() == before
+    real = box.clone.resolve()
+    assert f"tidyfold already has data in the clone ({real}); it stays in use" in out
+    assert "no profile was changed.\nDeleting the clone deletes that data.\n" in out
+    assert "export " not in out
+    if args:
+        assert f"Would run: {real}/bin/tidyfold doctor\n" in out
+    else:
+        assert box.calls()[-1] == f"data={real}"
+
+
+@pytest.mark.parametrize("folder", ["data", "runs"])
+def test_clone_folder_that_cannot_be_listed(box, folder):
+    (box.clone / folder).mkdir()
+    (box.clone / folder).chmod(0o300)
+    try:
+        rc, out, _err = box.run()
+    finally:
+        (box.clone / folder).chmod(0o700)
+    assert rc == 0
+    assert "already has data in the clone" in out
+    assert not (box.home / ".zshrc").exists()
+
+
+@pytest.mark.parametrize("names", [[], [".gitkeep"], [".DS_Store"], [".DS_Store", ".gitkeep"]])
+def test_only_gitkeep_is_not_data(box, names):
+    for folder in ("data", "runs"):
+        (box.clone / folder).mkdir()
+        for name in names:
+            (box.clone / folder / name).touch()
+    rc, out, _err = box.run()
+    assert rc == 0
+    assert "data in the clone" not in out
+    assert (box.home / ".zshrc").read_text() == ADDED
+
+
+@pytest.mark.parametrize("env", [{}, {"TIDYFOLD_DATA_DIR": "/elsewhere"}])
+def test_a_named_folder_comes_before_data_in_the_clone(box, env):
+    fill(box, "list")
+    (box.home / ".zshrc").write_text(f"{LINE}\n")
+    out = box.run(**env)[1]
+    assert "data in the clone" not in out
+    assert box.calls()[-1] == f"data={env.get('TIDYFOLD_DATA_DIR', f'{box.home}/tidyfold-data')}"
+
+
+# a variable that only this terminal may have
+
+NEW_TERMINAL = "A new terminal may not have it; add it to your shell profile to keep this folder.\n"
+
+
+@pytest.mark.parametrize(
+    ("shell", "profile", "warned"),
+    [
+        ("/bin/zsh", None, True),
+        ("/bin/zsh", "# TIDYFOLD_DATA_DIR=/x\n", True),
+        ("/bin/zsh", "export TIDYFOLD_DATA_DIR=/x\n", False),
+        ("/usr/bin/fish", "export TIDYFOLD_DATA_DIR=/x\n", True),
+    ],
+)
+def test_variable_set_only_here(box, shell, profile, warned):
+    fill(box, "list")
+    if profile:
+        (box.home / ".zshrc").write_text(profile)
+    value = str(box.tmp / "a 'b' \"c\" $d")
+    before = box.state()
+    rc, out, err = box.run(shell=shell, TIDYFOLD_DATA_DIR=value)
+    assert (rc, err) == (0, "")
+    assert box.state() == before
+    assert f"already set to {value};" in out
+    assert (NEW_TERMINAL in out) == warned
+
+
+# zsh may keep its profile in a folder that only ~/.zshenv knows
+
+
+@pytest.mark.parametrize("args", [[], ["--dry-run"]])
+@pytest.mark.parametrize("text", ["ZDOTDIR=$HOME/zd\n", "  export ZDOTDIR=~/zd"])
+def test_zdotdir_only_in_zshenv(box, text, args):
+    (box.home / ".zshenv").write_text(text)
+    before = box.state()
+    rc, out, err = box.run(*args)
+    assert (rc, err) == (0, "")
+    assert box.state() == before
+    assert f"{box.home}/.zshenv names ZDOTDIR" in out
+    assert f"Add this line to your shell profile yourself:\n  {LINE}\n" in out
+
+
+@pytest.mark.parametrize(
+    ("text", "shell", "zdotdir", "used"),
+    [
+        ("# ZDOTDIR=/x\n", "/bin/zsh", "", ".zshrc"),
+        ("ZDOTDIR=/x\n", "/bin/zsh", "zd", "zd/.zshrc"),
+        ("ZDOTDIR=/x\n", "/bin/bash", "", ".bashrc"),
+    ],
+)
+def test_zshenv_that_does_not_matter(box, text, shell, zdotdir, used):
+    box.system("Linux")
+    (box.home / ".zshenv").write_text(text)
+    (box.home / "zd").mkdir()
+    env = {"ZDOTDIR": str(box.home / zdotdir)} if zdotdir else {}
+    assert box.run(shell=shell, **env)[0] == 0
+    assert (box.home / used).read_text() == ADDED
 
 
 @pytest.mark.parametrize("text", [f"# {LINE}\n", "   \t#TIDYFOLD_DATA_DIR=/x\n"])
@@ -338,6 +485,7 @@ def test_profile_that_cannot_be_changed(box, kind, args):
     assert rc == 1
     assert f"The file {profile} cannot be changed." in err
     assert LINE in err
+    assert "denied" not in err  # nothing was tried that could only fail
     assert "Next:" not in out
     if before is not None:
         assert box.state() == before
@@ -583,8 +731,14 @@ def test_the_readme_says_what_the_script_does():
         "`~/.profile`",
         "It only appends",
         "uses no `sudo`, downloads nothing itself and deletes nothing",
+        "already holds data in `data/` or `runs/`",
+        "`~/.zshenv` names `ZDOTDIR`",
+        "the data can end up inside the clone, and deleting the clone deletes it",
+        "`~/.claude/plugins/cache/tidyfold`",
     ):
         assert claim in said, claim
+    for false in ("two separate stores", "runs from the plugin cache"):
+        assert false not in said, false
 
 
 def test_the_script_has_no_other_writers():

@@ -62,7 +62,9 @@ The first line shows what the script would do, the second one does it:
   profile: for zsh `~/.zshrc` (or `.zshrc` in `$ZDOTDIR`), for bash `~/.bashrc` on Linux and
   `~/.bash_profile` on macOS. On macOS, if `~/.bash_profile` does not exist, it uses
   `~/.bash_login` or `~/.profile` if you have one. It only appends. It leaves the profile alone if
-  `TIDYFOLD_DATA_DIR` is already set or named there. For another shell it prints the line for you.
+  `TIDYFOLD_DATA_DIR` is already set or named there. For another shell, or if `~/.zshenv` names
+  `ZDOTDIR` without exporting it, it prints the line for you. If the clone already holds data in
+  `data/` or `runs/`, it leaves the profile alone, so that this data stays in use.
 - It runs `tidyfold doctor` and shows what is not ready yet.
 
 The script uses no `sudo`, downloads nothing itself and deletes nothing. You can run it again.
@@ -71,7 +73,9 @@ Afterwards open a new terminal, run `claude` and type `/tidyfold:tidyfold`.
 The data folder holds your category list, the run records and the undo journals.
 
 To take the installation back, run these two commands and delete the two lines from your shell
-profile. Your data folder stays.
+profile. Your data folder stays. `claude plugin install` also copies the whole clone, with what
+`data/` and `runs/` hold, into the Claude configuration folder. That copy stays and can be deleted
+by hand; its usual path is `~/.claude/plugins/cache/tidyfold`.
 
 ```sh
 claude plugin uninstall tidyfold@tidyfold
@@ -80,10 +84,8 @@ claude plugin marketplace remove tidyfold
 
 By hand: put the `export` line above into your shell profile, then type
 `/plugin marketplace add /path/to/your/clone` and `/plugin install tidyfold@tidyfold` in a Claude
-Code session. Without that line there are two separate stores: the clone itself (command line and
-`--plugin-dir`; deleting the clone deletes them) and `~/tidyfold-data` (the installed plugin, which
-runs from the plugin cache). A list or a run of one is then not seen by the other.
-`./bin/tidyfold categories` prints the path of the list in use.
+Code session. Without that line the data can end up inside the clone, and deleting the clone
+deletes it. `./bin/tidyfold categories` prints the path of the list in use.
 
 For one session only: `claude --plugin-dir /path/to/your/clone`.
 

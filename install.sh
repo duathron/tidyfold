@@ -82,10 +82,25 @@ else
 fi
 
 # one data folder, named in the shell profile
+# does the file hold a line, not a comment, with this word?
+names() {
+    [ -f "$1" ] && [ -r "$1" ] &&
+        LC_ALL=C command -p grep -a -v '^[[:space:]]*#' "$1" |
+        LC_ALL=C command -p grep -a -q "$2"
+}
+
 data=$HOME/tidyfold-data
-profile=
+profile= # stays empty if the right file is not known; `why` says so
+why="Your shell is not zsh or bash, so no file was changed."
 case ${SHELL##*/} in
-    zsh) profile=${ZDOTDIR:-$HOME}/.zshrc ;;
+    zsh)
+        # ZDOTDIR set in ~/.zshenv without `export` moves .zshrc, and this script cannot see it
+        if [ -z "${ZDOTDIR:-}" ] && names "$HOME/.zshenv" ZDOTDIR; then
+            why="$HOME/.zshenv names ZDOTDIR, so no file was changed."
+        else
+            profile=${ZDOTDIR:-$HOME}/.zshrc
+        fi
+        ;;
     bash)
         if [ "$(command -p uname -s)" != Darwin ]; then
             profile=$HOME/.bashrc
@@ -128,24 +143,37 @@ append() {
     } >>"$profile"
 }
 
-named() {
-    [ -f "$profile" ] &&
-        LC_ALL=C command -p grep -a -v '^[[:space:]]*#' "$profile" |
-        LC_ALL=C command -p grep -a -q TIDYFOLD_DATA_DIR
+# anything but .gitkeep and Finder's .DS_Store in data/ or runs/ of the clone; what cannot be listed counts
+clone_data() {
+    for dir in "$root/data" "$root/runs"; do
+        [ -e "$dir" ] || [ -L "$dir" ] || continue
+        found=$(command -p ls -A "$dir/" 2>/dev/null) || return 0
+        ! printf '%s\n' "$found" |
+            LC_ALL=C command -p grep -q -v -x -F -e '' -e .gitkeep -e .DS_Store || return 0
+    done
+    return 1
 }
 
+# what happens to the profile: the first case that fits
 if [ -n "${TIDYFOLD_DATA_DIR:-}" ]; then
     data=$TIDYFOLD_DATA_DIR
     say "TIDYFOLD_DATA_DIR is already set to $data; no profile was changed."
-elif [ -z "$profile" ]; then
-    by_hand "Your shell is not zsh or bash, so no file was changed."
-elif ! writable; then
-    by_hand "The file $profile cannot be changed." >&2
-    exit 1
-elif named; then
+    names "$profile" TIDYFOLD_DATA_DIR ||
+        say "A new terminal may not have it; add it to your shell profile to keep this folder."
+elif names "$profile" TIDYFOLD_DATA_DIR; then
     say "$profile already names TIDYFOLD_DATA_DIR; it was not changed."
     # the value is only known if it is the line of this script
     LC_ALL=C command -p grep -q -x -F "$line" "$profile" || data=
+elif clone_data; then
+    # a new data folder would hide what is there
+    data=$root
+    say "tidyfold already has data in the clone ($root); it stays in use and no profile was changed."
+    say "Deleting the clone deletes that data."
+elif [ -z "$profile" ]; then
+    by_hand "$why"
+elif ! writable; then
+    by_hand "The file $profile cannot be changed." >&2
+    exit 1
 elif [ -n "$dry" ]; then
     say "Would add this line to $profile:"
     say "  $line"
